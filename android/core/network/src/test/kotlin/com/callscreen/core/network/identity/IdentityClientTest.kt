@@ -604,6 +604,54 @@ class IdentityClientTest {
         assertEquals("Failure(error=SignInRefused)", failure)
     }
 
+    /** Runs [block] and returns how long it took, in milliseconds of real time. */
+    private fun <T> timed(block: () -> T): Pair<T, Long> {
+        val start = System.nanoTime()
+        val result = block()
+        return result to (System.nanoTime() - start) / 1_000_000
+    }
+
+    @Test
+    @DisplayName("logout and revokeAll: a per-request timeout bounds the whole call, and running out of it is Network")
+    fun signOutTimeoutPropagates() {
+        for ((route, call) in signOutTimeouts) {
+            server.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(3, TimeUnit.SECONDS))
+            val (result, took) = timed { call(client(), sessionId, refreshToken, 300L) }
+            assertEquals(IdentityResult.Failure(IdentityError.Network), result, route)
+            assertTrue(took < 2_500, "$route: the call ran ${took} ms past a 300 ms timeout")
+            assertEquals(route, server.takeRequest().path)
+        }
+    }
+
+    @Test
+    @DisplayName("a per-request timeout that is long enough lets the call succeed")
+    fun signOutTimeoutLongEnough() {
+        for ((route, call) in signOutTimeouts) {
+            server.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(200, TimeUnit.MILLISECONDS))
+            assertEquals(IdentityResult.Success(Unit), call(client(), sessionId, refreshToken, 5_000L), route)
+            server.takeRequest()
+        }
+    }
+
+    @Test
+    @DisplayName("a per-request timeout never extends the client's own call timeout")
+    fun signOutTimeoutNeverLonger() {
+        val short = IdentityClient.defaultHttpClient().newBuilder().callTimeout(300, TimeUnit.MILLISECONDS).build()
+        for ((route, call) in signOutTimeouts) {
+            server.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(3, TimeUnit.SECONDS))
+            val (result, took) = timed { call(client(http = short), sessionId, refreshToken, 60_000L) }
+            assertEquals(IdentityResult.Failure(IdentityError.Network), result, route)
+            assertTrue(took < 2_500, "$route: a 60 s request timeout outlived the client's 300 ms call timeout (${took} ms)")
+            server.takeRequest()
+        }
+    }
+
+    /** logout and revokeAll with a per-request timeout, by route. */
+    private val signOutTimeouts: List<Pair<String, (IdentityClient, String, String, Long) -> IdentityResult<Unit>>> = listOf(
+        "/v1/session/logout" to { c, s, t, ms -> c.logout(s, t, ms) },
+        "/v1/session/revoke-all" to { c, s, t, ms -> c.revokeAll(s, t, ms) },
+    )
+
     @Test
     @DisplayName("the existing endpoints keep their routes")
     fun routesUnchanged() {

@@ -5,6 +5,7 @@ import java.util.concurrent.TimeUnit
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import okhttp3.Call
 import okhttp3.CertificatePinner
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -149,24 +150,29 @@ public class IdentityClient(
      * the enrolled key, for the logout URL. Success only on the server's 204,
      * which a retry of a session already signed out also gets (with a fresh
      * proof: never repeat one). No integrity token is sent.
+     *
+     * [timeoutMillis], when given, bounds this whole call (connecting, sending
+     * and reading); it can only shorten the client's own call timeout, never
+     * extend it. A call that runs out of it is [IdentityError.Network].
      */
-    public fun logout(sessionId: String, refreshToken: String): IdentityResult<Unit> =
-        sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken)
+    public fun logout(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
+        sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken, timeoutMillis)
 
     /**
      * Signs out every session of [sessionId]'s account on the server, this one
      * included. Authenticated as [logout] is, with a proof for the revoke-all
      * URL. Success only on 204; a retry of a completed revoke-all is 204 again
-     * and revokes nothing more. No integrity token is sent.
+     * and revokes nothing more. No integrity token is sent. [timeoutMillis] as
+     * for [logout].
      */
-    public fun revokeAll(sessionId: String, refreshToken: String): IdentityResult<Unit> =
-        sessionCall(IdentityRoutes.REVOKE_ALL, sessionId, refreshToken)
+    public fun revokeAll(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
+        sessionCall(IdentityRoutes.REVOKE_ALL, sessionId, refreshToken, timeoutMillis)
 
     /** A sign-out request: the refresh body and a proof for [route]; success only on 204. */
-    private fun sessionCall(route: String, sessionId: String, refreshToken: String): IdentityResult<Unit> {
+    private fun sessionCall(route: String, sessionId: String, refreshToken: String, timeoutMillis: Long?): IdentityResult<Unit> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
         val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, _ ->
+        return call(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof, timeoutMillis) { status, _ ->
             if (status == 204) Unit else null
         }
     }
@@ -211,7 +217,13 @@ public class IdentityClient(
         return now < last || now - last >= refreshIntegrityIntervalSeconds
     }
 
-    private fun <T> call(route: String, body: String, proof: String?, success: (Int, String) -> T?): IdentityResult<T> {
+    private fun <T> call(
+        route: String,
+        body: String,
+        proof: String?,
+        timeoutMillis: Long? = null,
+        success: (Int, String) -> T?,
+    ): IdentityResult<T> {
         val request = Request.Builder()
             .url(origin + route)
             .post(body.toRequestBody(JSON))
@@ -227,10 +239,23 @@ public class IdentityClient(
             }
             .build()
         return try {
-            httpClient.newCall(request).execute().use { response -> handle(response, success) }
+            val httpCall = httpClient.newCall(request)
+            if (timeoutMillis != null) capCallTimeout(httpCall, timeoutMillis)
+            httpCall.execute().use { response -> handle(response, success) }
         } catch (e: IOException) {
+            // Includes a call that ran out of its timeout (InterruptedIOException).
             IdentityResult.Failure(IdentityError.Network)
         }
+    }
+
+    /**
+     * Bounds [httpCall] as a whole to [timeoutMillis] (at least 1 ms), or to
+     * the client's own call timeout if that is shorter: never longer.
+     */
+    private fun capCallTimeout(httpCall: Call, timeoutMillis: Long) {
+        val requested = TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(1))
+        val current = httpCall.timeout().timeoutNanos()
+        httpCall.timeout().timeout(if (current == 0L) requested else minOf(current, requested), TimeUnit.NANOSECONDS)
     }
 
     private fun <T> handle(response: Response, success: (Int, String) -> T?): IdentityResult<T> {

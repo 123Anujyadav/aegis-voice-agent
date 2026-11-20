@@ -31,6 +31,9 @@ import org.junit.jupiter.api.Test
  * a local fake of identity, with the retry clock and sleep injected so no test
  * waits in real time.
  */
+/** OkHttp's normal read timeout: long enough that it cannot end a 3 s server delay itself. */
+private const val SLOW_READ = 15_000L
+
 @DisplayName("Sign-out orchestration")
 class SignOutAuthenticatorTest {
 
@@ -61,8 +64,12 @@ class SignOutAuthenticatorTest {
     @AfterEach
     fun stop() = server.shutdown()
 
-    private fun authenticator(hook: suspend () -> Unit = { hookRuns.incrementAndGet() }): IdentityAuthenticator {
-        val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build()
+    private fun authenticator(
+        hook: suspend () -> Unit = { hookRuns.incrementAndGet() },
+        retry: SignOutRetry = SignOutRetry(),
+        readTimeoutMillis: Long = 500,
+    ): IdentityAuthenticator {
+        val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS).build()
         val proofs = DeviceProofs { _, _ ->
             onProof()
             "proof-${proofCount.incrementAndGet()}"
@@ -74,6 +81,7 @@ class SignOutAuthenticatorTest {
             nowSeconds = { now },
             io = Dispatchers.IO,
             onSignedOut = hook,
+            signOutRetry = retry,
             sleep = { waits += it; clock += it },
             elapsedMillis = { clock },
         )
@@ -89,11 +97,15 @@ class SignOutAuthenticatorTest {
     private fun dropped() = MockResponse().setSocketPolicy(SocketPolicy.DISCONNECT_AFTER_REQUEST)
 
     /** An authenticator with a stored session; the enrolment request is already taken. */
-    private suspend fun signedIn(hook: suspend () -> Unit = { hookRuns.incrementAndGet() }): IdentityAuthenticator {
+    private suspend fun signedIn(
+        hook: suspend () -> Unit = { hookRuns.incrementAndGet() },
+        retry: SignOutRetry = SignOutRetry(),
+        readTimeoutMillis: Long = 500,
+    ): IdentityAuthenticator {
         server.enqueue(
             json(200, """{"accessToken":"access-1","tokenType":"DPoP","expiresIn":900,"refreshToken":"$rt1","sessionId":"$sessionId"}"""),
         )
-        val auth = authenticator(hook)
+        val auth = authenticator(hook, retry, readTimeoutMillis)
         assertEquals(EnrolOutcome.Enrolled, auth.enrol(requestId, "123456"))
         server.takeRequest()
         return auth
@@ -167,6 +179,65 @@ class SignOutAuthenticatorTest {
         assertEquals(1, taken(1).size)
         assertTrue(waits.isEmpty(), "$waits")
         assertEquals(StoredSessionResult.Absent, store.read())
+    }
+
+    /** Runs [block] and returns how long it took, in milliseconds of real time. */
+    private suspend fun <T> timed(block: suspend () -> T): Pair<T, Long> {
+        val start = System.nanoTime()
+        val result = block()
+        return result to (System.nanoTime() - start) / 1_000_000
+    }
+
+    /**
+     * The first sign-out attempt "takes" 18.5 s of the 20 s budget (the fake
+     * clock), fails, and after the 1 s backoff the second starts with 0.5 s
+     * left, against a server that would answer only after 3 s (real time).
+     * These tests use [SLOW_READ], so only the deadline cap can end that attempt early.
+     */
+    private fun lateSecondAttempt() {
+        var signed = 0
+        onProof = { if (++signed == 1) clock += 18_500 }
+        server.enqueue(dropped())
+        server.enqueue(noContent().setHeadersDelay(3, TimeUnit.SECONDS))
+    }
+
+    @Test
+    @DisplayName("logout: an attempt starting shortly before the deadline is capped to the time left; no attempt after it")
+    fun logoutLateAttemptIsCapped() = runBlocking {
+        val auth = signedIn(readTimeoutMillis = SLOW_READ)
+        lateSecondAttempt()
+        val (outcome, took) = timed { auth.signOut() }
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), outcome)
+        assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
+        assertEquals(listOf(1_000L), waits, "no attempt may start after the deadline")
+        assertEquals(List(2) { "/v1/session/logout" to presented }, taken(2))
+        assertEquals(StoredSessionResult.Absent, store.read(), "unconfirmed, the phone is still signed out (Q2)")
+    }
+
+    @Test
+    @DisplayName("revoke-all: the same cap; without the server's confirmation the session is kept")
+    fun revokeAllLateAttemptIsCapped() = runBlocking {
+        val auth = signedIn(readTimeoutMillis = SLOW_READ)
+        lateSecondAttempt()
+        val (outcome, took) = timed { auth.signOutEverywhere() }
+        assertEquals(RevokeAllOutcome.Failed(IdentityError.Network), outcome)
+        assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
+        assertEquals(listOf(1_000L), waits)
+        assertEquals(List(2) { "/v1/session/revoke-all" to presented }, taken(2))
+        assertTrue(store.read() is StoredSessionResult.Present, "the session was removed without a confirmation")
+        assertEquals(0, hookRuns.get())
+    }
+
+    @Test
+    @DisplayName("the first attempt is capped to the whole budget too, and with no time left for a backoff none follows")
+    fun firstAttemptIsCapped() = runBlocking {
+        val auth = signedIn(retry = SignOutRetry(deadlineMillis = 400), readTimeoutMillis = SLOW_READ)
+        server.enqueue(noContent().setHeadersDelay(3, TimeUnit.SECONDS))
+        val (outcome, took) = timed { auth.signOut() }
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), outcome)
+        assertTrue(took < 2_500, "the first attempt ran ${took} ms past a 400 ms budget")
+        assertTrue(waits.isEmpty(), "$waits")
+        assertEquals(1, taken(1).size)
     }
 
     @Test

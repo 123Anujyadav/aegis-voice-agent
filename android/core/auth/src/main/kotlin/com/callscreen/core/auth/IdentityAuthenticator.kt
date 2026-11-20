@@ -121,10 +121,13 @@ public sealed interface RevokeAllOutcome {
 /**
  * How often a sign-out request is tried (owner decision, A2): up to
  * `delaysMillis.size + 1` attempts, waiting each delay in turn before the next,
- * and no attempt is started once [deadlineMillis] has passed since the first.
- * One attempt in flight is bounded by the HTTP client's own call timeout.
- * Only a failure that may pass is retried: no answer, ERR_TEMPORARILY_UNAVAILABLE,
- * or an unexpected server error (5xx).
+ * within [deadlineMillis] in all. Every attempt, the first included, gets the
+ * time left in that budget as its own HTTP timeout, so none runs past the
+ * deadline; a retry whose backoff would reach it is not started. The whole
+ * operation therefore takes at most about [deadlineMillis] (plus the time to
+ * sign a proof and read the store). Only a failure that may pass is retried:
+ * no answer (a timed-out attempt included), ERR_TEMPORARILY_UNAVAILABLE, or an
+ * unexpected server error (5xx).
  */
 public class SignOutRetry(
     public val delaysMillis: List<Long> = listOf(1_000L, 2_000L),
@@ -359,7 +362,7 @@ public class IdentityAuthenticator(
             val signedOut = withContext(io) {
                 val stored = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext SignOutOutcome.NotSignedIn
-                val result = withSignOutRetry { client.logout(stored.sessionId, stored.refreshToken) }
+                val result = withSignOutRetry { timeout -> client.logout(stored.sessionId, stored.refreshToken, timeout) }
                 val confirmed = result is IdentityResult.Success ||
                     (result is IdentityResult.Failure && result.error == IdentityError.SessionEnded)
                 runCatching { store.clear() }
@@ -389,7 +392,7 @@ public class IdentityAuthenticator(
             val revoked = withContext(io) {
                 val stored = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext RevokeAllOutcome.NotSignedIn
-                when (val result = withSignOutRetry { client.revokeAll(stored.sessionId, stored.refreshToken) }) {
+                when (val result = withSignOutRetry { timeout -> client.revokeAll(stored.sessionId, stored.refreshToken, timeout) }) {
                     is IdentityResult.Success -> {
                         runCatching { store.clear() }
                         RevokeAllOutcome.SignedOutEverywhere
@@ -427,16 +430,22 @@ public class IdentityAuthenticator(
 
     /**
      * [call], retried per [signOutRetry] while it fails in a way that may pass.
-     * Each call signs a fresh proof (IdentityClient never resends one).
+     * Each call signs a fresh proof (IdentityClient never resends one), and is
+     * given the time left in the budget as its own timeout, so no attempt runs
+     * past [SignOutRetry.deadlineMillis]: a retry is not started if its backoff
+     * would reach the deadline, or once none of the budget is left.
      */
-    private suspend fun <T> withSignOutRetry(call: () -> IdentityResult<T>): IdentityResult<T> {
+    private suspend fun <T> withSignOutRetry(call: (timeoutMillis: Long) -> IdentityResult<T>): IdentityResult<T> {
         val start = elapsedMillis()
-        var result = call()
+        fun remaining(): Long = signOutRetry.deadlineMillis - (elapsedMillis() - start)
+        var result = call(remaining())
         for (wait in signOutRetry.delaysMillis) {
             if (result !is IdentityResult.Failure || !mayPass(result.error)) return result
-            if (elapsedMillis() - start + wait >= signOutRetry.deadlineMillis) return result
+            if (remaining() - wait <= 0) return result
             sleep(wait)
-            result = call()
+            val budget = remaining()
+            if (budget <= 0) return result
+            result = call(budget)
         }
         return result
     }
