@@ -125,14 +125,20 @@ public sealed interface RevokeAllOutcome {
  * time left in that budget as its own HTTP timeout, so none runs past the
  * deadline; a retry whose backoff would reach it is not started. The whole
  * operation therefore takes at most about [deadlineMillis] (plus the time to
- * sign a proof and read the store). Only a failure that may pass is retried:
- * no answer (a timed-out attempt included), ERR_TEMPORARILY_UNAVAILABLE, or an
- * unexpected server error (5xx).
+ * sign a proof and read the store). A retry may start with little of the
+ * budget left; it is cut off when the budget ends. Only a failure that may
+ * pass is retried: no answer (a timed-out attempt included),
+ * ERR_TEMPORARILY_UNAVAILABLE, or an unexpected server error (5xx).
  */
 public class SignOutRetry(
     public val delaysMillis: List<Long> = listOf(1_000L, 2_000L),
     public val deadlineMillis: Long = 20_000L,
-)
+) {
+    init {
+        require(deadlineMillis > 0) { "deadlineMillis must be positive" }
+        require(delaysMillis.all { it >= 0 }) { "delaysMillis must not be negative" }
+    }
+}
 
 /**
  * The identity flow over the HTTP client and the encrypted session store.

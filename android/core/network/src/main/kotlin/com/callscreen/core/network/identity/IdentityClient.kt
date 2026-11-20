@@ -1,11 +1,16 @@
 package com.callscreen.core.network.identity
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
 import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.CertificatePinner
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -151,9 +156,11 @@ public class IdentityClient(
      * which a retry of a session already signed out also gets (with a fresh
      * proof: never repeat one). No integrity token is sent.
      *
-     * [timeoutMillis], when given, bounds this whole call (connecting, sending
-     * and reading); it can only shorten the client's own call timeout, never
-     * extend it. A call that runs out of it is [IdentityError.Network].
+     * [timeoutMillis], when given, bounds this whole call (the DNS lookup,
+     * connecting, sending and reading); it can only shorten the client's own
+     * call timeout, never extend it. A call that runs out of it is
+     * [IdentityError.Network], and is cancelled: if it was still looking up
+     * the host, it sends nothing afterwards.
      */
     public fun logout(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
         sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken, timeoutMillis)
@@ -240,12 +247,59 @@ public class IdentityClient(
             .build()
         return try {
             val httpCall = httpClient.newCall(request)
-            if (timeoutMillis != null) capCallTimeout(httpCall, timeoutMillis)
-            httpCall.execute().use { response -> handle(response, success) }
+            val response = if (timeoutMillis == null) {
+                httpCall.execute()
+            } else {
+                capCallTimeout(httpCall, timeoutMillis)
+                awaitWithin(httpCall, timeoutMillis)
+            }
+            response.use { handle(it, success) }
         } catch (e: IOException) {
             // Includes a call that ran out of its timeout (InterruptedIOException).
             IdentityResult.Failure(IdentityError.Network)
         }
+    }
+
+    /**
+     * Runs [httpCall] and waits at most [timeoutMillis] for its response.
+     * The call's own timeout cancels it at the same moment, but cannot cut
+     * short a blocking DNS lookup; waiting here rather than in execute()
+     * returns to the caller on time anyway, and the cancelled call sends
+     * nothing once the lookup ends. Reading the body stays bounded by the
+     * call's timeout.
+     */
+    private fun awaitWithin(httpCall: Call, timeoutMillis: Long): Response {
+        val answer = CompletableFuture<Response>()
+        httpCall.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    answer.completeExceptionally(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    // Too late: nobody is waiting, so close it here.
+                    if (!answer.complete(response)) response.close()
+                }
+            },
+        )
+        try {
+            return answer.get(timeoutMillis.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            giveUp(httpCall, answer)
+            throw InterruptedIOException("timeout")
+        } catch (e: InterruptedException) {
+            giveUp(httpCall, answer)
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("interrupted")
+        } catch (e: ExecutionException) {
+            throw e.cause as? IOException ?: IOException(e.cause)
+        }
+    }
+
+    /** Cancels [httpCall]; a response that arrived meanwhile is closed. */
+    private fun giveUp(httpCall: Call, answer: CompletableFuture<Response>) {
+        if (!answer.cancel(false)) runCatching { answer.getNow(null)?.close() }
+        httpCall.cancel()
     }
 
     /**

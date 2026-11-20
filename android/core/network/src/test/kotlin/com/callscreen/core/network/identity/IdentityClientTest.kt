@@ -2,6 +2,7 @@ package com.callscreen.core.network.identity
 
 import java.net.InetAddress
 import java.util.concurrent.TimeUnit
+import okhttp3.Dns
 import okhttp3.OkHttpClient
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -644,6 +645,28 @@ class IdentityClientTest {
             assertTrue(took < 2_500, "$route: a 60 s request timeout outlived the client's 300 ms call timeout (${took} ms)")
             server.takeRequest()
         }
+    }
+
+    @Test
+    @DisplayName("a per-request timeout also ends a call stuck looking up the host, and that call sends nothing later")
+    fun signOutTimeoutCoversDns() {
+        // A lookup that blocks and ignores cancellation, as the system resolver can.
+        val slowDns = object : Dns {
+            override fun lookup(hostname: String): List<InetAddress> {
+                Thread.sleep(2_000)
+                return listOf(InetAddress.getByName("127.0.0.1"))
+            }
+        }
+        val http = IdentityClient.defaultHttpClient().newBuilder().dns(slowDns).build()
+        val named = IdentityClient("http://localhost:${server.port}", proofSource, IntegrityTokens { null }, http)
+        for ((route, call) in signOutTimeouts) {
+            server.enqueue(MockResponse().setResponseCode(204))
+            val (result, took) = timed { call(named, sessionId, refreshToken, 300L) }
+            assertEquals(IdentityResult.Failure(IdentityError.Network), result, route)
+            assertTrue(took < 1_500, "$route: the caller waited ${took} ms for a 300 ms timeout")
+        }
+        Thread.sleep(2_500) // both lookups have ended by now
+        assertEquals(0, server.requestCount, "a timed-out call was sent once its lookup ended")
     }
 
     /** logout and revokeAll with a per-request timeout, by route. */

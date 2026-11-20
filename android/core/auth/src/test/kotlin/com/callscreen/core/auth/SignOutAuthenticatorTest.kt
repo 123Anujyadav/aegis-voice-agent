@@ -24,6 +24,10 @@ import org.junit.jupiter.api.Assertions.assertTrue
 import org.junit.jupiter.api.BeforeEach
 import org.junit.jupiter.api.DisplayName
 import org.junit.jupiter.api.Test
+import org.junit.jupiter.api.assertThrows
+
+/** IdentityClient.defaultHttpClient's read timeout: too long to end a 3 s server delay itself. */
+private const val SLOW_READ = 15_000L
 
 /**
  * Logout and revoke-all through the authenticator (OD-14 option B; owner
@@ -31,9 +35,6 @@ import org.junit.jupiter.api.Test
  * a local fake of identity, with the retry clock and sleep injected so no test
  * waits in real time.
  */
-/** OkHttp's normal read timeout: long enough that it cannot end a 3 s server delay itself. */
-private const val SLOW_READ = 15_000L
-
 @DisplayName("Sign-out orchestration")
 class SignOutAuthenticatorTest {
 
@@ -50,6 +51,13 @@ class SignOutAuthenticatorTest {
     /** Every proof the device signed, numbered, so each attempt's own proof is visible. */
     private val proofCount = AtomicInteger()
     private var onProof: () -> Unit = {}
+
+    /** Each request's route and the whole-call timeout it was sent with, in ms. */
+    private val callTimeouts: MutableList<Pair<String, Long>> = Collections.synchronizedList(mutableListOf())
+
+    /** The timeouts the sign-out attempts were given, in order. */
+    private fun signOutTimeouts(): List<Long> =
+        synchronized(callTimeouts) { callTimeouts.filter { it.first.startsWith("/v1/session/") }.map { it.second } }
 
     /** The retry clock and the waits, in place of real time. */
     private var clock = 0L
@@ -69,7 +77,13 @@ class SignOutAuthenticatorTest {
         retry: SignOutRetry = SignOutRetry(),
         readTimeoutMillis: Long = 500,
     ): IdentityAuthenticator {
-        val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS).build()
+        val http = IdentityClient.defaultHttpClient().newBuilder()
+            .readTimeout(readTimeoutMillis, TimeUnit.MILLISECONDS)
+            .addInterceptor { chain ->
+                callTimeouts += chain.request().url.encodedPath to chain.call().timeout().timeoutNanos() / 1_000_000
+                chain.proceed(chain.request())
+            }
+            .build()
         val proofs = DeviceProofs { _, _ ->
             onProof()
             "proof-${proofCount.incrementAndGet()}"
@@ -210,6 +224,7 @@ class SignOutAuthenticatorTest {
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits, "no attempt may start after the deadline")
+        assertEquals(listOf(20_000L, 500L), signOutTimeouts(), "each attempt gets exactly the time left")
         assertEquals(List(2) { "/v1/session/logout" to presented }, taken(2))
         assertEquals(StoredSessionResult.Absent, store.read(), "unconfirmed, the phone is still signed out (Q2)")
     }
@@ -223,6 +238,7 @@ class SignOutAuthenticatorTest {
         assertEquals(RevokeAllOutcome.Failed(IdentityError.Network), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits)
+        assertEquals(listOf(20_000L, 500L), signOutTimeouts())
         assertEquals(List(2) { "/v1/session/revoke-all" to presented }, taken(2))
         assertTrue(store.read() is StoredSessionResult.Present, "the session was removed without a confirmation")
         assertEquals(0, hookRuns.get())
@@ -238,6 +254,27 @@ class SignOutAuthenticatorTest {
         assertTrue(took < 2_500, "the first attempt ran ${took} ms past a 400 ms budget")
         assertTrue(waits.isEmpty(), "$waits")
         assertEquals(1, taken(1).size)
+        assertEquals(listOf(400L), signOutTimeouts())
+    }
+
+    @Test
+    @DisplayName("a late attempt is not wasted: an answer within the time left still confirms the sign-out")
+    fun lateAttemptAnsweredInTime() = runBlocking {
+        val auth = signedIn(readTimeoutMillis = SLOW_READ)
+        var signed = 0
+        onProof = { if (++signed == 1) clock += 18_000 }
+        server.enqueue(dropped())
+        server.enqueue(noContent().setHeadersDelay(200, TimeUnit.MILLISECONDS))
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), auth.signOut())
+        assertEquals(listOf(20_000L, 1_000L), signOutTimeouts())
+        assertEquals(2, taken(2).size)
+    }
+
+    @Test
+    @DisplayName("the retry policy refuses settings that would start an attempt after the deadline")
+    fun retryPolicyValidated() {
+        assertThrows<IllegalArgumentException> { SignOutRetry(deadlineMillis = 0) }
+        assertThrows<IllegalArgumentException> { SignOutRetry(delaysMillis = listOf(-1L)) }
     }
 
     @Test
