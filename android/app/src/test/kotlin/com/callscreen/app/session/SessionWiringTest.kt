@@ -195,6 +195,7 @@ class SessionWiringTest {
         val auth = authenticator()
         runBlocking { auth.isSignedIn() }
         val nav = graph(AegisDestinations.CALLS_FEED, signals(auth))
+        server.enqueue(MockResponse().setResponseCode(204)) // the server's logout
         runBlocking { auth.signOut() }
         compose.waitUntil(timeoutMillis = 5_000) { nav.routes() == listOf(AegisDestinations.SIGNED_OUT) }
         compose.onNodeWithText(s(SignedOutCopy.TITLE)).assertExists()

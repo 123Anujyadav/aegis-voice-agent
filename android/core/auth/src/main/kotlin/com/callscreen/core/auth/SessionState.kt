@@ -37,6 +37,9 @@ public enum class SessionEndCause {
     /** [IdentityAuthenticator.signOut] removed the session from this phone. */
     SIGNED_OUT_ON_THIS_DEVICE,
 
+    /** [IdentityAuthenticator.signOutEverywhere]: the server confirmed every session of the account ended. */
+    SIGNED_OUT_EVERYWHERE,
+
     /** The server confirmed the account's deletion. */
     ACCOUNT_DELETED,
     ;

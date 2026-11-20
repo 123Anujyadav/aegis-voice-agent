@@ -6,6 +6,8 @@ import com.callscreen.core.auth.AccessTokenProofs
 import com.callscreen.core.auth.AccountDeletionOutcome
 import com.callscreen.core.auth.EdgeApiClient
 import com.callscreen.core.auth.EnrolOutcome
+import com.callscreen.core.auth.GoogleNonceRequest
+import com.callscreen.core.auth.GoogleSignInNonces
 import com.callscreen.core.auth.IdentityAuthenticator
 import com.callscreen.core.datastore.session.DataStoreBlobStore
 import com.callscreen.core.datastore.session.EncryptedSessionStore
@@ -18,6 +20,7 @@ import com.callscreen.core.network.identity.IntegrityTokens
 import com.callscreen.core.network.identity.OtpChallenge
 import com.callscreen.core.security.dpop.DpopProofFactory
 import com.callscreen.core.security.dpop.DeviceProofKey
+import com.callscreen.core.security.dpop.GoogleNonce
 import com.callscreen.core.security.dpop.KeystoreProofKeys
 import com.callscreen.core.security.integrity.GooglePlayIntegritySource
 import com.callscreen.core.security.integrity.PlayIntegrityTokens
@@ -77,7 +80,17 @@ internal object IdentityModule {
         val store = EncryptedSessionStore(KeystoreSessionKey(), DataStoreBlobStore(context))
         // A confirmed deletion destroys the device key: the next sign-in from
         // this phone enrols a new one (docs/phase19/ACCOUNT-DELETION.md R3).
-        return IdentityGraph(IdentityAuthenticator(client, store, onAccountDeleted = key.holder::discard))
+        // Google sign-in's nonce comes from the same key that signs the
+        // proofs above. Credential Manager's state is cleared on sign-out in
+        // A3; until then onSignedOut is the authenticator's no-op default.
+        return IdentityGraph(
+            IdentityAuthenticator(
+                client,
+                store,
+                onAccountDeleted = key.holder::discard,
+                googleNonces = googleSignInNonces { key.proofs },
+            ),
+        )
     }
 
     @Provides
@@ -137,4 +150,15 @@ internal object IdentityModule {
         override suspend fun isSignedIn(): Boolean = false
         override suspend fun deleteAccount(): AccountDeletionOutcome = AccountDeletionOutcome.NotSignedIn
     }
+}
+
+/**
+ * Google sign-in's nonces (ADR-0035 D35.4), each from a fresh seed and the
+ * thumbprint of the key [proofs] returns: the SAME factory that signs every
+ * identity proof, so the server's recomputation from the proof's key matches.
+ * The factory is read on each call, after the key exists or is created.
+ */
+internal fun googleSignInNonces(proofs: () -> DpopProofFactory): GoogleSignInNonces = GoogleSignInNonces {
+    val seed = GoogleNonce.newSeed()
+    GoogleNonceRequest(GoogleNonce.of(proofs(), seed), seed)
 }

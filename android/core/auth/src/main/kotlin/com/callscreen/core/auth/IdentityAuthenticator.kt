@@ -10,6 +10,7 @@ import com.callscreen.core.network.identity.OtpChallenge
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -79,6 +80,57 @@ public sealed interface AccountDeletionOutcome {
     public data class Failed(val error: IdentityError) : AccountDeletionOutcome
 }
 
+/** The outcome of signing out on this phone (OD-14 option B; ADR-0035 D35.9). */
+public sealed interface SignOutOutcome {
+    /**
+     * Signed out on this phone: the session is removed, whatever the server
+     * answered (owner decision Q2). [serverConfirmed] is true when the server
+     * ended the session (204) or had already ended it (ERR_INVALID_TOKEN);
+     * false when it could not be reached or refused the request, and then the
+     * server session ends at its own expiry (at most 24 hours), or by signing
+     * out of all devices from another phone.
+     */
+    public data class SignedOut(val serverConfirmed: Boolean) : SignOutOutcome
+
+    /** No usable session on this phone: nothing was sent. */
+    public data object NotSignedIn : SignOutOutcome
+}
+
+/** The outcome of signing out of every device of the account. */
+public sealed interface RevokeAllOutcome {
+    /** The server confirmed (204): every session of the account ended, and this phone is signed out. */
+    public data object SignedOutEverywhere : RevokeAllOutcome
+
+    /**
+     * The server refused this session (already ended, for example by another
+     * device's sign-out). It was removed from this phone; whether the other
+     * devices are signed out is NOT known.
+     */
+    public data object SessionEnded : RevokeAllOutcome
+
+    /** No usable session on this phone: nothing was sent. */
+    public data object NotSignedIn : RevokeAllOutcome
+
+    /**
+     * No confirmation, after the bounded retries: nothing is known to be
+     * signed out, and the session is KEPT on this phone (owner decision Q2).
+     */
+    public data class Failed(val error: IdentityError) : RevokeAllOutcome
+}
+
+/**
+ * How often a sign-out request is tried (owner decision, A2): up to
+ * `delaysMillis.size + 1` attempts, waiting each delay in turn before the next,
+ * and no attempt is started once [deadlineMillis] has passed since the first.
+ * One attempt in flight is bounded by the HTTP client's own call timeout.
+ * Only a failure that may pass is retried: no answer, ERR_TEMPORARILY_UNAVAILABLE,
+ * or an unexpected server error (5xx).
+ */
+public class SignOutRetry(
+    public val delaysMillis: List<Long> = listOf(1_000L, 2_000L),
+    public val deadlineMillis: Long = 20_000L,
+)
+
 /**
  * The identity flow over the HTTP client and the encrypted session store.
  *
@@ -114,6 +166,21 @@ public class IdentityAuthenticator(
      * A failure in it does not change the outcome, which the server decided.
      */
     private val onAccountDeleted: () -> Unit = {},
+    /**
+     * Google sign-in's nonces, from the same device key that signs the proofs
+     * (GoogleSignIn.kt). Null: this build has no Google sign-in.
+     */
+    private val googleNonces: GoogleSignInNonces? = null,
+    /**
+     * Runs after a sign-out leaves this phone signed out (logout, or a
+     * revoke-all the server confirmed or refused as ended), outside the lock.
+     * The app clears Credential Manager's state here (ADR-0035 D35.9; A3). A
+     * failure in it does not change the outcome. The device key is kept (Q3).
+     */
+    private val onSignedOut: suspend () -> Unit = {},
+    private val signOutRetry: SignOutRetry = SignOutRetry(),
+    private val sleep: suspend (Long) -> Unit = { delay(it) },
+    private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 },
 ) {
     private val lock = Mutex()
     private val session = MutableStateFlow<SessionState>(SessionState.Unknown)
@@ -217,12 +284,167 @@ public class IdentityAuthenticator(
         }
     }
 
-    /** Signs out on this device: the stored session is removed. (Identity has no sign-out endpoint.) */
-    public suspend fun signOut() {
-        lock.withLock {
-            withContext(io) { store.clear() }
-            session.value = SessionState.SignedOut(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE)
+    /**
+     * Signs in, or signs up, with Google (ADR-0035 D35.4).
+     *
+     * 1. Refused at once, sending nothing, if a session is already stored
+     *    (owner decision: it is never replaced; sign out first).
+     * 2. A fresh nonce for this device's key is made (a new seed every call).
+     * 3. [credentials] asks Google for an ID token, OUTSIDE the lock: the
+     *    Google sheet can stay open for minutes, and refresh must not wait.
+     * 4. Under the lock, with the store read again (a session stored meanwhile
+     *    is AlreadySignedIn), the token is exchanged and the session stored as
+     *    at OTP sign-in.
+     *
+     * The ID token is single-use on the server, so nothing here resends it:
+     * after any failure, calling this again asks Google for a new one.
+     */
+    public suspend fun signInWithGoogle(credentials: GoogleCredentialSource): GoogleSignInOutcome {
+        val nonces = googleNonces ?: return GoogleSignInOutcome.NotConfigured
+        if (isSignedIn()) return GoogleSignInOutcome.AlreadySignedIn
+        val request = try {
+            withContext(io) { nonces.create() }
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // The device key could not be created or read: nothing was asked or sent.
+            return GoogleSignInOutcome.Failed(IdentityError.DeviceProofUnavailable)
         }
+        val idToken = when (val credential = credentials.idToken(request.nonce)) {
+            is GoogleCredentialResult.Token -> credential.idToken
+            GoogleCredentialResult.Cancelled -> return GoogleSignInOutcome.Cancelled
+            GoogleCredentialResult.NoCredential -> return GoogleSignInOutcome.NoGoogleAccount
+            GoogleCredentialResult.Unavailable -> return GoogleSignInOutcome.CredentialUnavailable
+        }
+        return lock.withLock {
+            withContext(io) {
+                if (readStore() is StoredSessionResult.Present) return@withContext GoogleSignInOutcome.AlreadySignedIn
+                when (val result = client.signInWithGoogle(idToken, request.seed)) {
+                    is IdentityResult.Failure -> when (result.error) {
+                        IdentityError.SignInRefused -> GoogleSignInOutcome.Refused
+                        IdentityError.SignInUnavailable -> GoogleSignInOutcome.Unavailable
+                        else -> GoogleSignInOutcome.Failed(result.error)
+                    }
+                    is IdentityResult.Success -> {
+                        val tokens = result.value
+                        val sessionId = tokens.sessionId ?: return@withContext GoogleSignInOutcome.Failed(IdentityError.UnexpectedResponse(200))
+                        val stored = StoredSession(sessionId, tokens.accessToken, tokens.refreshToken, nowSeconds() + tokens.expiresInSeconds)
+                        if (persist(stored)) {
+                            session.value = SessionState.SignedIn
+                            GoogleSignInOutcome.SignedIn
+                        } else {
+                            session.value = SessionState.SignedOut(SessionEndCause.STORAGE_FAILED)
+                            GoogleSignInOutcome.StorageFailed
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    /**
+     * Signs out on this phone, and asks the server to end the session
+     * (POST /v1/session/logout; OD-14 option B).
+     *
+     * Under the same lock as refresh, so the refresh token presented is the
+     * current one and stays current across the retries ([SignOutRetry]); each
+     * attempt carries a fresh proof, and a retry after a lost answer is
+     * answered 204 again. Whatever the server answers, the session is then
+     * removed from this phone (owner decision Q2), [sessionState] becomes
+     * SIGNED_OUT_ON_THIS_DEVICE, and [onSignedOut] runs. The device key is
+     * kept (Q3).
+     */
+    public suspend fun signOut(): SignOutOutcome {
+        val outcome = lock.withLock {
+            val signedOut = withContext(io) {
+                val stored = (readStore() as? StoredSessionResult.Present)?.session
+                    ?: return@withContext SignOutOutcome.NotSignedIn
+                val result = withSignOutRetry { client.logout(stored.sessionId, stored.refreshToken) }
+                val confirmed = result is IdentityResult.Success ||
+                    (result is IdentityResult.Failure && result.error == IdentityError.SessionEnded)
+                runCatching { store.clear() }
+                SignOutOutcome.SignedOut(confirmed)
+            }
+            // Published from the caller's context, as before A2, still under the lock.
+            if (signedOut is SignOutOutcome.SignedOut) session.value = SessionState.SignedOut(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE)
+            signedOut
+        }
+        if (outcome is SignOutOutcome.SignedOut) afterSignOut()
+        return outcome
+    }
+
+    /**
+     * Signs out of every device of the account (POST /v1/session/revoke-all),
+     * this one included, under the same lock and retries as [signOut].
+     *
+     * Success only when the server confirms (204, owner decision Q2): the
+     * session is then removed from this phone, [sessionState] becomes
+     * SIGNED_OUT_EVERYWHERE, and [onSignedOut] runs. A session the server
+     * refuses as ended is removed too, but reported as [RevokeAllOutcome.SessionEnded]:
+     * whether the other devices are signed out is not known. Any other failure
+     * keeps the session and reports [RevokeAllOutcome.Failed].
+     */
+    public suspend fun signOutEverywhere(): RevokeAllOutcome {
+        val outcome = lock.withLock {
+            val revoked = withContext(io) {
+                val stored = (readStore() as? StoredSessionResult.Present)?.session
+                    ?: return@withContext RevokeAllOutcome.NotSignedIn
+                when (val result = withSignOutRetry { client.revokeAll(stored.sessionId, stored.refreshToken) }) {
+                    is IdentityResult.Success -> {
+                        runCatching { store.clear() }
+                        RevokeAllOutcome.SignedOutEverywhere
+                    }
+                    is IdentityResult.Failure -> if (result.error == IdentityError.SessionEnded) {
+                        runCatching { store.clear() }
+                        RevokeAllOutcome.SessionEnded
+                    } else {
+                        RevokeAllOutcome.Failed(result.error)
+                    }
+                }
+            }
+            // Published from the caller's context, as signOut does, still under the lock.
+            when (revoked) {
+                RevokeAllOutcome.SignedOutEverywhere -> session.value = SessionState.SignedOut(SessionEndCause.SIGNED_OUT_EVERYWHERE)
+                RevokeAllOutcome.SessionEnded -> session.value = SessionState.SignedOut(SessionEndCause.SESSION_ENDED)
+                else -> Unit
+            }
+            revoked
+        }
+        if (outcome == RevokeAllOutcome.SignedOutEverywhere || outcome == RevokeAllOutcome.SessionEnded) afterSignOut()
+        return outcome
+    }
+
+    /** [onSignedOut], outside the lock; a failure in it changes nothing. */
+    private suspend fun afterSignOut() {
+        try {
+            onSignedOut()
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            // Best effort: the phone is signed out whatever clearing other state did.
+        }
+    }
+
+    /**
+     * [call], retried per [signOutRetry] while it fails in a way that may pass.
+     * Each call signs a fresh proof (IdentityClient never resends one).
+     */
+    private suspend fun <T> withSignOutRetry(call: () -> IdentityResult<T>): IdentityResult<T> {
+        val start = elapsedMillis()
+        var result = call()
+        for (wait in signOutRetry.delaysMillis) {
+            if (result !is IdentityResult.Failure || !mayPass(result.error)) return result
+            if (elapsedMillis() - start + wait >= signOutRetry.deadlineMillis) return result
+            sleep(wait)
+            result = call()
+        }
+        return result
+    }
+
+    private fun mayPass(error: IdentityError): Boolean = when (error) {
+        IdentityError.Network, IdentityError.TemporarilyUnavailable -> true
+        is IdentityError.UnexpectedResponse -> error.status >= SERVER_ERROR
+        else -> false
     }
 
     private suspend fun refresh(session: StoredSession): AuthState =
@@ -278,5 +500,7 @@ public class IdentityAuthenticator(
     public companion object {
         /** Refresh this long before the reported expiry: the server's clock-skew allowance. */
         public const val REFRESH_MARGIN_SECONDS: Long = 60
+
+        private const val SERVER_ERROR = 500
     }
 }

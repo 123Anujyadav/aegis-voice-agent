@@ -79,7 +79,8 @@ internal object SignedOutCopy {
 
     @StringRes
     fun reason(cause: SessionEndCause?): Int? = when (cause) {
-        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE -> YOU_SIGNED_OUT
+        // Signing out of every device reuses this message for now (owner decision, A2); A4 may refine it.
+        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE -> YOU_SIGNED_OUT
         SessionEndCause.STORED_SESSION_UNRECOVERABLE -> NOT_VERIFIED
         else -> null
     }

@@ -326,6 +326,7 @@ class IdentityAuthenticatorTest {
         auth.enrol(requestId, "123456")
         val state = auth.accessToken()
         assertFalse(state.toString().contains("secret-access"), state.toString())
+        server.enqueue(MockResponse().setResponseCode(204)) // the server's logout
         auth.signOut()
         assertEquals(AuthState.SignedOut(SignedOutReason.NOT_SIGNED_IN), auth.accessToken())
     }
@@ -344,9 +345,10 @@ class IdentityAuthenticatorTest {
         assertEquals(SessionState.SignedIn, auth.sessionState.value)
         assertTrue(auth.isSignedIn())
         assertEquals(SessionState.SignedIn, auth.sessionState.value)
+        assertEquals(1, server.requestCount, "observing the session sent something")
+        server.enqueue(MockResponse().setResponseCode(204)) // the server's logout
         auth.signOut()
         assertEquals(out(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE), auth.sessionState.value)
-        assertEquals(1, server.requestCount, "observing the session sent something")
     }
 
     @Test
