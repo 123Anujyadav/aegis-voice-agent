@@ -6,32 +6,34 @@
 
 ## 1. The plan's decisions (owner, 2026-11-14)
 
-The plan proposed each; the owner approved all seven as proposed.
+The plan (Claude Code, 2026-11-14) proposed each decision. The owner's A1 authorization of 2026-11-14 (14:31 UTC) states: **"The owner has approved all seven M1 decisions (Q1–Q7)"**, and restates each one, quoted in the second column. Where the plan's proposal said more than the owner's restatement, the extra is marked *(plan)*.
 
-| # | Decision | Where it shows |
+| # | Decision as proposed in the plan | The owner's restatement (2026-11-14) | Where it shows |
+|---|---|---|---|
+| **Q1** | The phone-number step is removed from the M1 onboarding path; its code is kept (ADR-0035: SMS sign-in is not offered while it is in force) | "Remove phone-number onboarding step in the future A4 UI task, preserving existing code." | A4: onboarding goes Welcome → SIM → "Continue with Google"; no route leads to the phone-number screen (a debug-only start option can still open it) |
+| **Q2** | Sign-out (logout) **always** signs this phone out, with a bounded server retry; sign-out of all devices (revoke-all) reports success **only** when the server confirms it | "Local logout behavior and server-confirmed revoke-all behavior are for the future authenticator/UI integration." | A2 (`IdentityAuthenticator.signOut` / `signOutEverywhere`), A4 (Settings) |
+| **Q3** | The device key is kept on sign-out; it is destroyed only after a confirmed account deletion, as before | "Preserve device key on sign-out; destroy it only on account deletion." | A2; `IdentityModule` (`onAccountDeleted = key.holder::discard` is the only call) |
+| **Q4** | No backend test hook for a fake Google key server; MockWebServer on Android plus the backend's own tests | "MockWebServer plus backend tests; no test-only backend hook." | A1, A2 tests. The Go verifier's key-URL override is an in-process test seam (an unexported field set only by Go tests, loopback or Google only), not a setting of the deployed server |
+| **Q5** | Play Integrity left unset for M1; sessions recorded as unverified | "Play Integrity remains deferred/unset for M1." | No Play Integrity change in A1–A5 |
+| **Q6** | Google sign-in for the internal-track release and staging *(plan: staging with a shared staging signing key)*; debug builds optional | "Staging and internal release are intended targets; debug optional." | The build value `GOOGLE_SERVER_CLIENT_ID` (A3); a release requires it. **Staging builds are still signed with each machine's debug key:** the shared staging key the plan proposed does not exist yet (an owner-held key, part of the external setup) |
+| **Q7** | External setup order: the package name (D2) → the Google Cloud project and OAuth clients → the domain (B3) and staging (R2), including identity's egress to Google → Play (X1, X2, R3) | "External setup follows the approved order, with separate approval for each external action." (and: "Do not interpret approval of Q1–Q7 as approval to create external resources or credentials.") | `GOOGLE-SIGNIN-DEVICE-TEST-CHECKLIST.md` §1; the same order as `AUTH-DECISIONS-2026-11-13.md` decision 8 |
+
+## 2. A2's decisions (owner, 2026-11-20, 03:20 UTC)
+
+Quoted from the owner's approval:
+
+| # | Decision | Notes |
 |---|---|---|
-| **Q1** | **Onboarding:** the phone-number step is removed from the M1 onboarding path; its code is kept (ADR-0035: SMS sign-in is not offered while it is in force) | A4: onboarding goes Welcome → SIM → "Continue with Google"; no route leads to the phone-number screen |
-| **Q2** | **Offline sign-out:** sign-out (logout) **always** signs this phone out, with a bounded server retry; sign-out of all devices (revoke-all) reports success **only** when the server confirms it | A2 (`IdentityAuthenticator.signOut` / `signOutEverywhere`), A4 (Settings copy) |
-| **Q3** | **Device key on sign-out:** kept. It is destroyed only after a confirmed account deletion, as before | A2 |
-| **Q4** | **Google sign-in in CI:** no backend test hook for a fake Google key server; MockWebServer on Android plus the backend's own tests | A1, A2 tests |
-| **Q5** | **Play Integrity at M1:** left unset; sessions are recorded as unverified | No change made |
-| **Q6** | **Which builds get Google sign-in:** the internal-track release, and staging with a shared staging signing key; debug builds optional | Build value `GOOGLE_SERVER_CLIENT_ID` (A3) |
-| **Q7** | **External setup order:** the package name (D2) → the Google Cloud project and OAuth clients → the domain (B3) and staging (R2), including identity's egress to Google → Play (X1, X2, R3). Each item approved separately, as in `AUTH-DECISIONS-2026-11-13.md` decision 8 | `GOOGLE-SIGNIN-DEVICE-TEST-CHECKLIST.md` §1 |
+| **1** | "Retry policy: maximum 3 attempts, 1-second and 2-second backoffs, approximately 20-second overall deadline." | Made strict by the M1 remediation below |
+| **2** | "Add `SessionEndCause.SIGNED_OUT_EVERYWHERE` and initially reuse the existing signed-out message." | A2 reused "You signed out."; A4 gave it its own line, "You signed out of all devices." That wording is new copy, **not yet reviewed by the owner** |
+| **3** | "Google Sign-In returns `AlreadySignedIn` when a session already exists. Do not replace the existing session." | Implemented in A2. How the UI treats it is A4's choice, not part of the decision: onboarding continues with the existing session (nothing is asked of Google). The owner may confirm or change that |
+| **4** | "Use the development server's test-only OTP sign-in fixture for live logout and revoke-all contract tests, without introducing Google credentials." | `IdentityLiveContractTest` (`+919000000003`, `+919000000004`); run in CI only, never yet |
 
-## 2. A2's decisions (owner, 2026-11-20)
+**Remediation M1 (owner, 2026-11-20, 03:56 UTC):** "enforce the remaining overall deadline on every logout and revoke-all HTTP attempt". Implemented in A2 commits `ac94bf8` and `491aea6`.
 
-| # | Decision |
-|---|---|
-| **1** | Sign-out retry policy: at most 3 attempts, 1 s then 2 s apart, within about 20 s in all |
-| **2** | A new end-of-session cause `SIGNED_OUT_EVERYWHERE`, reusing the existing "You signed out." text until A4 (A4 gave it "You signed out of all devices.") |
-| **3** | Google sign-in with a session already stored returns `AlreadySignedIn` and never replaces it |
-| **4** | The live contract tests use the development server's test-only OTP fixture for logout and revoke-all; no Google credentials |
+## 3. M1's acceptance criteria for this work (proposed, not separately approved)
 
-**Remediation M1 (owner, 2026-11-20):** every sign-out attempt is bounded to the time left in the 20-second budget (A2 commits `ac94bf8`, `491aea6`).
-
-## 3. M1's acceptance criteria for this work
-
-From the plan (§11), built on OD-10's exit evidence and the owner's decision 6 of 2026-11-13:
+**As proposed in the plan (§11, 2026-11-14).** The owner approved the plan's decisions Q1–Q7, not these criteria as such; the owner-adopted exit evidence for M1 is OD-10's ([`OD-10-DECISION-2026-11-09.md`](OD-10-DECISION-2026-11-09.md)), and sign-out and revoke-all are in M1 by `AUTH-DECISIONS-2026-11-13.md` decision 6 (OD-14 option B). Proposed:
 
 - a release run of `release-android.yml` from the protected Environment, and the `.aab` on Play's internal track;
 - **at least one** allowlisted tester (target 3–4) signs up and signs in with Google on a physical phone against staging;
