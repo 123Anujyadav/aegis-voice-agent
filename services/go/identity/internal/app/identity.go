@@ -906,6 +906,12 @@ const (
 	// decision of 2026-11-20), once per revocation; it is still emitted when
 	// the revocation failed, because the reuse happened either way.
 	EventRefreshTokenReused SecurityEventType = "identity.refresh.token_reused"
+	// EventRefreshForeignKeyProof records a refresh that presented the
+	// session's CURRENT refresh token with a valid DPoP proof from a key other
+	// than the session's (F1 option E, owner decision of 2026-11-20): the token
+	// left the device without its key. The request is refused and nothing
+	// changes; the event is the monitoring signal.
+	EventRefreshForeignKeyProof SecurityEventType = "identity.refresh.foreign_key_proof"
 	// EventDeviceEnrolled records a device-key enrolment: a verified code
 	// that created a device-bound session (ADR-0010 §10 "audit logging for
 	// enrolment").
@@ -1565,7 +1571,7 @@ func verifySessionProof(ctx context.Context, verifier *dpop.Verifier, session *U
 		return nil, err
 	}
 	if verified.JKT != session.DeviceKeyThumbprint {
-		return nil, fmt.Errorf("%w: proof key is not the enrolled key", ErrInvalidDeviceProof)
+		return nil, fmt.Errorf("%w: %w", ErrInvalidDeviceProof, dpop.ErrKeyMismatch)
 	}
 	return verified, nil
 }
@@ -2014,6 +2020,12 @@ func (s *IdentityService) RefreshTokenWithDeviceProofAndIntegrity(ctx context.Co
 	}
 	verified, err := verifySessionProof(ctx, s.refreshProof, session, method, proof)
 	if err != nil {
+		// The session's CURRENT refresh token, with a valid proof from another
+		// key, means the token left the device without its key (F1 option E):
+		// recorded, and refused like any wrong-key proof. Nothing changes.
+		if errors.Is(err, dpop.ErrKeyMismatch) && equalHash(session.RefreshTokenHash, s.refreshTokenHash(oldRefreshToken)) {
+			s.audit(SecurityEvent{Type: EventRefreshForeignKeyProof, At: time.Now(), SessionID: sessionID})
+		}
 		return "", "", err
 	}
 	// Compared as keyed hashes, in constant time: the store holds no raw

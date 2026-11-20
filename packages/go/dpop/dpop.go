@@ -244,7 +244,76 @@ type rules struct {
 	now        func() time.Time
 }
 
-func invalid(reason string) error { return fmt.Errorf("%w: %s", ErrInvalidProof, reason) }
+// Reason classifies why a proof was refused, from a closed set, so a counter
+// can be labelled by it without an unbounded label value (F1, option E). The
+// refusal's text is unchanged; the reason only groups it.
+type Reason string
+
+// The reasons a proof is refused.
+const (
+	// ReasonMalformed: the proof's encoding, header, key or claim set is not
+	// this profile's.
+	ReasonMalformed Reason = "malformed"
+	// ReasonSignature: the signature is not canonical or does not verify.
+	ReasonSignature Reason = "signature"
+	// ReasonMethod: htm is not the request's method.
+	ReasonMethod Reason = "method"
+	// ReasonURL: htu is not the configured canonical URL.
+	ReasonURL Reason = "url"
+	// ReasonAccessTokenBinding: ath is absent where required, present where
+	// not accepted, or does not match the access token.
+	ReasonAccessTokenBinding Reason = "access_token_binding"
+	// ReasonWrongKey: the proof is valid but signed by a key other than the
+	// one the token or session is bound to.
+	ReasonWrongKey Reason = "wrong_key"
+	// ReasonStale: iat is older than the verifier's maximum age.
+	ReasonStale Reason = "stale"
+	// ReasonFuture: iat is further ahead than the verifier's skew allows.
+	ReasonFuture Reason = "future"
+	// ReasonReplayed: the proof's jti was already presented.
+	ReasonReplayed Reason = "replayed"
+	// ReasonOther: anything else (a verifier misuse, or an error that is not
+	// a refusal).
+	ReasonOther Reason = "other"
+)
+
+// Reasons is every Reason, for a closed metric vocabulary.
+var Reasons = []Reason{
+	ReasonMalformed, ReasonSignature, ReasonMethod, ReasonURL, ReasonAccessTokenBinding,
+	ReasonWrongKey, ReasonStale, ReasonFuture, ReasonReplayed, ReasonOther,
+}
+
+// refusal is an ErrInvalidProof with its Reason. Its text is exactly what
+// invalid produced before reasons existed: "dpop: invalid proof: <why>".
+type refusal struct {
+	reason Reason
+	why    string
+}
+
+func (e *refusal) Error() string { return ErrInvalidProof.Error() + ": " + e.why }
+func (e *refusal) Unwrap() error { return ErrInvalidProof }
+
+func invalid(reason Reason, why string) error { return &refusal{reason: reason, why: why} }
+
+// ErrKeyMismatch is the refusal a caller returns when a proof verified but
+// was signed by a key other than the one its session is bound to (identity's
+// refresh and deletion compare the key after Verify). It matches
+// ErrInvalidProof, and RefusalReason reports ReasonWrongKey.
+var ErrKeyMismatch error = &refusal{reason: ReasonWrongKey, why: "the proof key is not the key the session is bound to"}
+
+// RefusalReason is err's Reason: ReasonReplayed for a replay, the refusal's
+// own reason for any other ErrInvalidProof from this package, and ReasonOther
+// otherwise.
+func RefusalReason(err error) Reason {
+	if errors.Is(err, ErrReplayed) {
+		return ReasonReplayed
+	}
+	var r *refusal
+	if errors.As(err, &r) {
+		return r.reason
+	}
+	return ReasonOther
+}
 
 // decodeStrict decodes exactly one JSON object under the shared strict rules
 // (accesstoken.DecodeStrictJSON): no unknown, duplicate or non-lower-case
@@ -293,11 +362,11 @@ func (v *Verifier) Verify(ctx context.Context, proof, method string) (*Verified,
 // verify is every check, for both profiles, in one place.
 func verify(ctx context.Context, proof, method string, rl rules) (*Verified, error) {
 	if len(proof) > MaxProofBytes {
-		return nil, invalid("proof exceeds the size limit")
+		return nil, invalid(ReasonMalformed, "proof exceeds the size limit")
 	}
 	parts := strings.Split(proof, ".")
 	if len(parts) != 3 || parts[0] == "" || parts[1] == "" || parts[2] == "" {
-		return nil, invalid("not a three-segment compact JWS")
+		return nil, invalid(ReasonMalformed, "not a three-segment compact JWS")
 	}
 	pub, err := proofKey(parts[0])
 	if err != nil {
@@ -310,11 +379,11 @@ func verify(ctx context.Context, proof, method string, rl rules) (*Verified, err
 	// Only now is the payload read.
 	rawClaims, err := b64.DecodeString(parts[1])
 	if err != nil {
-		return nil, invalid("payload is not canonical unpadded base64url")
+		return nil, invalid(ReasonMalformed, "payload is not canonical unpadded base64url")
 	}
 	var c claims
 	if err = decodeStrict(rawClaims, &c); err != nil {
-		return nil, invalid("payload is not exactly this profile's claims")
+		return nil, invalid(ReasonMalformed, "payload is not exactly this profile's claims")
 	}
 	iat, now, err := rl.checkClaims(&c, method)
 	if err != nil {
@@ -323,12 +392,12 @@ func verify(ctx context.Context, proof, method string, rl rules) (*Verified, err
 
 	jkt, err := accesstoken.ThumbprintP256(pub)
 	if err != nil {
-		return nil, invalid("jwk thumbprint could not be computed")
+		return nil, invalid(ReasonMalformed, "jwk thumbprint could not be computed")
 	}
 	// The binding is checked before the reservation: a proof made with any key
 	// but the token's reserves nothing.
 	if rl.jkt != "" && subtle.ConstantTimeCompare([]byte(jkt), []byte(rl.jkt)) != 1 {
-		return nil, invalid("the proof key is not the key the access token is bound to")
+		return nil, invalid(ReasonWrongKey, "the proof key is not the key the access token is bound to")
 	}
 	if err := rl.reserve(ctx, jkt, c.JTI, iat, now); err != nil {
 		return nil, err
@@ -341,26 +410,26 @@ func verify(ctx context.Context, proof, method string, rl rules) (*Verified, err
 func proofKey(segment string) (*ecdsa.PublicKey, error) {
 	rawHeader, err := b64.DecodeString(segment)
 	if err != nil {
-		return nil, invalid("header is not canonical unpadded base64url")
+		return nil, invalid(ReasonMalformed, "header is not canonical unpadded base64url")
 	}
 	// A private-key member is named in its own error: it is the one header
 	// fault that means a client has mishandled its key.
 	if bytes.Contains(rawHeader, []byte(`"d"`)) {
-		return nil, invalid("the jwk carries private key material")
+		return nil, invalid(ReasonMalformed, "the jwk carries private key material")
 	}
 	var h header
 	if err = decodeStrict(rawHeader, &h); err != nil {
-		return nil, invalid("header is not exactly {typ, alg, jwk} with jwk exactly {kty, crv, x, y}")
+		return nil, invalid(ReasonMalformed, "header is not exactly {typ, alg, jwk} with jwk exactly {kty, crv, x, y}")
 	}
 	if h.Typ != Type {
-		return nil, invalid("unsupported type")
+		return nil, invalid(ReasonMalformed, "unsupported type")
 	}
 	if h.Alg != Algorithm {
-		return nil, invalid("unsupported algorithm")
+		return nil, invalid(ReasonMalformed, "unsupported algorithm")
 	}
 	pub, err := h.JWK.publicKey()
 	if err != nil {
-		return nil, invalid("jwk is not a valid EC P-256 public key")
+		return nil, invalid(ReasonMalformed, "jwk is not a valid EC P-256 public key")
 	}
 	return pub, nil
 }
@@ -369,12 +438,12 @@ func proofKey(segment string) (*ecdsa.PublicKey, error) {
 func verifyES256(pub *ecdsa.PublicKey, parts []string) error {
 	sig, err := b64.DecodeString(parts[2])
 	if err != nil || len(sig) != 64 {
-		return invalid("signature is not a canonical 64-byte ES256 signature")
+		return invalid(ReasonSignature, "signature is not a canonical 64-byte ES256 signature")
 	}
 	digest := sha256.Sum256([]byte(parts[0] + "." + parts[1]))
 	r, s := new(big.Int).SetBytes(sig[:32]), new(big.Int).SetBytes(sig[32:])
 	if !ecdsa.Verify(pub, digest[:], r, s) {
-		return invalid("signature does not verify")
+		return invalid(ReasonSignature, "signature does not verify")
 	}
 	return nil
 }
@@ -383,30 +452,30 @@ func verifyES256(pub *ecdsa.PublicKey, parts []string) error {
 // the proof's issue time and the instant the checks used.
 func (rl rules) checkClaims(c *claims, method string) (iat, now time.Time, err error) {
 	if !printableJTI(c.JTI) {
-		return time.Time{}, time.Time{}, invalid("jti is missing or too long")
+		return time.Time{}, time.Time{}, invalid(ReasonMalformed, "jti is missing or too long")
 	}
 	if c.HTM != method {
-		return time.Time{}, time.Time{}, invalid("htm does not match the request method")
+		return time.Time{}, time.Time{}, invalid(ReasonMethod, "htm does not match the request method")
 	}
 	if c.HTU != rl.htu {
-		return time.Time{}, time.Time{}, invalid("htu does not match the request URL")
+		return time.Time{}, time.Time{}, invalid(ReasonURL, "htu does not match the request URL")
 	}
 	switch {
 	case rl.ath == "" && c.ATH != nil:
-		return time.Time{}, time.Time{}, invalid("ath is not accepted on this endpoint")
+		return time.Time{}, time.Time{}, invalid(ReasonAccessTokenBinding, "ath is not accepted on this endpoint")
 	case rl.ath != "" && (c.ATH == nil || subtle.ConstantTimeCompare([]byte(*c.ATH), []byte(rl.ath)) != 1):
-		return time.Time{}, time.Time{}, invalid("ath does not match the presented access token")
+		return time.Time{}, time.Time{}, invalid(ReasonAccessTokenBinding, "ath does not match the presented access token")
 	}
 	if c.IAT == nil {
-		return time.Time{}, time.Time{}, invalid("iat is missing")
+		return time.Time{}, time.Time{}, invalid(ReasonMalformed, "iat is missing")
 	}
 	now = rl.now()
 	iat = time.Unix(*c.IAT, 0)
 	if iat.After(now.Add(rl.futureSkew)) {
-		return time.Time{}, time.Time{}, invalid("iat is in the future")
+		return time.Time{}, time.Time{}, invalid(ReasonFuture, "iat is in the future")
 	}
 	if now.Sub(iat) > rl.maxAge {
-		return time.Time{}, time.Time{}, invalid("proof is stale")
+		return time.Time{}, time.Time{}, invalid(ReasonStale, "proof is stale")
 	}
 	return iat, now, nil
 }
@@ -467,7 +536,7 @@ func AccessTokenHash(accessToken string) string {
 // required; an empty one is a refusal, never a relaxation.
 func (v *RequestVerifier) Verify(ctx context.Context, proof, method, htu, accessToken, tokenJKT string) (*Verified, error) {
 	if htu == "" || accessToken == "" || tokenJKT == "" || method == "" {
-		return nil, invalid("the request context for verification is incomplete")
+		return nil, invalid(ReasonOther, "the request context for verification is incomplete")
 	}
 	return verify(ctx, proof, method, rules{
 		htu: htu, ath: AccessTokenHash(accessToken), jkt: tokenJKT,

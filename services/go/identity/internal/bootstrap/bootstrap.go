@@ -257,6 +257,14 @@ func checkCanonicalURLs(cfg SecurityConfig) error {
 		if u.Scheme != "https" {
 			return fmt.Errorf("%w: %s_%s must be https: the app signs proofs only for https URLs", ErrInvalidConfig, EnvPrefix, c.name)
 		}
+		// The app builds htu with OkHttp, which lower-cases the host and drops
+		// the default port. A canonical URL with an upper-case host or an
+		// explicit :443 is a valid URL that no app proof can match: it would
+		// start cleanly and then refuse every proof (F1). Refuse it here.
+		if u.Hostname() != strings.ToLower(u.Hostname()) || u.Port() == "443" || strings.HasSuffix(u.Host, ":") {
+			return fmt.Errorf("%w: %s_%s must use a lower-case host and no explicit default port (:443), as the app writes it",
+				ErrInvalidConfig, EnvPrefix, c.name)
+		}
 	}
 	// The app signs every proof with ONE identity origin (its configured
 	// base URL plus the route), and deletion's URL is derived from refresh's

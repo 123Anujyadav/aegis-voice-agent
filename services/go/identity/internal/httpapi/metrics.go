@@ -7,6 +7,7 @@ import (
 	"strings"
 	"sync/atomic"
 
+	"github.com/callscreen/callscreen-platform/packages/go/dpop"
 	"github.com/callscreen/callscreen-platform/packages/go/metrics"
 	"github.com/callscreen/callscreen-platform/packages/go/metricsexport"
 	"github.com/callscreen/callscreen-platform/services/go/identity/internal/app"
@@ -69,6 +70,12 @@ const MetricDeletionCodeDeliveries = "identity_deletion_code_deliveries_total"
 // document azp for Android tokens; this shows which it is. No id is a label.
 const MetricGoogleAuthorizedParty = "identity_google_authorized_party_total"
 
+// MetricProofRefusals counts refused DPoP proofs by endpoint and reason (F1
+// option E). Reasons are dpop's closed set (dpop.Reasons), so a wrong canonical
+// URL ("url"), phone clocks ("stale", "future") or a token used with another
+// key ("wrong_key") show up as what they are.
+const MetricProofRefusals = "identity_dpop_proof_refusals_total"
+
 // ProviderOther is the provider label for a name that is not a valid
 // otpdelivery provider name.
 const ProviderOther = "other"
@@ -110,6 +117,7 @@ type Metrics struct {
 	deliveries   *metrics.Counter
 	deletionSent *metrics.Counter
 	googleAZP    *metrics.Counter
+	refusals     *metrics.Counter
 }
 
 // NewMetrics registers the API's instruments in a fresh registry.
@@ -125,6 +133,7 @@ func NewMetrics() *Metrics {
 		deliveries:   reg.Counter(MetricOtpDeliveries, "provider", "outcome"),
 		deletionSent: reg.Counter(MetricDeletionCodeDeliveries, "provider", "outcome"),
 		googleAZP:    reg.Counter(MetricGoogleAuthorizedParty, "kind"),
+		refusals:     reg.Counter(MetricProofRefusals, "endpoint", "reason"),
 	}
 }
 
@@ -174,7 +183,7 @@ func (m *Metrics) ObserveAuditFailure(t app.SecurityEventType) {
 // new type can add an unbounded label value.
 func securityEventLabel(t app.SecurityEventType) string {
 	switch t {
-	case app.EventOtpVerificationFailed, app.EventOtpLockout, app.EventRefreshTokenReused, app.EventDeviceEnrolled,
+	case app.EventOtpVerificationFailed, app.EventOtpLockout, app.EventRefreshTokenReused, app.EventRefreshForeignKeyProof, app.EventDeviceEnrolled,
 		app.EventDeviceReenrolled, app.EventIntegrityRestricted, app.EventIntegrityRejected, app.EventAccountDeleted,
 		app.EventSessionLoggedOut, app.EventSessionsRevokedAll:
 		return string(t)
@@ -291,6 +300,15 @@ func withDecision(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		next.ServeHTTP(w, r.WithContext(context.WithValue(r.Context(), decisionKey{}, &decision{})))
 	})
+}
+
+// proofRefused counts one refused proof under the request's endpoint and the
+// refusal's reason. A nil m counts nothing.
+func (m *Metrics) proofRefused(r *http.Request, err error) {
+	if m == nil {
+		return
+	}
+	m.refusals.Inc(endpointFor(r.URL.Path), string(dpop.RefusalReason(err)))
 }
 
 // record counts the request's outcome, once. A nil m counts nothing.

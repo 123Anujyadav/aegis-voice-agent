@@ -461,3 +461,59 @@ func TestRefreshProof_SigningFailureRotatesNothing(t *testing.T) {
 		t.Errorf("retry with the unrotated token and a fresh proof: %v", err)
 	}
 }
+
+// F1 option E: the session's CURRENT refresh token with a valid proof from
+// another key is refused, changes nothing, and is recorded as
+// EventRefreshForeignKeyProof, carrying dpop.ErrKeyMismatch. A superseded
+// token with another key's proof is the same refusal without the event (and
+// without reuse handling: R1 verifies the proof first). Refusals for any other
+// reason are never recorded as a foreign key.
+func TestRefreshProof_ForeignKeyWithTheCurrentTokenIsRecorded(t *testing.T) {
+	r, k, sess := newRefreshRig(context.Background(), t)
+	ctx := context.Background()
+	aud := &recordingSecurityAuditor{}
+	r.svc.SetSecurityAuditor(aud)
+	other := deviceKey(t)
+
+	_, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, sess.RefreshToken, "POST", r.refreshProof(t, other, "f1"))
+	if !errors.Is(err, ErrInvalidDeviceProof) || !errors.Is(err, dpop.ErrKeyMismatch) || dpop.RefusalReason(err) != dpop.ReasonWrongKey {
+		t.Fatalf("err = %v (reason %q), want a wrong_key ErrInvalidDeviceProof", err, dpop.RefusalReason(err))
+	}
+	r.assertUnrotated(ctx, t, sess.SessionID, sess.RefreshToken)
+	ev := aud.snapshot()
+	if len(ev) != 1 || ev[0].Type != EventRefreshForeignKeyProof || ev[0].SessionID != sess.SessionID {
+		t.Fatalf("events = %+v, want one foreign-key event for the session", ev)
+	}
+
+	// Other refusals are not a foreign key: a bad proof with the current
+	// token, or another key's valid proof with a token that is not the
+	// session's.
+	for name, c := range map[string]struct{ token, proof string }{
+		"garbage":           {sess.RefreshToken, "a.b.c"},
+		"own key, bad htm":  {sess.RefreshToken, dpopProof(t, k, k, "f2", "GET", refreshHTU, r.clock.now())},
+		"other key, stale":  {sess.RefreshToken, dpopProof(t, other, other, "f3", "POST", refreshHTU, r.clock.now().Add(-2*time.Minute))},
+		"other key, forged": {"not-the-session-token", r.refreshProof(t, other, "f4")},
+	} {
+		if _, _, rerr := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, c.token, "POST", c.proof); !errors.Is(rerr, ErrInvalidDeviceProof) {
+			t.Fatalf("%s: err = %v", name, rerr)
+		}
+	}
+	if n := countType(aud.snapshot(), EventRefreshForeignKeyProof); n != 1 {
+		t.Fatalf("foreign-key events = %d after other refusals, want still 1", n)
+	}
+
+	// Rotate, then present the superseded token with another key's proof:
+	// refused, nothing revoked, nothing recorded.
+	_, current, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, sess.RefreshToken, "POST", r.refreshProof(t, k, "f5"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, sess.RefreshToken, "POST", r.refreshProof(t, other, "f6")); !errors.Is(err, dpop.ErrKeyMismatch) {
+		t.Fatalf("superseded + other key: err = %v", err)
+	}
+	r.assertUnrotated(ctx, t, sess.SessionID, current)
+	ev = aud.snapshot()
+	if countType(ev, EventRefreshForeignKeyProof) != 1 || countType(ev, EventRefreshTokenReused) != 0 {
+		t.Fatalf("events = %+v, want no new foreign-key or reuse event", ev)
+	}
+}

@@ -620,6 +620,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 	case errors.Is(err, app.ErrMalformedGoogleSignIn):
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_INPUT")
 	case errors.Is(err, app.ErrInvalidDeviceProof):
+		h.m.proofRefused(r, err)
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_DPOP_PROOF")
 	case errors.Is(err, app.ErrPlayIntegrityFailed):
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_INTEGRITY_TOKEN")
