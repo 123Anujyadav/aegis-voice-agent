@@ -1,5 +1,7 @@
 # Refresh-token controls: threat analysis
 
+> **Dated note, 2026-11-20 (the text below is unchanged):** re-assessed after G3 and Android A2–A4 in [`M1-SECURITY-CLOSURE-2026-11-20.md`](M1-SECURITY-CLOSURE-2026-11-20.md) (§6: R1 assessed with a proof-first proposal; a new item, a lost refresh response turning an honest client into a "reuse", is §6.4). Nothing is decided there.
+
 - **Question (Phase 19, task 5):** would further refresh-token controls
   (rate limiting, changes to reuse handling) reduce real risk?
 - **Base:** checked against the code on `main` at `c6cecf9`.

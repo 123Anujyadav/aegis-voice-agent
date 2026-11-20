@@ -62,7 +62,7 @@ Written by Claude Code under the 2026-11-20 working authorization; **none of it 
 | **C. Session-bound tokens** | Add the session id to access tokens; edge-api checks revocation (a lookup or a short cache, or a revocation feed) | A design (new ADR), edge-api ↔ identity coupling, latency, an outage mode to decide | Effectively immediate revocation |
 | **D. A short revocation list** | Identity publishes revoked sessions; edge-api caches them briefly | Similar to C, simpler data | Near-immediate |
 
-**Recommendation:** **A for M1**, as a recorded, owner-accepted risk; then **C (or D) before M2 or before edge-api serves any personal data**, whichever comes first, under a new ADR. B is an acceptable interim if C slips. The A51 spec's own line ("a revocation that takes effect in fifteen minutes is not a security control") stays true until then; the copy does not claim otherwise.
+**Recommendation:** **A for M1** (if the owner chooses it, it becomes a recorded risk the owner has accepted; **it is not accepted today**); then **C (or D) before M2 or before edge-api serves any personal data**, whichever comes first, under a new ADR. B is an acceptable interim if C slips. The A51 spec's own line ("a revocation that takes effect in fifteen minutes is not a security control") stays true until then; the copy does not claim otherwise.
 
 ## 4. An offline sign-out leaves the server session alive, without saying so
 

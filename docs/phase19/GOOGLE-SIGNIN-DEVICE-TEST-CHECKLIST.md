@@ -1,7 +1,7 @@
 # Physical-device test checklist: Google sign-in and sign-out (S1–S10)
 
 - **As of:** 2026-11-20, Android A4 (`feat/a4-android-auth-ui` at `867f828`, stacked on A2 and A3; **not pushed or merged**).
-- **Purpose:** the cases that show, on real phones, that Google sign-in (ADR-0035, ADR-0036) and sign-out (OD-14 option B) work end to end. M1's acceptance criteria for this work need S1–S9 **Passed**, with redacted evidence ([`ANDROID-IDENTITY-DECISIONS-2026-11-14.md`](ANDROID-IDENTITY-DECISIONS-2026-11-14.md) §3).
+- **Purpose:** the cases that show, on real phones, that Google sign-in (ADR-0035, ADR-0036) and sign-out (OD-14 option B) work end to end. The plan's **proposed** M1 acceptance criteria for this work (not separately approved by the owner) need S1–S9 **Passed**, with redacted evidence ([`ANDROID-IDENTITY-DECISIONS-2026-11-14.md`](ANDROID-IDENTITY-DECISIONS-2026-11-14.md) §3).
 - **Every result row stays "Not run" until someone runs it on a real phone and records the evidence** in a session record. Use [`DEVICE-TEST-EVIDENCE-TEMPLATE.md`](DEVICE-TEST-EVIDENCE-TEMPLATE.md), **adapted**: replace its case rows with S1–S10, and use §3 below for redaction and clean-up. Emulator runs and unit tests never count.
 - **Named S1–S10** so they never collide with the carrier cases M1–M12 ([`PHYSICAL-DEVICE-TEST-CHECKLIST.md`](PHYSICAL-DEVICE-TEST-CHECKLIST.md)).
 - **Who runs it:** the owner, or testers the owner names, on their own phones and their own Google accounts. Claude Code prepared it and can analyse the recorded evidence.

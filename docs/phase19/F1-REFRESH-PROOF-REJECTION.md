@@ -1,5 +1,7 @@
 # F1: what a refused refresh proof should do to the session
 
+> **Dated note, 2026-11-20 (the text below is unchanged):** re-assessed after G3 and Android A2–A4 in [`M1-SECURITY-CLOSURE-2026-11-20.md`](M1-SECURITY-CLOSURE-2026-11-20.md) (§5: still accurate in direction; the harm now includes Credential Manager clearing, clock skew also blocks Google sign-in, a stored-format default is needed, and a non-canonical `htu` host or port is a new trigger). Nothing is decided there.
+
 - **Status: Proposed. High-risk: not implemented, and not to be implemented until the owner decides and an independent human review takes place.** The decision concerns when a session ends, so it is high-risk under `ARCHITECTURE_FREEZE.md` §6.1 (rules 8 and 10) and waits on OD-12.
 - **Origin:** finding F1 in [`PRODUCTION-READINESS.md`](PRODUCTION-READINESS.md).
 - **Review:** this is an AI-performed, read-only investigation (§6.1 rule 9). It is not an independent human review.
