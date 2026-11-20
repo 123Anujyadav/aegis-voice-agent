@@ -48,3 +48,26 @@ Quoted from the owner's approval:
 ## 4. How this work proceeds (owner, 2026-11-20)
 
 The owner authorised Claude Code to plan, build, test, review and commit the roadmap **locally** without routine approval. It does **not** authorise pushing, pull requests, merging, deployment, publishing, or any external service, account or credential: each of those needs the owner's specific approval. Identity changes also need the independent human review (OD-12) before merge.
+
+## 5. The owner's security and UI decisions of 2026-11-20
+
+On 2026-11-20 the owner **approved the recommended direction for all twelve open decisions** listed in [`M1-SECURITY-CLOSURE-2026-11-20.md`](M1-SECURITY-CLOSURE-2026-11-20.md) §10, and chose the strategy for decision 7: **"device-key-bound, narrowly scoped idempotent refresh"**. The owner's words are quoted where they add to the recommendation.
+
+| # | Decision (owner, 2026-11-20) | What it approves | Recorded in |
+|---|---|---|---|
+| 1 | **Google branding** | "use official Google branding after checking the applicable guidelines and document the source" | this record; A02g |
+| 2 | **The new copy as a batch**, including the Google refusal line R-A | The wording in the outstanding-decisions report §2, with R-A for the refusal | closure §4.1 |
+| 3 | **The offline sign-out line** O-A | A notice line when the server did not confirm a sign-out | closure §4.2 |
+| 4 | **O17 / ADR-0038**, option 3 | Session-bound access tokens checked by edge-api; fail closed (D-2), a cache of about 5 seconds (D-3), before M2 (D-4) | ADR-0038 |
+| 5 | **F1: A + B + E**, with the URL hardening | "Do not sign users out merely because a proof was refused. Only treat a confirmed device-key mismatch as evidence…"; clock-skew handling; server monitoring and configuration validation | closure §5 |
+| 6 | **R1: proof-first refresh and deletion** | "Validate the device proof before processing refresh-token reuse. Preserve theft detection for legitimate, authenticated reuse scenarios." | closure §6 |
+| 7 | **Lost refresh response: device-key-bound, narrowly scoped idempotent refresh** | "Bind recovery to the same device key and the relevant refresh operation. Prevent arbitrary replay, cross-device recovery and token disclosure. Preserve refresh-token rotation and theft detection." **Not** "a broad grace period that accepts arbitrary previous tokens" | ADR-0039 |
+| 8 | **N1 stays deferred**, as a mandatory prerequisite before web account deletion is enabled | | `ACCOUNT-DELETION.md` dated note |
+| 9 | **Account recovery for M2:** Google's own recovery and passkeys; recovery codes only with safeguards; a deletion path for unreachable accounts | "Do not activate recovery services or change production account flows yet." | ADR-0040 (architecture; not implemented) |
+| 10 | **An existing session at the sign-in step** | "never replace the existing session; clearly communicate its state and offer an explicit sign-out action" | A02g |
+| 11 | **OD-12** | Independent human review **remains mandatory** before merging identity changes. **Not done.** | — |
+| 12 | **External setup order** unchanged (D2 → Google Cloud/OAuth → B3/staging → Play), each step approved separately | | Q7 |
+
+**What is the owner's and what is not.** The table records the **directions** the owner approved. The technical design that implements them (protocol fields, windows, cache bounds, migrations, error mappings, retry counts) is **Claude Code's proposal under that approval**, recorded in the ADRs and marked there as "proposed implementation detail". Where a detail changes something user-visible or security-relevant beyond the approved direction, the ADR lists it as needing the owner's or the reviewer's confirmation.
+
+**Still required before any of it merges:** the OD-12 independent human review; CI on the exact heads; the owner's approval to push and to merge each branch. None of these is done.

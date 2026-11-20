@@ -1,6 +1,7 @@
 # ADR-0038: Session-bound access tokens, revoked within seconds (O17)
 
-- **Status:** **Proposed.** Not accepted, not implemented. High-risk (authentication and session security). Prepared by Claude Code on 2026-11-20 for the owner's decision; **nothing in the code changes until the owner accepts it** and the OD-12 independent human review has seen it.
+- **Status:** **Accepted (direction) by the owner, 2026-11-20:** option 3, fail closed (D-2), a cache of about 5 seconds (D-3), before M2 (D-4); "prepare and implement session-bound access-token revocation as approved". **Being implemented locally; not merged.** The design details in "Proposed Decision Outcome" and "Implementation outline" are **Claude Code's proposed implementation details** under that direction. High-risk: the **OD-12 independent human review is outstanding** and required before merge (rule 8b).
+  - **Earlier status (2026-11-20, same day):** Proposed. Not accepted, not implemented; prepared by Claude Code for the owner's decision.
 - **Date:** 2026-11-20
 - **Deciders:** the repository owner (see `README.md`, "Approval")
 - **Independent human review:** required (rule 8b; high-risk). Not started.
@@ -80,7 +81,7 @@ Facts verified in the code on 2026-11-20:
 | Item | Value |
 |---|---|
 | Version | — |
-| Owner decision | **None yet** |
+| Owner decision | **2026-11-20:** the recommended direction approved (option 3; D-2 fail closed; D-3 about 5 s; D-4 before M2), recorded in `ANDROID-IDENTITY-DECISIONS-2026-11-14.md` §5 |
 | Independent human review | **Not started** (OD-12; required, rule 8b) |
 | Other approvals | SRE: the database grant and the TTL; none needed for egress (edge-api already reaches the database) |
 

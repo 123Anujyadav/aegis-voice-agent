@@ -255,6 +255,7 @@ Play requires a public web link through which a user can request deletion **with
 - The owner's choice of web approach (D5) and of a bot challenge.
 - The privacy policy URL.
 - Deployment of identity with `0008` and `0009`.
+- **Mandatory prerequisite (owner, 2026-11-20): fix N1 first.** Web erasure deletes its challenge row before taking the account lock, while app erasure takes the lock and then deletes the account's challenge rows, so the two (or two web confirms with different codes) can deadlock: one aborts whole and answers 500. The fix (account lock first in `EraseSubscriberByDeletionCode`; correct the comments in `pgstore/erasure.go`, `erasure_test.go` and `session_revocation.go`; real-PostgreSQL lock-order and race tests) **must land, and pass CI and the OD-12 review, before web deletion is wired**. Assessment: [`M1-SECURITY-CLOSURE-2026-11-20.md`](M1-SECURITY-CLOSURE-2026-11-20.md) §7.
 
 No account was created, nothing was purchased, configured or published.
 
