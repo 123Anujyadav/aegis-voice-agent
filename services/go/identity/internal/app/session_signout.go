@@ -15,11 +15,10 @@ import (
 // does: the session id, its refresh token, and a DPoP proof whose htu is the
 // endpoint's own URL.
 //
-// PROOF FIRST. Unlike refresh and account deletion, which treat a superseded
-// refresh token as reuse before they look at the proof (refreshMismatch;
-// docs/phase19/REFRESH-TOKEN-THREAT-ANALYSIS.md §3, kept as it is: decision
-// R1 of 2026-11-14), these endpoints verify the proof and require the
-// session's own enrolled key BEFORE anything else can change. A missing,
+// PROOF FIRST. These endpoints verify the proof and require the session's own
+// enrolled key BEFORE anything else can change. (Refresh and account deletion
+// do the same since R1, owner decision of 2026-11-20; before it they treated a
+// superseded refresh token as reuse before looking at the proof.) A missing,
 // invalid, replayed, wrong-key or wrong-endpoint proof revokes nothing,
 // whatever refresh token comes with it. Only an authenticated request meets
 // refreshMismatch, so reuse found here revokes the one session, as refresh

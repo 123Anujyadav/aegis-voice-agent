@@ -224,20 +224,31 @@ func TestRefreshProof_UnavailableDependenciesFailClosed(t *testing.T) {
 	})
 }
 
-// 12, 13: reuse revokes whatever proof accompanies it; expired, revoked and
-// unenrolled sessions are refused; the proof-less method still refuses an
-// enrolled session.
+// 12, 13: since R1 (owner decision of 2026-11-20) reuse revokes only with a
+// valid proof from the session's key; expired, revoked and unenrolled sessions
+// are refused; the proof-less method still refuses an enrolled session.
 func TestRefreshProof_SessionStateChecksPrecedeTheProof(t *testing.T) {
 	ctx := context.Background()
 
-	t.Run("reuse with a garbage proof still revokes", func(t *testing.T) {
+	t.Run("reuse with a garbage proof revokes nothing", func(t *testing.T) {
 		r, _, sess := newRefreshRig(ctx, t)
 		markSuperseded(r.repo, sess.SessionID, "rt_stolen")
-		if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_stolen", "POST", "garbage"); !errors.Is(err, ErrTokenReused) {
+		if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_stolen", "POST", "garbage"); !errors.Is(err, ErrInvalidDeviceProof) || errors.Is(err, ErrTokenReused) {
+			t.Fatalf("err = %v, want ErrInvalidDeviceProof without reuse", err)
+		}
+		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); stored.IsRevoked {
+			t.Error("a garbage proof revoked the session")
+		}
+	})
+
+	t.Run("reuse with the key's proof revokes", func(t *testing.T) {
+		r, k, sess := newRefreshRig(ctx, t)
+		markSuperseded(r.repo, sess.SessionID, "rt_stolen")
+		if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_stolen", "POST", r.refreshProof(t, k, "r1")); !errors.Is(err, ErrTokenReused) {
 			t.Fatalf("err = %v, want ErrTokenReused", err)
 		}
 		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
-			t.Error("reuse did not revoke")
+			t.Error("authenticated reuse did not revoke")
 		}
 	})
 
@@ -245,10 +256,11 @@ func TestRefreshProof_SessionStateChecksPrecedeTheProof(t *testing.T) {
 		errRevoke := errors.New("store: revoke failed")
 		repo := &revokeRepo{MemoryIdentityRepository: NewMemoryIdentityRepository()}
 		r := newEnrollRig(t, repo, repo.MemoryIdentityRepository, dpop.NewMemoryReplayStore()).withRefresh(t, dpop.NewMemoryReplayStore())
-		sess := r.enrolKey(ctx, t, "req_a", deviceKey(t))
+		k := deviceKey(t)
+		sess := r.enrolKey(ctx, t, "req_a", k)
 		markSuperseded(repo.MemoryIdentityRepository, sess.SessionID, "rt_stolen")
 		repo.revokeErr = errRevoke
-		_, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_stolen", "POST", "garbage")
+		_, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_stolen", "POST", r.refreshProof(t, k, "r1"))
 		if !errors.Is(err, ErrTokenReused) || !errors.Is(err, errRevoke) {
 			t.Errorf("err = %v, want ErrTokenReused carrying the store's error", err)
 		}

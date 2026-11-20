@@ -159,6 +159,16 @@ func (r *revokeRepo) RevokeSession(ctx context.Context, sessionID string) error 
 	return r.MemoryIdentityRepository.RevokeSession(ctx, sessionID)
 }
 
+// RevokeSessionOnce is counted and failed like RevokeSession: reuse revokes
+// through it where the repository offers it (R1: one audit per revocation).
+func (r *revokeRepo) RevokeSessionOnce(ctx context.Context, sessionID string) (bool, error) {
+	r.revokeCalls++
+	if r.revokeErr != nil {
+		return false, r.revokeErr
+	}
+	return r.MemoryIdentityRepository.RevokeSessionOnce(ctx, sessionID)
+}
+
 // seedLiveSession writes an unexpired session whose current refresh token is
 // "rt_current".
 func seedLiveSession(t *testing.T, repo *revokeRepo, id string) {

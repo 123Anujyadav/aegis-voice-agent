@@ -5,6 +5,7 @@ import (
 	"crypto/ecdsa"
 	"errors"
 	"reflect"
+	"strings"
 	"testing"
 	"time"
 
@@ -235,6 +236,50 @@ func TestDeleteAccount_SupersededRefreshTokenIsReuse(t *testing.T) {
 	}
 	if len(e.repo.Erasures()) != 0 {
 		t.Error("an erasure was recorded")
+	}
+}
+
+// R1 (owner decision of 2026-11-20): a superseded token without a valid proof
+// from the session's key (garbage, another key) revokes nothing, erases nothing
+// and raises no reuse alarm; deletion is proof-first like sign-out.
+func TestDeleteAccount_SupersededTokenWithoutTheKeysProofRevokesNothing(t *testing.T) {
+	ctx := context.Background()
+	e := newErasureRig(ctx, t)
+	if _, _, err := e.svc.RefreshTokenWithDeviceProof(ctx, e.sessA1.SessionID, e.sessA1.RefreshToken, "POST", e.refreshProof(t, e.kA1, "r1")); err != nil {
+		t.Fatal(err)
+	}
+	for name, proof := range map[string]string{"garbage": "garbage", "other key": e.deletionProof(t, e.kB, "d1")} {
+		err := e.svc.DeleteAccountWithDeviceProof(ctx, e.sessA1.SessionID, e.sessA1.RefreshToken, "POST", proof)
+		if !errors.Is(err, ErrInvalidDeviceProof) || errors.Is(err, ErrTokenReused) {
+			t.Fatalf("%s: err = %v, want ErrInvalidDeviceProof without reuse", name, err)
+		}
+	}
+	if stored, _ := e.repo.GetSession(ctx, e.sessA1.SessionID); stored == nil || stored.IsRevoked {
+		t.Error("the session was revoked or erased")
+	}
+	if len(e.repo.Erasures()) != 0 {
+		t.Error("an erasure was recorded")
+	}
+	for _, ev := range e.audit.snapshot() {
+		if ev.Type == EventRefreshTokenReused {
+			t.Fatal("a reuse alarm was raised without the key's proof")
+		}
+	}
+}
+
+// A request for an erased session learns nothing without a valid proof: the
+// proof is checked before the receipt is read, so an invalid proof is refused
+// the same way whether or not the session was erased (no oracle).
+func TestDeleteAccount_RepeatWithoutAValidProofIsNoOracle(t *testing.T) {
+	ctx := context.Background()
+	e := newErasureRig(ctx, t)
+	if err := e.svc.DeleteAccountWithDeviceProof(ctx, e.sessA1.SessionID, e.sessA1.RefreshToken, "POST", e.deletionProof(t, e.kA1, "d1")); err != nil {
+		t.Fatal(err)
+	}
+	erased := e.svc.DeleteAccountWithDeviceProof(ctx, e.sessA1.SessionID, e.sessA1.RefreshToken, "POST", "garbage")
+	never := e.svc.DeleteAccountWithDeviceProof(ctx, "sess_"+strings.Repeat("e", 64), "rt", "POST", "garbage")
+	if !errors.Is(erased, ErrInvalidDeviceProof) || !errors.Is(never, ErrInvalidDeviceProof) {
+		t.Fatalf("erased = %v, never existed = %v; want ErrInvalidDeviceProof for both", erased, never)
 	}
 }
 

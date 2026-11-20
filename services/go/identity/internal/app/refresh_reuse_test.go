@@ -14,7 +14,8 @@ import (
 // (docs/phase19/REFRESH-TOKEN-THREAT-ANALYSIS.md §3).
 
 // Through real rotations, with no test hook: the superseded token, presented
-// again, is reuse and revokes the session, whatever the proof.
+// again WITH THE SESSION'S OWN KEY, is reuse and revokes the session (R1: theft
+// detection is kept for authenticated reuse).
 func TestRefreshReuse_ARealSupersededTokenRevokes(t *testing.T) {
 	ctx := context.Background()
 	r, k, sess := newRefreshRig(ctx, t)
@@ -24,7 +25,7 @@ func TestRefreshReuse_ARealSupersededTokenRevokes(t *testing.T) {
 	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", r.refreshProof(t, k, "r1")); err != nil {
 		t.Fatal(err)
 	}
-	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", "garbage"); !errors.Is(err, ErrTokenReused) {
+	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", r.refreshProof(t, k, "r2")); !errors.Is(err, ErrTokenReused) {
 		t.Fatalf("err = %v, want ErrTokenReused", err)
 	}
 	if stored, _ := r.repo.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
@@ -35,15 +36,16 @@ func TestRefreshReuse_ARealSupersededTokenRevokes(t *testing.T) {
 	}
 }
 
-// A token the session never held revokes nothing, is not audited as reuse,
-// spends no proof, and the holder of the current token refreshes normally.
+// A token the session never held revokes nothing and is not audited as reuse,
+// and the holder of the current token refreshes normally. Since R1 the proof
+// is verified first, so each guess spends its own proof.
 func TestRefreshReuse_ATokenNeverHeldRevokesNothing(t *testing.T) {
 	ctx := context.Background()
 	r, k, sess := newRefreshRig(ctx, t)
 	aud := &recordingSecurityAuditor{}
 	r.svc.SetSecurityAuditor(aud)
-	p := r.refreshProof(t, k, "r1")
-	for _, guess := range []string{"rt_guessed", sess.SessionID, ""} {
+	for i, guess := range []string{"rt_guessed", sess.SessionID, ""} {
+		p := r.refreshProof(t, k, "guess"+string(rune('a'+i)))
 		if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, guess, "POST", p); !errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrTokenReused) {
 			t.Fatalf("guess %q: err = %v, want ErrInvalidToken", guess, err)
 		}
@@ -52,9 +54,75 @@ func TestRefreshReuse_ATokenNeverHeldRevokesNothing(t *testing.T) {
 	if len(reuseEvents(aud)) != 0 {
 		t.Fatal("a guess was audited as reuse")
 	}
-	// The same proof is still unspent: nothing was verified for the guesses.
-	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, sess.RefreshToken, "POST", p); err != nil {
-		t.Fatalf("the current token, with the unspent proof: %v", err)
+	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, sess.RefreshToken, "POST", r.refreshProof(t, k, "r1")); err != nil {
+		t.Fatalf("the current token, after the guesses: %v", err)
+	}
+}
+
+// R1 (owner decision of 2026-11-20): a superseded token sent WITHOUT a valid
+// proof from the session's key (none, garbage, another key, the wrong URL)
+// revokes nothing and raises no reuse alarm; the session's own device keeps
+// refreshing. Only authenticated reuse is theft evidence.
+func TestRefreshReuse_ASupersededTokenWithoutTheKeysProofRevokesNothing(t *testing.T) {
+	ctx := context.Background()
+	r, k, sess := newRefreshRig(ctx, t)
+	aud := &recordingSecurityAuditor{}
+	r.svc.SetSecurityAuditor(aud)
+	old := sess.RefreshToken
+	_, current, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", r.refreshProof(t, k, "r1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := deviceKey(t)
+	for name, proof := range map[string]string{
+		"none":      "",
+		"garbage":   "garbage",
+		"other key": r.refreshProof(t, other, "o1"),
+	} {
+		if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", proof); !errors.Is(err, ErrInvalidDeviceProof) || errors.Is(err, ErrTokenReused) {
+			t.Fatalf("%s: err = %v, want ErrInvalidDeviceProof without reuse", name, err)
+		}
+	}
+	if stored, _ := r.repo.GetSession(ctx, sess.SessionID); stored.IsRevoked {
+		t.Fatal("a superseded token without the key's proof revoked the session")
+	}
+	if len(reuseEvents(aud)) != 0 {
+		t.Fatalf("reuse events = %d, want 0", len(reuseEvents(aud)))
+	}
+	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, current, "POST", r.refreshProof(t, k, "r2")); err != nil {
+		t.Fatalf("the device's current token no longer refreshes: %v", err)
+	}
+}
+
+// Concurrent authenticated presentations of one superseded token revoke the
+// session once and raise the alarm once (RevokeSessionOnce).
+func TestRefreshReuse_ConcurrentReuseAuditsOnce(t *testing.T) {
+	ctx := context.Background()
+	r, k, sess := newRefreshRig(ctx, t)
+	aud := &recordingSecurityAuditor{}
+	r.svc.SetSecurityAuditor(aud)
+	old := sess.RefreshToken
+	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", r.refreshProof(t, k, "r1")); err != nil {
+		t.Fatal(err)
+	}
+	proofs := make([]string, 8)
+	for i := range proofs {
+		proofs[i] = r.refreshProof(t, k, "c"+string(rune('a'+i)))
+	}
+	var wg sync.WaitGroup
+	for _, p := range proofs {
+		wg.Add(1)
+		go func(p string) {
+			defer wg.Done()
+			_, _, _ = r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, old, "POST", p)
+		}(p)
+	}
+	wg.Wait()
+	if stored, _ := r.repo.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
+		t.Fatal("reuse did not revoke")
+	}
+	if n := len(reuseEvents(aud)); n != 1 {
+		t.Fatalf("reuse events = %d, want exactly 1", n)
 	}
 }
 
@@ -65,18 +133,26 @@ func (supersededFailingRepo) SupersededRefreshToken(context.Context, string, str
 	return false, errors.New("store down")
 }
 
-// If the store cannot say whether the token was held, the mismatch is treated
-// as reuse: revoking is the safe failure.
-func TestRefreshReuse_AnUnanswerableLookupRevokes(t *testing.T) {
+// If the store cannot say whether the token was held, the store's error is
+// returned and nothing is revoked or audited (R1): a store fault is not theft
+// evidence, and treating it as reuse let a never-held token raise the alarm.
+func TestRefreshReuse_AnUnanswerableLookupRevokesNothing(t *testing.T) {
 	ctx := context.Background()
 	m := NewMemoryIdentityRepository()
 	r := newEnrollRig(t, supersededFailingRepo{m}, m, dpop.NewMemoryReplayStore()).withRefresh(t, dpop.NewMemoryReplayStore())
-	sess := r.enrolKey(ctx, t, "req_a", deviceKey(t))
-	if _, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_unknown", "POST", "garbage"); !errors.Is(err, ErrTokenReused) {
-		t.Fatalf("err = %v, want ErrTokenReused", err)
+	aud := &recordingSecurityAuditor{}
+	r.svc.SetSecurityAuditor(aud)
+	k := deviceKey(t)
+	sess := r.enrolKey(ctx, t, "req_a", k)
+	_, _, err := r.svc.RefreshTokenWithDeviceProof(ctx, sess.SessionID, "rt_unknown", "POST", r.refreshProof(t, k, "r1"))
+	if err == nil || errors.Is(err, ErrTokenReused) || errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("err = %v, want the store's error, neither reuse nor ErrInvalidToken", err)
 	}
-	if stored, _ := m.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
-		t.Fatal("an unanswerable lookup did not revoke")
+	if stored, _ := m.GetSession(ctx, sess.SessionID); stored.IsRevoked {
+		t.Fatal("an unanswerable lookup revoked the session")
+	}
+	if len(reuseEvents(aud)) != 0 {
+		t.Fatal("an unanswerable lookup was audited as reuse")
 	}
 }
 
