@@ -111,7 +111,9 @@ func TestSecurityAssurance_EqualHashIsConstantTime(t *testing.T) {
 
 	for _, c := range []struct{ file, fn string }{
 		{"identity.go", "RefreshToken"},
-		{"identity.go", "RefreshTokenWithDeviceProofAndIntegrity"},
+		// The proof-bound refresh (RefreshDevice) compares in refreshOperation
+		// since ADR-0039.
+		{"refresh_recovery.go", "refreshOperation"},
 		{"erasure.go", "DeleteAccountWithDeviceProof"},
 	} {
 		f := files[c.file]

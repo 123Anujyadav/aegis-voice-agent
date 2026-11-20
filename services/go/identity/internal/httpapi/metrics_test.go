@@ -170,6 +170,7 @@ func TestMetrics_SecurityEventsAreCountedByTypeOnly(t *testing.T) {
 		{Type: app.EventOtpLockout},
 		{Type: app.EventRefreshTokenReused, SessionID: "sess_secret"},
 		{Type: app.EventRefreshForeignKeyProof, SessionID: "sess_secret"},
+		{Type: app.EventRefreshRecovered, SessionID: "sess_secret"},
 		{Type: app.EventSessionLoggedOut, SessionID: "sess_secret"},
 		{Type: app.EventSessionsRevokedAll, SessionID: "sess_secret"},
 		{Type: "identity.something.new"},
@@ -180,7 +181,7 @@ func TestMetrics_SecurityEventsAreCountedByTypeOnly(t *testing.T) {
 	}
 	for typ, n := range map[string]uint64{
 		string(app.EventOtpVerificationFailed): 2, string(app.EventOtpLockout): 1,
-		string(app.EventRefreshTokenReused): 1, SecurityEventOther: 1, string(app.EventRefreshForeignKeyProof): 1,
+		string(app.EventRefreshTokenReused): 1, SecurityEventOther: 1, string(app.EventRefreshForeignKeyProof): 1, string(app.EventRefreshRecovered): 1,
 		string(app.EventSessionLoggedOut): 1, string(app.EventSessionsRevokedAll): 1,
 	} {
 		if got := m.security.Value(typ); got != n {

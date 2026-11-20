@@ -42,6 +42,7 @@ func (m *MemoryIdentityRepository) eraseLocked(e *SubscriberErasure) {
 		delete(m.sessions, id)
 		delete(m.superseded, id)
 		delete(m.revocations, id)
+		delete(m.refreshOps, id)
 	}
 	for id, c := range m.otps {
 		if c.SubscriberID == e.SubscriberID {

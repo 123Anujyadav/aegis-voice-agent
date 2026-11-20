@@ -183,7 +183,7 @@ func (m *Metrics) ObserveAuditFailure(t app.SecurityEventType) {
 // new type can add an unbounded label value.
 func securityEventLabel(t app.SecurityEventType) string {
 	switch t {
-	case app.EventOtpVerificationFailed, app.EventOtpLockout, app.EventRefreshTokenReused, app.EventRefreshForeignKeyProof, app.EventDeviceEnrolled,
+	case app.EventOtpVerificationFailed, app.EventOtpLockout, app.EventRefreshTokenReused, app.EventRefreshForeignKeyProof, app.EventRefreshRecovered, app.EventDeviceEnrolled,
 		app.EventDeviceReenrolled, app.EventIntegrityRestricted, app.EventIntegrityRejected, app.EventAccountDeleted,
 		app.EventSessionLoggedOut, app.EventSessionsRevokedAll:
 		return string(t)
