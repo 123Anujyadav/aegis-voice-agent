@@ -168,6 +168,30 @@ the most likely screen to be visible over a shoulder. Device revocation is
 immediate, not eventual — a revocation that takes effect in fifteen minutes is
 not a security control.
 
+**A51 as built (Android A4, 2026-11-20)** — Settings' Account section, while
+this phone is signed in, offers **Sign out** and **Sign out of all devices**
+(OD-14 option B), each behind a confirmation, above **Delete account**, which
+stays last. No number, plan, member date, devices list or Google name or email
+is shown (ADR-0035: the app neither stores nor displays Google's fields).
+- **Sign out** — "Sign out?" / "You will need to sign in again to use your Lily
+  AI account on this phone." The phone is always signed out (owner decision
+  Q2), even when the server cannot be reached; the app then shows `A73`.
+- **Sign out of all devices** — "Sign out of all devices?" / "Every phone
+  signed in to your Lily AI account is signed out, this one included. Other
+  phones lose access within about 15 minutes." / **Sign out everywhere**. Only
+  the server's confirmation signs this phone out (Q2); otherwise the screen
+  says it could not confirm the other devices were signed out (the server may
+  have done it and the answer been lost) and that this phone is still signed
+  in.
+- **Gap against the security line below (owner-visible):** other phones' access
+  tokens stay valid for up to 15 minutes, plus the 60-second clock skew
+  edge-api allows, after signing out of all devices (O17); their next refresh
+  is refused. Their screens may look signed in until the app next checks
+  (at most hourly, or on the next refresh). That is the eventual revocation this
+  section calls "not a security control", so the copy says so plainly rather
+  than promising an immediate effect. `A59` Devices (per-device revocation) is
+  not built.
+
 **Analytics** — `android.settings.number_revealed` ·
 `android.settings.device_revoked` (`was_current`) ·
 `android.settings.number_change_started` / `_completed` / `_failed` (`step`).

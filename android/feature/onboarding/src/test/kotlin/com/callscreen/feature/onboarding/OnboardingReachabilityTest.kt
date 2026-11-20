@@ -75,7 +75,14 @@ class OnboardingReachabilityTest {
     @Test
     fun simDetection() {
         landscape { SimDetectionScreen(sim = SimSummary.of(TelephonyManager.SIM_STATE_READY, "Airtel")) }
-        reachable("Verify Phone Number")
+        reachable("Continue")
+    }
+
+    @Test
+    fun googleSignInWithoutGoogleSignIn() {
+        landscape { GoogleSignInScreen(state = GoogleSignInState(message = GoogleSignInMessage.NOT_CONFIGURED), onContinue = {}) }
+        reachable("Sign-in is not available in this build.")
+        reachable("Continue with Google")
     }
 
     @Test

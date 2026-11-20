@@ -37,6 +37,8 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.tooling.preview.Preview
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.compose.LifecycleResumeEffect
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.lifecycle.viewmodel.compose.viewModel
 import com.callscreen.core.designsystem.theme.CallScreenTheme
 import com.callscreen.core.telephony.screening.ContactsAccess
 import com.callscreen.core.telephony.screening.ScreeningRole
@@ -68,13 +70,18 @@ public fun TaskCenterRoute(
     onLanguageClick: () -> Unit = {},
     onDeleteAccountClick: () -> Unit = {},
     onTabSelected: (AegisTab) -> Unit = {},
+    /** Sign-out (A51). None: nothing to sign out of, so no sign-out actions are shown. */
+    signOutService: SignOutService = SignOutService.None,
 ) {
     val context = LocalContext.current
+    val signOut: SignOutViewModel = viewModel { SignOutViewModel(signOutService) }
+    val signOutState by signOut.state.collectAsStateWithLifecycle()
     var tasks by remember { mutableStateOf(SetupTasks.of(ScreeningRoleStatus.UNAVAILABLE, contactsAccess = false)) }
     var language by remember { mutableStateOf(AppLanguageSetting.selected(context)) }
     LifecycleResumeEffect(Unit) {
         tasks = SetupTasks.of(ScreeningRole.status(context), ContactsAccess.granted(context))
         language = AppLanguageSetting.selected(context)
+        signOut.refresh()
         onPauseOrDispose {}
     }
     TaskCenterScreen(
@@ -83,6 +90,13 @@ public fun TaskCenterRoute(
         onLanguageClick = onLanguageClick,
         onDeleteAccountClick = onDeleteAccountClick,
         onTabSelected = onTabSelected,
+        signOut = signOutState,
+        signOutActions = SignOutActions(
+            onSignOut = signOut::requestSignOut,
+            onSignOutEverywhere = signOut::requestSignOutEverywhere,
+            onConfirm = signOut::confirm,
+            onCancel = signOut::cancel,
+        ),
     )
 }
 
@@ -98,6 +112,9 @@ public fun TaskCenterScreen(
     onDeleteAccountClick: () -> Unit = {},
     /** Another tab chosen in the bottom bar. */
     onTabSelected: (AegisTab) -> Unit = {},
+    /** Sign-out's state; by default this phone is not signed in, and no sign-out is shown. */
+    signOut: SignOutState = SignOutState(step = SignOutStep.NOT_SIGNED_IN),
+    signOutActions: SignOutActions = SignOutActions(),
 ) {
 
     // Re-selecting this tab scrolls its list to the top (02 §2.1).
@@ -182,9 +199,10 @@ public fun TaskCenterScreen(
                 }
             }
             item { LanguageSection(language, phoneLocale, onLanguageClick) }
-            item { AccountSection(onDeleteAccountClick) }
+            item { AccountSection(signOut, signOutActions, onDeleteAccountClick) }
         }
     }
+    SignOutDialogs(signOut, signOutActions)
 }
 
 /** A58l's entry: the language the app's screens are in, and the way to change it. */
@@ -223,9 +241,12 @@ private fun LanguageSection(language: AppLanguage?, phoneLocale: Locale, onLangu
     }
 }
 
-/** Account management: deletion, reachable from Settings whether or not this phone is signed in. */
+/**
+ * Account management: sign-out while this phone is signed in, then deletion
+ * (last, A51), reachable from Settings whether or not this phone is signed in.
+ */
 @Composable
-private fun AccountSection(onDeleteAccountClick: () -> Unit) {
+private fun AccountSection(signOut: SignOutState, signOutActions: SignOutActions, onDeleteAccountClick: () -> Unit) {
     Column(
         modifier = Modifier.padding(top = 12.dp),
         verticalArrangement = Arrangement.spacedBy(8.dp),
@@ -237,12 +258,14 @@ private fun AccountSection(onDeleteAccountClick: () -> Unit) {
             color = CallScreenTheme.colors.content.primary,
             modifier = Modifier.semantics { heading() },
         )
+        SignOutSection(signOut, signOutActions)
         Text(
             text = stringResource(AccountDeletionCopy.ENTRY_DESCRIPTION),
             style = CallScreenTheme.typography.bodyMedium,
             color = CallScreenTheme.colors.content.secondary,
         )
-        OutlinedButton(onClick = onDeleteAccountClick, modifier = Modifier.fillMaxWidth()) {
+        // Not while a sign-out runs: on the deletion screen its end would show no notice.
+        OutlinedButton(onClick = onDeleteAccountClick, enabled = !signOut.busy, modifier = Modifier.fillMaxWidth()) {
             Text(text = stringResource(AccountDeletionCopy.TITLE), color = CallScreenTheme.colors.action.danger.fill)
         }
     }

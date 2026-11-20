@@ -43,7 +43,14 @@ class OnboardingTranslationLayoutTest(tag: String) {
     @Test
     fun simDetection() {
         layout.show { SimDetectionScreen(sim = SimSummary.of(TelephonyManager.SIM_STATE_READY, "Airtel")) }
-        reachable("Verify Phone Number")
+        reachable("Continue")
+    }
+
+    @Test
+    fun googleSignIn() {
+        layout.show { GoogleSignInScreen(state = GoogleSignInState(message = GoogleSignInMessage.GOOGLE_UNAVAILABLE), onContinue = {}) }
+        reachable(s(R.string.onboarding_google_message_google_unavailable))
+        reachable(s(R.string.onboarding_google_continue))
     }
 
     @Test

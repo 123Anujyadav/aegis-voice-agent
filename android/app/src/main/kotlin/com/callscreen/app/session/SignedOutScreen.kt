@@ -71,6 +71,7 @@ internal fun SignedOutScreen(
 internal object SignedOutCopy {
     @StringRes val TITLE: Int = R.string.app_signed_out_title
     @StringRes val YOU_SIGNED_OUT: Int = R.string.app_signed_out_you_signed_out
+    @StringRes val YOU_SIGNED_OUT_EVERYWHERE: Int = R.string.app_signed_out_you_signed_out_everywhere
     @StringRes val NOT_VERIFIED: Int = R.string.app_signed_out_not_verified
 
     /** A73's "screening is still active" line, for the screening this app does today: on the phone. */
@@ -79,8 +80,9 @@ internal object SignedOutCopy {
 
     @StringRes
     fun reason(cause: SessionEndCause?): Int? = when (cause) {
-        // Signing out of every device reuses this message for now (owner decision, A2); A4 may refine it.
-        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE -> YOU_SIGNED_OUT
+        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE -> YOU_SIGNED_OUT
+        // Only after the server confirmed it (owner decision Q2); A2 reused YOU_SIGNED_OUT until A4.
+        SessionEndCause.SIGNED_OUT_EVERYWHERE -> YOU_SIGNED_OUT_EVERYWHERE
         SessionEndCause.STORED_SESSION_UNRECOVERABLE -> NOT_VERIFIED
         else -> null
     }

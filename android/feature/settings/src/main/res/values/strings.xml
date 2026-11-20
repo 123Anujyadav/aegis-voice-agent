@@ -25,6 +25,20 @@
     <string name="settings_task_status_not_available">Not available</string>
     <string name="settings_account_heading">Account</string>
 
+    <!-- Sign out (A51; OD-14 option B). Only what the app and server do: this phone always signs out; all devices only when the server confirms. -->
+    <string name="settings_signout_button">Sign out</string>
+    <string name="settings_signout_confirm_title">Sign out?</string>
+    <string name="settings_signout_confirm_message">You will need to sign in again to use your Lily AI account on this phone.</string>
+    <string name="settings_signout_progress">Signing out…</string>
+    <string name="settings_signout_everywhere_button">Sign out of all devices</string>
+    <string name="settings_signout_everywhere_confirm_title">Sign out of all devices?</string>
+    <string name="settings_signout_everywhere_confirm_message">Every phone signed in to your Lily AI account is signed out, this one included. Other phones lose access within about 15 minutes.</string>
+    <string name="settings_signout_everywhere_confirm">Sign out everywhere</string>
+    <string name="settings_signout_everywhere_progress">Signing out of all devices…</string>
+    <string name="settings_signout_message_everywhere_offline">No connection, so we could not confirm that your other devices were signed out. This phone is still signed in. Check your network and try again.</string>
+    <string name="settings_signout_message_everywhere_not_confirmed">We could not confirm that your other devices were signed out. This phone is still signed in. Try again later.</string>
+    <string name="settings_signout_message_unexpected">Something went wrong. Try again.</string>
+
     <!-- A58l App language. The screens' language only: the assistant's language on calls is separate (A43). -->
     <string name="settings_language_title">App language</string>
     <string name="settings_language_intro">Choose the language of this app\'s screens. It doesn\'t change the language the assistant uses on calls.</string>

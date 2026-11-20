@@ -10,6 +10,9 @@ import com.callscreen.core.auth.AccountDeletionOutcome
 import com.callscreen.core.auth.EdgeApiClient
 import com.callscreen.core.auth.EnrolOutcome
 import com.callscreen.core.auth.GoogleCredentialSource
+import com.callscreen.core.auth.GoogleSignInOutcome
+import com.callscreen.core.auth.SessionEndCause
+import com.callscreen.core.auth.SessionState
 import com.callscreen.core.auth.GoogleNonceRequest
 import com.callscreen.core.auth.GoogleSignInNonces
 import com.callscreen.core.auth.IdentityAuthenticator
@@ -28,14 +31,23 @@ import com.callscreen.core.security.dpop.GoogleNonce
 import com.callscreen.core.security.dpop.KeystoreProofKeys
 import com.callscreen.core.security.integrity.GooglePlayIntegritySource
 import com.callscreen.core.security.integrity.PlayIntegrityTokens
+import com.callscreen.app.session.AccountSignOut
+import com.callscreen.feature.onboarding.GoogleSignInService
 import com.callscreen.feature.onboarding.PhoneVerificationService
 import com.callscreen.feature.settings.AccountDeletionService
+import com.callscreen.feature.settings.SignOutService
 import dagger.Module
 import dagger.Provides
 import dagger.hilt.InstallIn
 import dagger.hilt.android.qualifiers.ApplicationContext
 import dagger.hilt.components.SingletonComponent
 import javax.inject.Singleton
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.launch
 
 /**
  * The app's one identity flow. There is exactly one [IdentityAuthenticator]
@@ -94,16 +106,17 @@ internal object IdentityModule {
         // Google sign-in's nonce comes from the same key that signs the
         // proofs above; with no Google client id configured there are no
         // nonces, and Google sign-in reports itself not configured. Signing
-        // out clears Credential Manager's state (ADR-0035).
-        return IdentityGraph(
-            IdentityAuthenticator(
-                client,
-                store,
-                onAccountDeleted = key.holder::discard,
-                googleNonces = google.nonces { key.proofs },
-                onSignedOut = { google.clearCredentialState() },
-            ),
+        // out clears Credential Manager's state (ADR-0035), and so does any
+        // other loss of the session (google.clearOnSessionLoss).
+        val authenticator = IdentityAuthenticator(
+            client,
+            store,
+            onAccountDeleted = key.holder::discard,
+            googleNonces = google.nonces { key.proofs },
+            onSignedOut = { google.clearCredentialState() },
         )
+        google.clearOnSessionLoss(authenticator.sessionState, CoroutineScope(SupervisorJob() + Dispatchers.Default))
+        return IdentityGraph(authenticator)
     }
 
     @Provides
@@ -124,6 +137,20 @@ internal object IdentityModule {
             override suspend fun enrol(requestId: String, code: String): EnrolOutcome = auth.enrol(requestId, code)
         }
     }
+
+    /**
+     * Settings' sign-out. A singleton over the identity flow, found lazily
+     * off the main thread; its confirmed sign-outs run in a scope that
+     * outlives any screen (A4 review M1), and it holds no Activity (M2).
+     */
+    @Provides
+    @Singleton
+    fun signOut(graph: dagger.Lazy<IdentityGraph>): SignOutService =
+        AccountSignOut(CoroutineScope(SupervisorJob() + Dispatchers.Default)) { graph.get().authenticator }
+
+    @Provides
+    fun googleSignIn(graph: IdentityGraph, google: GoogleSignInGraph): GoogleSignInService =
+        googleSignInService(graph.authenticator?.let { auth -> auth::signInWithGoogle }, google)
 
     @Provides
     fun accountDeletion(graph: IdentityGraph, google: GoogleSignInGraph): AccountDeletionService {
@@ -194,6 +221,74 @@ public class GoogleSignInGraph internal constructor(
     public suspend fun clearCredentialState() {
         clearer?.clear()
     }
+
+    /**
+     * Clears Credential Manager's state whenever the session is lost in a
+     * way no sign-out or deletion flow clears after: the server ended it
+     * (another phone signed out everywhere, or the account was deleted
+     * elsewhere), or this phone's stored session could not be read or kept
+     * (A3 review L5). A revoke-all or deletion that finds its session already
+     * ended also publishes SESSION_ENDED, so that case is cleared twice:
+     * harmless, as clearing is idempotent and bounded. Nothing when Google
+     * sign-in is off. Runs in [scope] for as long as the identity flow
+     * exists.
+     *
+     * The starting state is read before [scope] runs anything, so a change
+     * published while the watcher is being scheduled still counts (A4 review
+     * L4a). A StateFlow keeps only the latest value: a lost session replaced
+     * at once by another state (another reader finding no session) may go
+     * unseen. The Google sheet always offers the account chooser for this
+     * app's button, so a missed clear is not a silent sign-in.
+     */
+    internal fun clearOnSessionLoss(state: StateFlow<SessionState>, scope: CoroutineScope): Job? {
+        clearer ?: return null
+        val initial = state.value
+        return scope.launch {
+            var previous = initial
+            state.collect { current ->
+                if (sessionLost(previous, current)) clearCredentialState()
+                previous = current
+            }
+        }
+    }
+
+    internal companion object {
+        /** The ends of a session that no sign-out or deletion flow already clears after. */
+        private val LOST = setOf(
+            SessionEndCause.SESSION_ENDED,
+            SessionEndCause.STORED_SESSION_UNRECOVERABLE,
+            SessionEndCause.STORAGE_FAILED,
+        )
+
+        fun sessionLost(previous: SessionState, current: SessionState): Boolean =
+            current != previous && current is SessionState.SignedOut && current.cause in LOST
+    }
+}
+
+/**
+ * Onboarding's "Continue with Google" (ADR-0035): on only when this build has
+ * both an identity server ([signInWithGoogle], the authenticator's) and a
+ * Google client id ([google]). Otherwise it says so, and nothing is asked of
+ * Google or any server.
+ */
+internal fun googleSignInService(
+    signInWithGoogle: (suspend (GoogleCredentialSource) -> GoogleSignInOutcome)?,
+    google: GoogleSignInGraph,
+): GoogleSignInService {
+    if (signInWithGoogle == null || !google.isConfigured) return GoogleSignInNotConfigured
+    return object : GoogleSignInService {
+        override val isConfigured: Boolean = true
+        override suspend fun signIn(activity: Activity): GoogleSignInOutcome {
+            val source = google.credentialSource(activity) ?: return GoogleSignInOutcome.NotConfigured
+            return signInWithGoogle(source)
+        }
+    }
+}
+
+/** Google sign-in in a build without it: nothing is ever asked or sent. */
+private object GoogleSignInNotConfigured : GoogleSignInService {
+    override val isConfigured: Boolean = false
+    override suspend fun signIn(activity: Activity): GoogleSignInOutcome = GoogleSignInOutcome.NotConfigured
 }
 
 /**

@@ -12,6 +12,9 @@ import kotlinx.coroutines.CancellationException
  */
 internal object SessionRouting {
 
+    /** The ends of a session that only Settings' sign-out produces. */
+    private val SIGN_OUTS = setOf(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE)
+
     /**
      * Where the splash screen goes. Decided from the session stored on this
      * phone only: nothing is sent, so an offline start still reaches Calls.
@@ -46,13 +49,16 @@ internal object SessionRouting {
      * Only a session that was stored and then went away shows it, once: the
      * state stays signed out afterwards, so the same change is never seen
      * twice. Account deletion is excluded: its screen reports the outcome
-     * itself and navigates on its own.
+     * itself and navigates on its own. A sign-out the person confirmed in
+     * Settings is not deletion's, though: it runs on after Settings is left,
+     * and may end while the deletion screen is showing (A4 review), so its
+     * notice is shown there too.
      */
     fun signedOutNotice(previous: SessionState, current: SessionState, currentRoute: String?): SessionEndCause? {
         if (previous != SessionState.SignedIn) return null
         val cause = (current as? SessionState.SignedOut)?.cause ?: return null
         if (cause == SessionEndCause.ACCOUNT_DELETED) return null
-        if (currentRoute == AegisDestinations.ACCOUNT_DELETION) return null
+        if (currentRoute == AegisDestinations.ACCOUNT_DELETION && cause !in SIGN_OUTS) return null
         if (currentRoute == AegisDestinations.SIGNED_OUT) return null
         return cause
     }

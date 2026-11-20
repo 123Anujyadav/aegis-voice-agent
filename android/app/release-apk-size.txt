@@ -36,4 +36,11 @@
 # credentials declares it at compile scope; not done without device testing.
 # Release-like (placeholder origins and client id set): 1,661,343 ->
 # 2,159,151 bytes (+497,808).
-2060847
+# 2026-11-20: A4 sign-in and sign-out screens: -34,432 bytes (2,060,847 ->
+# 2,026,415). A4 adds its own classes (the Google sign-in step, Settings'
+# sign-out, the session-loss watcher), but R8 can again prove this gate
+# build's network calls dead (no origin is set) and strips the OkHttp request
+# machinery A2 had made it keep (about 100 classes). Lowered to the new
+# measurement so the 2% budget is not silently spent; the configured release
+# still carries that machinery.
+2026415
