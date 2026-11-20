@@ -1,6 +1,7 @@
 # ADR-0036: Google ID-token verification library (server) and Credential Manager (Android)
 
 - **Status:** **Accepted for release milestone M1 on internal assurance (2026-11-13, repository owner, rule 8a)**, with [ADR-0035](0035-google-sign-in-and-passkeys.md); independent human review outstanding, and required before M2 (rule 8b). Not implemented.
+  - **Dated note, 2026-11-20 (rule 11; the line above is unchanged): implementation status.** Server: implemented and merged with G2 (#321, `c87e6f9`), with go-jose **v4.1.7** in `services/go/identity/go.mod` (the text below says v4.1.9). Android: implemented in A3 (`f0485b1`) on a local branch, **not pushed or merged**; see the implementation note below (googleid 1.2.0, not 1.2.1).
   - **Earlier status (2026-11-13, same pull request):** Proposed.
 - **Date:** 2026-11-13
 - **Deciders:** the repository owner (see `README.md`, "Approval")

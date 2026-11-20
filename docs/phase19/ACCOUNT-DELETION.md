@@ -268,7 +268,7 @@ No account was created, nothing was purchased, configured or published.
 |---|---|
 | Checking | "Checking this phone's sign-in…", with a progress indicator |
 | No identity server in this build | Accounts are not available, so there is nothing to delete. No delete button. |
-| Not signed in | There is no account to delete from this phone; sign in with its number first. No delete button. |
+| Not signed in | There is no account to delete from this phone; sign in to it first (with Google since Android A4; with its number before). No delete button. |
 | Ready | What deletion does (server account on every phone; sessions, codes and device records; this phone signed out) and **what stays** (the erasure record with a coded id, the security log, the local blocklist and allowlist, short-lived security records). "This cannot be undone." A **Delete my account** button. |
 | Confirming | A dialog: "Delete your account permanently?", with **Delete permanently** and **Cancel**. Nothing is sent before this. |
 | Deleting | "Deleting your account…" (a polite live region), with a progress indicator. A double tap sends one request. |

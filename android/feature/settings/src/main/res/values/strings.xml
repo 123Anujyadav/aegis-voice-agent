@@ -72,7 +72,7 @@
     <string name="settings_deletion_done_body">Our servers confirmed the deletion, and this phone is signed out.</string>
     <string name="settings_deletion_done_button">Done</string>
     <string name="settings_deletion_checking">Checking this phone\'s sign-in…</string>
-    <string name="settings_deletion_not_signed_in">This phone is not signed in, so there is no account to delete from here. To delete an account, sign in with its number first.</string>
+    <string name="settings_deletion_not_signed_in">This phone is not signed in, so there is no account to delete from here. To delete an account, sign in to it first.</string>
     <string name="settings_deletion_not_configured">Accounts are not available in this version of the app, so there is no account to delete.</string>
     <string name="settings_deletion_back">Back</string>
     <string name="settings_deletion_bullet">• %1$s</string>
