@@ -54,7 +54,7 @@ func TestMetrics_StoreFailureIsCountedAsUnavailable(t *testing.T) {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	c := &clock{t: now0}
-	a, err := New(validConfig(t, pub), failingReplay{}, c.now, slog.New(slog.DiscardHandler))
+	a, err := New(validConfig(t, pub), failingReplay{}, testSessions, c.now, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatal(err)
 	}

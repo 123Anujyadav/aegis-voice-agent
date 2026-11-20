@@ -308,8 +308,8 @@ func TestMigrations_ChainIsContiguousAndScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chain) != 13 {
-		t.Fatalf("chain has %d steps, want 13", len(chain))
+	if len(chain) != 14 {
+		t.Fatalf("chain has %d steps, want 14", len(chain))
 	}
 	for i, step := range chain {
 		if step.Version != i+1 {
@@ -580,6 +580,28 @@ func TestMigrations_ReplayTableMatchesTheSharedStore(t *testing.T) {
 	}
 	if !strings.Contains(chain[0].SQL, pgshared.ReplayTableDDL) {
 		t.Error("migration 0001 no longer creates identity_dpop_replay exactly as pgshared.ReplayTableDDL states")
+	}
+}
+
+// edge-api reads session status through a view (ADR-0038). Migration 0014 is
+// exactly pgshared.SessionStatusViewDDL and nothing else: one view, five
+// columns, no table touched.
+func TestMigrations_SessionStatusViewMatchesTheSharedStore(t *testing.T) {
+	chain, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain[13].Name != "0014_session_status_view.sql" {
+		t.Fatalf("step 14 is %q", chain[13].Name)
+	}
+	var code []string
+	for _, line := range strings.Split(chain[13].SQL, "\n") {
+		if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "--") {
+			code = append(code, line)
+		}
+	}
+	if got := strings.Join(code, "\n"); got != pgshared.SessionStatusViewDDL {
+		t.Errorf("0014 = %q, want exactly pgshared.SessionStatusViewDDL", got)
 	}
 }
 

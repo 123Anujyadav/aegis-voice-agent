@@ -28,7 +28,7 @@ func TestTypeConfusion_AnAccessTokenIsNeverADPoPProof(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	token, err := signer.Issue("usr_1", []string{"subscriber"}, jkt)
+	token, err := signer.Issue("sess_crosstype", "usr_1", []string{"subscriber"}, jkt)
 	if err != nil {
 		t.Fatal(err)
 	}

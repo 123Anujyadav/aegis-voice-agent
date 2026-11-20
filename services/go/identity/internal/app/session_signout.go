@@ -36,9 +36,10 @@ import (
 // SESSIONS ONLY. Neither endpoint deletes or changes a sign-in method (a
 // Google identity and any other): the account signs in again as before.
 //
-// ACCESS TOKENS ALREADY ISSUED stay valid until they expire, at most 15
-// minutes (ADR-0029; O17): edge-api does not consult sessions. Refresh is
-// refused at once, so no new access token is issued.
+// ACCESS TOKENS ALREADY ISSUED name their session (sid). edge-api refuses them
+// once the session is revoked, within its cache bound (about 5 seconds;
+// ADR-0038, which closes O17). Refresh is refused at once, so no new access
+// token is issued.
 
 // Sign-out audit events. Each names only the session that asked (SessionID).
 const (

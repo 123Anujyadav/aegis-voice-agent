@@ -39,6 +39,7 @@ Every name is subsystem-prefixed (ADR-0013), and **every label has a closed voca
 | Metric | Type | Labels | Values | Meaning |
 |---|---|---|---|---|
 | `edge_api_auth_requests_total` | counter | `outcome` | `admitted`, `unauthenticated`, `invalid_token`, `invalid_dpop_proof`, `unavailable` (an unknown refusal code counts as `unavailable`, the fail-closed reading) | Every request the authenticator decided (line 14) |
+| `edge_api_session_checks_total` | counter | `outcome` | `live`, `cached`, `revoked`, `expired`, `unknown`, `mismatch`, `unavailable` | Each session check of a request whose token and proof verified (ADR-0038, added 2026-11-20; `internal/auth/session.go`). A refused session is also counted as `invalid_token` above, `unavailable` as `unavailable` |
 
 ### telephony-gateway (`services/go/telephony-gateway/internal/app/metrics.go`; the owner-held fence)
 

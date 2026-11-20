@@ -28,9 +28,12 @@
 // verification input can come from the token. The algorithm is never chosen by
 // the token: there is one, and the header must name it.
 //
-// Claims: exactly iss, aud (a single string), sub, iat, nbf, exp, jti, cnf
+// Claims: exactly iss, aud (a single string), sub, sid, iat, nbf, exp, jti, cnf
 // ({"jkt": <RFC 7638 SHA-256 thumbprint, base64url>}) and roles. nbf equals iat,
-// and exp is exactly iat + 15 minutes.
+// and exp is exactly iat + 15 minutes. sid names the identity session the token
+// was issued from (ADR-0038, owner direction of 2026-11-20): edge-api checks
+// that session is still live, so a revocation takes effect within seconds, not
+// at the token's expiry. It is required: a token without one is refused.
 //
 // Encoding: three segments, unpadded base64url in its canonical form, at most
 // MaxTokenBytes in all.
@@ -98,6 +101,7 @@ type Claims struct {
 	Issuer       string       `json:"iss"`
 	Audience     string       `json:"aud"`
 	Subject      string       `json:"sub"`
+	SessionID    string       `json:"sid"`
 	IssuedAt     int64        `json:"iat"`
 	NotBefore    int64        `json:"nbf"`
 	Expiry       int64        `json:"exp"`
@@ -194,6 +198,24 @@ func ThumbprintP256(pub *ecdsa.PublicKey) (string, error) {
 	return b64.EncodeToString(sum[:]), nil
 }
 
+// MaxSessionIDBytes bounds sid. Identity's session ids are "sess_" and 64 hex
+// characters; the profile only requires a short, URL-safe identifier.
+const MaxSessionIDBytes = 128
+
+// validSessionID reports whether s is a sid: 1 to MaxSessionIDBytes characters
+// of [A-Za-z0-9_-].
+func validSessionID(s string) bool {
+	if s == "" || len(s) > MaxSessionIDBytes {
+		return false
+	}
+	for i := 0; i < len(s); i++ {
+		if c := s[i]; !(c >= 'A' && c <= 'Z' || c >= 'a' && c <= 'z' || c >= '0' && c <= '9' || c == '_' || c == '-') {
+			return false
+		}
+	}
+	return true
+}
+
 // validJKT reports whether s is a canonical base64url SHA-256 digest.
 func validJKT(s string) bool {
 	raw, err := b64.DecodeString(s)
@@ -267,13 +289,17 @@ func NewSigner(cfg SignerConfig) (*Signer, error) {
 	return &Signer{cfg: cfg, header: b64.EncodeToString(h)}, nil
 }
 
-// Issue mints a token for subject, bound to the device key whose RFC 7638
-// thumbprint is jkt. Roles are carried as given; this package defines no role
-// vocabulary. The token never carries an MSISDN, a code, a refresh token or
-// key material: there is no parameter through which one could arrive.
-func (s *Signer) Issue(subject string, roles []string, jkt string) (string, error) {
+// Issue mints a token for subject, from the session sessionID, bound to the
+// device key whose RFC 7638 thumbprint is jkt. Roles are carried as given; this
+// package defines no role vocabulary. The token never carries an MSISDN, a
+// code, a refresh token or key material: there is no parameter through which
+// one could arrive.
+func (s *Signer) Issue(sessionID, subject string, roles []string, jkt string) (string, error) {
 	if strings.TrimSpace(subject) == "" {
 		return "", fmt.Errorf("%w: subject is required", ErrInvalidClaims)
+	}
+	if !validSessionID(sessionID) {
+		return "", fmt.Errorf("%w: sid must be 1 to %d characters of [A-Za-z0-9_-]", ErrInvalidClaims, MaxSessionIDBytes)
 	}
 	if !validJKT(jkt) {
 		return "", fmt.Errorf("%w: cnf.jkt must be a base64url SHA-256 thumbprint", ErrInvalidClaims)
@@ -293,6 +319,7 @@ func (s *Signer) Issue(subject string, roles []string, jkt string) (string, erro
 		Issuer:       s.cfg.Issuer,
 		Audience:     s.cfg.Audience,
 		Subject:      subject,
+		SessionID:    sessionID,
 		IssuedAt:     iat,
 		NotBefore:    iat,
 		Expiry:       iat + int64(Lifetime/time.Second),
@@ -604,6 +631,8 @@ func (v *Verifier) checkClaims(c *Claims) error {
 		return invalid("wrong audience")
 	case strings.TrimSpace(c.Subject) == "":
 		return invalid("missing subject")
+	case !validSessionID(c.SessionID):
+		return invalid("missing or malformed sid")
 	case c.ID == "":
 		return invalid("missing jti")
 	case !validJKT(c.Confirmation.JKT):

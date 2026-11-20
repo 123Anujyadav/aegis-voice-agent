@@ -79,6 +79,9 @@ func forge(header, payload string, sign func([]byte) []byte) string {
 	return input + "." + base64.RawURLEncoding.EncodeToString(sign([]byte(input)))
 }
 
+// testSID is the session id tests issue tokens from (ADR-0038).
+const testSID = "sess_0123456789abcdef"
+
 func edSign(priv ed25519.PrivateKey) func([]byte) []byte {
 	return func(in []byte) []byte { return ed25519.Sign(priv, in) }
 }
@@ -88,7 +91,7 @@ func validPayload(t *testing.T, at time.Time, jkt string) map[string]any {
 	t.Helper()
 	iat := at.Unix()
 	return map[string]any{
-		"iss": testIss, "aud": testAud, "sub": "usr_test", "iat": iat, "nbf": iat,
+		"iss": testIss, "aud": testAud, "sub": "usr_test", "sid": testSID, "iat": iat, "nbf": iat,
 		"exp": iat + 900, "jti": "AAAAAAAAAAAAAAAAAAAAAA", "cnf": map[string]any{"jkt": jkt},
 		"roles": []string{"subscriber"},
 	}
@@ -121,7 +124,7 @@ func requireInvalid(t *testing.T, v *Verifier, token, why string) {
 func TestToken_ValidRoundTripAndShape(t *testing.T) {
 	pub, priv := newEdKey(t)
 	jkt := deviceJKT(t)
-	tok, err := newSigner(t, "k1", priv, t0).Issue("usr_abc", []string{"subscriber"}, jkt)
+	tok, err := newSigner(t, "k1", priv, t0).Issue(testSID, "usr_abc", []string{"subscriber"}, jkt)
 	if err != nil {
 		t.Fatalf("Issue: %v", err)
 	}
@@ -139,7 +142,7 @@ func TestToken_ValidRoundTripAndShape(t *testing.T) {
 	if err = json.Unmarshal(rawClaims, &members); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"aud", "cnf", "exp", "iat", "iss", "jti", "nbf", "roles", "sub"}
+	want := []string{"aud", "cnf", "exp", "iat", "iss", "jti", "nbf", "roles", "sid", "sub"}
 	if len(members) != len(want) {
 		t.Errorf("claims = %s, want exactly %v", rawClaims, want)
 	}
@@ -174,8 +177,8 @@ func TestToken_JTIIsUniqueAndRandomnessFailureIssuesNothing(t *testing.T) {
 	_, priv := newEdKey(t)
 	s := newSigner(t, "k1", priv, t0)
 	jkt := deviceJKT(t)
-	a, _ := s.Issue("usr_a", nil, jkt)
-	b, _ := s.Issue("usr_a", nil, jkt)
+	a, _ := s.Issue(testSID, "usr_a", nil, jkt)
+	b, _ := s.Issue(testSID, "usr_a", nil, jkt)
 	if a == b {
 		t.Error("two tokens at the same instant are identical; jti is not random")
 	}
@@ -184,7 +187,7 @@ func TestToken_JTIIsUniqueAndRandomnessFailureIssuesNothing(t *testing.T) {
 		Issuer: testIss, Audience: testAud, KeyID: "k1", Key: priv,
 		Now: fixed(t0), Random: strings.NewReader("short"),
 	})
-	if tok, err := bad.Issue("usr_a", nil, jkt); err == nil || tok != "" {
+	if tok, err := bad.Issue(testSID, "usr_a", nil, jkt); err == nil || tok != "" {
 		t.Errorf("a failing randomness source still issued %q (err %v)", tok, err)
 	}
 }
@@ -197,6 +200,17 @@ func TestToken_ConfirmationIsRequired(t *testing.T) {
 	good := deviceJKT(t)
 	digest := sha256.Sum256([]byte("x"))
 
+	for name, sid := range map[string]string{
+		"empty": "", "too long": strings.Repeat("a", MaxSessionIDBytes+1), "space": "sess 1", "slash": "sess/1",
+	} {
+		if _, err := s.Issue(sid, "usr_a", nil, good); !errors.Is(err, ErrInvalidClaims) {
+			t.Errorf("Issue with %s sid: err = %v, want ErrInvalidClaims", name, err)
+		}
+	}
+	if _, err := s.Issue(strings.Repeat("a", MaxSessionIDBytes), "usr_a", nil, good); err != nil {
+		t.Errorf("Issue with the longest sid: %v", err)
+	}
+
 	for name, jkt := range map[string]string{
 		"empty":           "",
 		"too short":       "abc",
@@ -204,7 +218,7 @@ func TestToken_ConfirmationIsRequired(t *testing.T) {
 		"standard base64": base64.StdEncoding.EncodeToString(digest[:]),
 		"wrong length":    base64.RawURLEncoding.EncodeToString(digest[:31]),
 	} {
-		if _, err := s.Issue("usr_a", nil, jkt); !errors.Is(err, ErrInvalidClaims) {
+		if _, err := s.Issue(testSID, "usr_a", nil, jkt); !errors.Is(err, ErrInvalidClaims) {
 			t.Errorf("Issue with %s jkt: err = %v, want ErrInvalidClaims", name, err)
 		}
 	}
@@ -229,7 +243,7 @@ func TestToken_TamperingAndWrongKeys(t *testing.T) {
 	_, otherPriv := newEdKey(t)
 	v := newVerifier(t, map[string]ed25519.PublicKey{"k1": pub}, t0)
 	jkt := deviceJKT(t)
-	tok, _ := newSigner(t, "k1", priv, t0).Issue("usr_a", []string{"subscriber"}, jkt)
+	tok, _ := newSigner(t, "k1", priv, t0).Issue(testSID, "usr_a", []string{"subscriber"}, jkt)
 	parts := strings.Split(tok, ".")
 
 	// Re-encoded header naming another type, payload granting a role, flipped
@@ -242,9 +256,9 @@ func TestToken_TamperingAndWrongKeys(t *testing.T) {
 	sig[0] ^= 0x01
 	requireInvalid(t, v, parts[0]+"."+parts[1]+"."+base64.RawURLEncoding.EncodeToString(sig), "tampered signature")
 
-	other, _ := newSigner(t, "k1", otherPriv, t0).Issue("usr_a", nil, jkt)
+	other, _ := newSigner(t, "k1", otherPriv, t0).Issue(testSID, "usr_a", nil, jkt)
 	requireInvalid(t, v, other, "signed by a key the verifier does not hold under that kid")
-	unknown, _ := newSigner(t, "k9", priv, t0).Issue("usr_a", nil, jkt)
+	unknown, _ := newSigner(t, "k9", priv, t0).Issue(testSID, "usr_a", nil, jkt)
 	requireInvalid(t, v, unknown, "unknown kid")
 }
 
@@ -287,7 +301,7 @@ func TestToken_TimeIssuerAndAudience(t *testing.T) {
 	pub, priv := newEdKey(t)
 	jkt := deviceJKT(t)
 	keys := map[string]ed25519.PublicKey{"k1": pub}
-	tok, _ := newSigner(t, "k1", priv, t0).Issue("usr_a", nil, jkt)
+	tok, _ := newSigner(t, "k1", priv, t0).Issue(testSID, "usr_a", nil, jkt)
 	exp := t0.Add(15 * time.Minute)
 
 	if _, err := newVerifier(t, keys, exp.Add(59*time.Second)).Verify(tok); err != nil {
@@ -321,6 +335,12 @@ func TestToken_TimeIssuerAndAudience(t *testing.T) {
 		"missing subject":   func(p map[string]any) { p["sub"] = "" },
 		"missing jti":       func(p map[string]any) { p["jti"] = "" },
 		"unknown claim":     func(p map[string]any) { p["msisdn"] = "+14155552671" },
+		// ADR-0038: sid is required, short and URL-safe.
+		"missing sid":   func(p map[string]any) { delete(p, "sid") },
+		"empty sid":     func(p map[string]any) { p["sid"] = "" },
+		"sid too long":  func(p map[string]any) { p["sid"] = strings.Repeat("s", MaxSessionIDBytes+1) },
+		"sid with dots": func(p map[string]any) { p["sid"] = "sess.1" },
+		"sid as number": func(p map[string]any) { p["sid"] = 7 },
 	} {
 		p := validPayload(t, t0, jkt)
 		mutate(p)
@@ -333,7 +353,7 @@ func TestToken_MalformedAndLegacy(t *testing.T) {
 	pub, priv := newEdKey(t)
 	v := newVerifier(t, map[string]ed25519.PublicKey{"k1": pub}, t0)
 	jkt := deviceJKT(t)
-	tok, _ := newSigner(t, "k1", priv, t0).Issue("usr_a", nil, jkt)
+	tok, _ := newSigner(t, "k1", priv, t0).Issue(testSID, "usr_a", nil, jkt)
 	parts := strings.Split(tok, ".")
 
 	cases := map[string]string{
@@ -366,8 +386,8 @@ func TestToken_KeyRotation(t *testing.T) {
 	pub1, priv1 := newEdKey(t)
 	pub2, priv2 := newEdKey(t)
 	jkt := deviceJKT(t)
-	oldTok, _ := newSigner(t, "k1", priv1, t0).Issue("usr_a", nil, jkt)
-	newTok, _ := newSigner(t, "k2", priv2, t0).Issue("usr_a", nil, jkt)
+	oldTok, _ := newSigner(t, "k1", priv1, t0).Issue(testSID, "usr_a", nil, jkt)
+	newTok, _ := newSigner(t, "k2", priv2, t0).Issue(testSID, "usr_a", nil, jkt)
 
 	keys := map[string]ed25519.PublicKey{"k1": pub1, "k2": pub2}
 	overlap := newVerifier(t, keys, t0)
@@ -379,7 +399,7 @@ func TestToken_KeyRotation(t *testing.T) {
 	// The verifier copied its key set: changing the caller's map adds nothing.
 	_, priv3 := newEdKey(t)
 	keys["k3"] = priv3.Public().(ed25519.PublicKey)
-	t3, _ := newSigner(t, "k3", priv3, t0).Issue("usr_a", nil, jkt)
+	t3, _ := newSigner(t, "k3", priv3, t0).Issue(testSID, "usr_a", nil, jkt)
 	requireInvalid(t, overlap, t3, "key added to the caller's map after construction")
 
 	after := newVerifier(t, map[string]ed25519.PublicKey{"k2": pub2}, t0)

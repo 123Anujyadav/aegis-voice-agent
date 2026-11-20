@@ -1647,7 +1647,7 @@ func (s *IdentityService) issueBoundAccessToken(ctx context.Context, sessionID s
 	if stored.IsRevoked || time.Now().After(stored.ExpiresAt) || stored.DeviceKeyThumbprint == "" {
 		return "", ErrAccessTokenIssuance
 	}
-	return s.accessTokens.Issue(stored.SubscriberID, stored.Roles, stored.DeviceKeyThumbprint)
+	return s.accessTokens.Issue(stored.SessionID, stored.SubscriberID, stored.Roles, stored.DeviceKeyThumbprint)
 }
 
 // wrongCode handles a code that is WRONG for a live, unexhausted, unexpired

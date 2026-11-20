@@ -8,6 +8,7 @@ import (
 	"crypto/rand"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
@@ -155,7 +156,9 @@ func TestOpen_UnreachableDatabaseFailsClosed(t *testing.T) {
 // Gated exactly as identity's pgstore tests: AEGIS_IDENTITY_PG_DSN names a
 // disposable database and AEGIS_IDENTITY_PG_DISPOSABLE=1 declares it so. Each
 // test creates its own schema, builds the replay table in it from
-// pgshared.ReplayTableDDL (identity's migration text), and drops it after.
+// pgshared.ReplayTableDDL (identity's migration text) and the session status
+// view from pgshared.SessionStatusViewDDL over a stand-in identity_sessions
+// (sessionsTableDDL), and drops it after.
 // ---------------------------------------------------------------------------
 
 const (
@@ -227,8 +230,39 @@ func requirePostgres(t *testing.T, withTable bool) *pgEnv {
 		if _, err := env.admin.Exec(ctx, pgshared.ReplayTableDDL); err != nil {
 			t.Fatalf("creating the replay table: %v", err)
 		}
+		if _, err := env.admin.Exec(ctx, sessionsTableDDL); err != nil {
+			t.Fatalf("creating the sessions table: %v", err)
+		}
+		if _, err := env.admin.Exec(ctx, pgshared.SessionStatusViewDDL); err != nil {
+			t.Fatalf("creating the session status view: %v", err)
+		}
 	}
 	return env
+}
+
+// sessionsTableDDL stands in for identity's identity_sessions with only the
+// columns the session status view reads; identity's migrations create the
+// real table, and identity's pgstore tests pin the view over it.
+const sessionsTableDDL = `CREATE TABLE identity_sessions (
+    session_id             TEXT        PRIMARY KEY,
+    subscriber_id          TEXT        NOT NULL,
+    device_key_thumbprint  TEXT        NOT NULL DEFAULT '',
+    is_revoked             BOOLEAN     NOT NULL DEFAULT FALSE,
+    expires_at             TIMESTAMPTZ NOT NULL
+)`
+
+// dbSessions registers live sessions in env's identity_sessions.
+func dbSessions(t *testing.T, env *pgEnv) func(subject, jkt string) string {
+	var n atomic.Int64
+	return func(subject, jkt string) string {
+		sid := fmt.Sprintf("sess_db_%d_%d", time.Now().UnixNano(), n.Add(1))
+		if _, err := env.admin.Exec(context.Background(), `INSERT INTO identity_sessions
+			(session_id, subscriber_id, device_key_thumbprint, is_revoked, expires_at) VALUES ($1, $2, $3, FALSE, $4)`,
+			sid, subject, jkt, farFuture); err != nil {
+			t.Fatalf("registering a session: %v", err)
+		}
+		return sid
+	}
 }
 
 // instances opens n INDEPENDENT authenticators — each its own auth.Open, its
@@ -256,7 +290,7 @@ func openInstances(t *testing.T, env *pgEnv, n int) *instances {
 			t.Fatalf("instance %d: %v", i, err)
 		}
 		t.Cleanup(rt.Close)
-		r := &rig{priv: priv, device: device, clock: c, logs: logs}
+		r := &rig{priv: priv, device: device, clock: c, logs: logs, addSession: dbSessions(t, env)}
 		r.signer = signerFor(t, priv, kid, issuer, audience, c)
 		r.h = middleware.CorrelationIDMiddleware(rt.Authenticator().Middleware(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 			in.reached.Add(1)

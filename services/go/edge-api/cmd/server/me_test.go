@@ -95,7 +95,7 @@ func newMeRig(t *testing.T) *meRig {
 	}
 	logs := &syncBuffer{}
 	log := slog.New(slog.NewTextHandler(logs, nil))
-	a, err := auth.New(ac, dpop.NewMemoryReplayStore(), nil, log)
+	a, err := auth.New(ac, dpop.NewMemoryReplayStore(), testSessions, nil, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -115,7 +115,7 @@ func newMeRig(t *testing.T) *meRig {
 
 func (r *meRig) token(t *testing.T) string {
 	t.Helper()
-	tok, err := r.signer.Issue(meSubject, []string{"subscriber"}, r.jkt)
+	tok, err := r.signer.Issue(testSessions.add(meSubject, r.jkt), meSubject, []string{"subscriber"}, r.jkt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -208,7 +208,7 @@ func TestMe_IgnoresClientSuppliedIdentity(t *testing.T) {
 		t.Fatalf("%d %s", got.code, got.raw)
 	}
 	// A token for a different subject yields that subject — from the token.
-	other, _ := r.signer.Issue("sub_someone_else", nil, r.jkt)
+	other, _ := r.signer.Issue(testSessions.add("sub_someone_else", r.jkt), "sub_someone_else", nil, r.jkt)
 	got = r.do(t, "GET", httpapi.MePath, r.good(t, other))
 	if got.code != 200 || got.body["subject"] != "sub_someone_else" {
 		t.Fatalf("%d %s", got.code, got.raw)
@@ -230,16 +230,16 @@ func TestMe_AuthenticationFailuresNeverReachTheHandler(t *testing.T) {
 	}
 	tampered := tok[:strings.LastIndex(tok, ".")+1] + flip + sig[1:]
 	payloadSwap := func() string { // header.payload of another subject, original signature
-		o, _ := r.signer.Issue("sub_attacker", nil, r.jkt)
+		o, _ := r.signer.Issue(testSessions.add("sub_attacker", r.jkt), "sub_attacker", nil, r.jkt)
 		parts := strings.Split(o, ".")
 		return parts[0] + "." + parts[1] + "." + sig
 	}()
-	foreign, _ := newSigner(t, otherIssuerKey, meIssuer, meAudience, meKID, time.Now).Issue(meSubject, nil, r.jkt)
-	wrongAud, _ := newSigner(t, r.priv, meIssuer, "urn:other", meKID, time.Now).Issue(meSubject, nil, r.jkt)
-	wrongIss, _ := newSigner(t, r.priv, "urn:other", meAudience, meKID, time.Now).Issue(meSubject, nil, r.jkt)
-	wrongKID, _ := newSigner(t, r.priv, meIssuer, meAudience, "other-kid", time.Now).Issue(meSubject, nil, r.jkt)
-	expired, _ := newSigner(t, r.priv, meIssuer, meAudience, meKID, func() time.Time { return time.Now().Add(-2 * accesstoken.Lifetime) }).Issue(meSubject, nil, r.jkt)
-	unbound, _ := r.signer.Issue(meSubject, nil, mustJKT(t, otherDevice))
+	foreign, _ := newSigner(t, otherIssuerKey, meIssuer, meAudience, meKID, time.Now).Issue(testSessions.add(meSubject, r.jkt), meSubject, nil, r.jkt)
+	wrongAud, _ := newSigner(t, r.priv, meIssuer, "urn:other", meKID, time.Now).Issue(testSessions.add(meSubject, r.jkt), meSubject, nil, r.jkt)
+	wrongIss, _ := newSigner(t, r.priv, "urn:other", meAudience, meKID, time.Now).Issue(testSessions.add(meSubject, r.jkt), meSubject, nil, r.jkt)
+	wrongKID, _ := newSigner(t, r.priv, meIssuer, meAudience, "other-kid", time.Now).Issue(testSessions.add(meSubject, r.jkt), meSubject, nil, r.jkt)
+	expired, _ := newSigner(t, r.priv, meIssuer, meAudience, meKID, func() time.Time { return time.Now().Add(-2 * accesstoken.Lifetime) }).Issue(testSessions.add(meSubject, r.jkt), meSubject, nil, r.jkt)
+	unbound, _ := r.signer.Issue(testSessions.add(meSubject, mustJKT(t, otherDevice)), meSubject, nil, mustJKT(t, otherDevice))
 
 	replayed := r.good(t, tok)
 	if got := r.do(t, "GET", httpapi.MePath, replayed); got.code != 200 {
@@ -383,7 +383,7 @@ func TestMe_ServedBehindAuthenticationInTheRealLifecycle(t *testing.T) {
 		t.Errorf("unauthenticated /v1/me = %d %s", got.code, got.raw)
 	}
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(meSubject, nil, mustJKT(t, device))
+	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(testSessions.add(meSubject, mustJKT(t, device)), meSubject, nil, mustJKT(t, device))
 	got := edgeGet(t, base, httpapi.MePath, map[string]string{"Authorization": "DPoP " + tok, "DPoP": proof(t, device, "GET", meOrigin+httpapi.MePath, tok)})
 	if got.code != 200 || got.body["subject"] != meSubject {
 		t.Errorf("authenticated /v1/me = %d %s", got.code, got.raw)

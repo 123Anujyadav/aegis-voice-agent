@@ -38,7 +38,7 @@ type rotationRig struct {
 
 func newRotationRig(t *testing.T, cfg Config, c *clock, device *ecdsa.PrivateKey) *rotationRig {
 	t.Helper()
-	a, err := New(cfg, dpop.NewMemoryReplayStore(), c.now, slog.New(slog.DiscardHandler))
+	a, err := New(cfg, dpop.NewMemoryReplayStore(), testSessions, c.now, slog.New(slog.DiscardHandler))
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
@@ -63,7 +63,7 @@ func issue(t *testing.T, s *accesstoken.Signer, device *ecdsa.PrivateKey) string
 	if err != nil {
 		t.Fatal(err)
 	}
-	tok, err := s.Issue("usr_rotation", []string{"subscriber"}, jkt)
+	tok, err := s.Issue(testSessions.add("usr_rotation", jkt), "usr_rotation", []string{"subscriber"}, jkt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -155,13 +155,13 @@ func TestRotation_PreviousKeyConfigurationIsValidated(t *testing.T) {
 	// The previous key file holding the ACTIVE key is a misconfiguration.
 	c := ok
 	c.PreviousPublicKeyFile, c.PreviousKeyID = publicKeyFile(t, pub), "prev"
-	if _, err := New(c, dpop.NewMemoryReplayStore(), nil, nil); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "holds the active key") {
+	if _, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil); !errors.Is(err, ErrInvalidConfig) || !strings.Contains(err.Error(), "holds the active key") {
 		t.Errorf("a previous key equal to the active key: %v", err)
 	}
 	// A valid overlap builds.
 	c = ok
 	c.PreviousPublicKeyFile, c.PreviousKeyID = prevFile, "prev"
-	if _, err := New(c, dpop.NewMemoryReplayStore(), nil, nil); err != nil {
+	if _, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil); err != nil {
 		t.Errorf("a valid overlap was refused: %v", err)
 	}
 }

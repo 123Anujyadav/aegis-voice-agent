@@ -74,7 +74,8 @@
 
 | Signal | Starting threshold | What it means | First response |
 |---|---|---|---|
-| `edge_api_auth_requests_total{outcome="unavailable"}` | > 1% of requests over 5 min. **Page.** | edge-api cannot reach the replay store, so every protected request fails closed with 503 (ADR-0029 analysis §3) | Check PostgreSQL. **Do not bypass replay protection** to restore service. |
+| `edge_api_auth_requests_total{outcome="unavailable"}` | > 1% of requests over 5 min. **Page.** | edge-api cannot reach the replay store or the session status view, so every protected request fails closed with 503 (ADR-0029 analysis §3; ADR-0038) | Check PostgreSQL, and edge-api's grants (`SELECT` on `identity_session_status`). `edge_api_session_checks_total{outcome="unavailable"}` separates the session view from the replay table. **Do not bypass replay protection or the session check** to restore service. |
+| `edge_api_session_checks_total{outcome="mismatch"}` | `increase(...[1h]) > 0`, investigate | A validly signed token whose session belongs to another account or key: an issuer defect or a forged sid with a stolen signing key | Treat as a signing-key incident until shown otherwise (`docs/runbooks/access-token-signing-key-rotation.md`). |
 | `identity_auth_requests_total{outcome="temporarily_unavailable"}` | > 1% over 5 min | identity dependencies are failing (the database or the replay store) | As above |
 | `identity_otp_deliveries_total{outcome=~"failed\|timeout"}` | Per provider, over 5% of attempts | The provider is degraded. Failover is carrying traffic. | See the provider onboarding runbook, §3 |
 | `identity_deletion_code_deliveries_total{outcome=~"failed\|timeout"}` | Per provider, over 5% of attempts, once web deletion is enabled | Account-deletion codes are not being delivered: often a rejected deletion template | Check the deletion template's registration with the provider |

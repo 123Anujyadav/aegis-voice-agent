@@ -38,10 +38,11 @@ import (
 //   - OTP rate-limit rows (keyed by the number's pseudonym, not by subscriber)
 //     and DPoP replay rows: abuse controls that housekeeping deletes within
 //     their window plus a margin (at most about 75 minutes);
-//   - access tokens already issued: edge-api does not consult sessions, so a
-//     token issued before the erasure stays valid until it expires (15
-//     minutes, ADR-0029). It names only the subscriber id; edge-api holds no
-//     subscriber data.
+//   - access tokens already issued: they name their session (sid), and
+//     edge-api refuses a token whose session is gone within its cache bound
+//     (about 5 seconds, ADR-0038). Until then, and in any case until it
+//     expires (15 minutes, ADR-0029), such a token names only the subscriber
+//     id; edge-api holds no subscriber data.
 //
 // A REPEATED request (the client did not see the answer and retries) is
 // answered as success when it presents the erased session's id with a valid
@@ -75,7 +76,7 @@ var ErasureExceptions = []string{
 	"identity_accounts: the erased account id's tombstone (status erased, created and erased times), kept so the id is never reused (INV-ID-7, ADR-0035)",
 	"identity_google_token_replay: SHA-256 hashes of redeemed Google ID tokens, deleted by housekeeping after the token's expiry plus margin",
 	"identity_account_creation_budget: hourly counts only, deleted by housekeeping",
-	"issued access tokens: valid until expiry (at most 15 minutes, ADR-0029)",
+	"issued access tokens: refused by edge-api once their session is gone, within its cache bound (about 5 seconds, ADR-0038); expired within 15 minutes regardless (ADR-0029)",
 }
 
 // SubscriberErasure is one completed erasure: what the repository records and
