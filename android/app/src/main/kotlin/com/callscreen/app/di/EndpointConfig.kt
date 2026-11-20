@@ -54,6 +54,16 @@ internal object EndpointConfig {
         return IdentityClient.defaultHttpClient(pins)
     }
 
+    /**
+     * [raw] as a Google OAuth client id (`<id>.apps.googleusercontent.com`),
+     * or null: Google sign-in is then off in this build. The rule is
+     * identity's own (googleauth.ValidClientID), so the app accepts exactly
+     * the ids the server can be configured with.
+     */
+    fun googleServerClientId(raw: String): String? = raw.takeIf { GOOGLE_CLIENT_ID.matches(it) }
+
+    private val GOOGLE_CLIENT_ID = Regex("^[a-z0-9-]{1,128}\\.apps\\.googleusercontent\\.com$")
+
     /** [raw] as a Google Cloud project number (a positive decimal identifier), or null. */
     fun cloudProjectNumber(raw: String): Long? {
         if (raw.isEmpty() || raw.length > 20 || !raw.all(Char::isDigit)) return null

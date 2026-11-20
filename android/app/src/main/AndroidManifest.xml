@@ -14,7 +14,21 @@
   In particular the telephony permissions (READ_PHONE_STATE, ANSWER_PHONE_CALLS)
   are deliberately absent.
 -->
-<manifest xmlns:android="http://schemas.android.com/apk/res/android">
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:tools="http://schemas.android.com/tools">
+
+    <!--
+      androidx.credentials (Google sign-in, ADR-0036) depends on
+      androidx.biometric, whose manifest asks for these two. The app shows no
+      biometric prompt: Google's account sheet runs in Google Play services,
+      and the biometric types in androidx.credentials serve credential
+      PROVIDER apps (password managers), which this app is not. Passkeys
+      (ADR-0037, not in M1) also run their ceremony in the provider. So they
+      are removed from the merged manifest, and app/release-permissions.txt
+      stays unchanged.
+    -->
+    <uses-permission android:name="android.permission.USE_BIOMETRIC" tools:node="remove" />
+    <uses-permission android:name="android.permission.USE_FINGERPRINT" tools:node="remove" />
 
     <application
         android:name="com.callscreen.app.CallScreenApplication"
@@ -25,8 +39,7 @@
         android:roundIcon="@mipmap/ic_launcher_round"
         android:supportsRtl="true"
         android:theme="@style/Theme.CallScreen"
-        tools:targetApi="34"
-        xmlns:tools="http://schemas.android.com/tools">
+        tools:targetApi="34">
 
         <!--
           allowBackup is false deliberately. Android's automatic backup would

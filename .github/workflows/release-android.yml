@@ -75,11 +75,13 @@ jobs:
           CS_UPLOAD_KEY_ALIAS: ${{ secrets.ANDROID_UPLOAD_KEY_ALIAS }}
           CS_UPLOAD_KEY_PASSWORD: ${{ secrets.ANDROID_UPLOAD_KEY_PASSWORD }}
           # Public endpoint configuration: Environment VARIABLES, not secrets.
-          # The build fails, naming each, unless all four are usable.
+          # The build fails, naming each, unless all five are usable.
           CS_IDENTITY_BASE_URL: ${{ vars.CALLSCREEN_IDENTITY_BASE_URL }}
           CS_EDGE_API_BASE_URL: ${{ vars.CALLSCREEN_EDGE_API_BASE_URL }}
           CS_IDENTITY_CERT_PINS: ${{ vars.CALLSCREEN_IDENTITY_CERT_PINS }}
           CS_EDGE_API_CERT_PINS: ${{ vars.CALLSCREEN_EDGE_API_CERT_PINS }}
+          # Google sign-in's server (web) OAuth client id: an identifier, not a secret.
+          CS_GOOGLE_SERVER_CLIENT_ID: ${{ vars.CALLSCREEN_GOOGLE_SERVER_CLIENT_ID }}
           CS_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER: ${{ vars.CALLSCREEN_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER }}
         run: bash tools/scripts/android-release-bundle.sh
 

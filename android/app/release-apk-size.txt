@@ -25,4 +25,15 @@
 # placeholder origins set, as a release has them, main and A2 measure the same
 # 1,661,343 bytes (A2's own code adds 409 bytes of entries). So this gate
 # understates a configured release by about 197 KB.
-1546655
+# 2026-11-20: A3 Google sign-in through Credential Manager (ADR-0036, which
+# expects this increase): +514,192 bytes (1,546,655 -> 2,060,847; +33%).
+# Compressed entries +466,527: code +220 KB (androidx.credentials, its
+# Play-services provider with Google's auth, FIDO, Blockstore and
+# identity-credentials clients, and googleid), resources +244 KB; the other
+# ~48 KB is the zip's per-file headers and alignment for ~330 new files. Most resources are AppCompat's, which arrives
+# through androidx.credentials -> androidx.biometric 1.1.0 -> appcompat 1.2.0
+# (the app itself is Compose-only). Excluding biometric would drop them, but
+# credentials declares it at compile scope; not done without device testing.
+# Release-like (placeholder origins and client id set): 1,661,343 ->
+# 2,159,151 bytes (+497,808).
+2060847

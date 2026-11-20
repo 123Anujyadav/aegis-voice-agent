@@ -1,11 +1,15 @@
 package com.callscreen.app.di
 
+import android.app.Activity
 import android.content.Context
 import com.callscreen.BuildConfig
+import com.callscreen.app.identity.CredentialManagerGoogleSource
+import com.callscreen.app.identity.CredentialStateClearer
 import com.callscreen.core.auth.AccessTokenProofs
 import com.callscreen.core.auth.AccountDeletionOutcome
 import com.callscreen.core.auth.EdgeApiClient
 import com.callscreen.core.auth.EnrolOutcome
+import com.callscreen.core.auth.GoogleCredentialSource
 import com.callscreen.core.auth.GoogleNonceRequest
 import com.callscreen.core.auth.GoogleSignInNonces
 import com.callscreen.core.auth.IdentityAuthenticator
@@ -68,7 +72,14 @@ internal object IdentityModule {
 
     @Provides
     @Singleton
-    fun identityGraph(@ApplicationContext context: Context, key: DeviceKey): IdentityGraph {
+    fun googleSignInGraph(@ApplicationContext context: Context): GoogleSignInGraph {
+        val clientId = EndpointConfig.googleServerClientId(BuildConfig.GOOGLE_SERVER_CLIENT_ID) ?: return GoogleSignInGraph(null, null)
+        return GoogleSignInGraph(clientId, CredentialStateClearer.of(context))
+    }
+
+    @Provides
+    @Singleton
+    fun identityGraph(@ApplicationContext context: Context, key: DeviceKey, google: GoogleSignInGraph): IdentityGraph {
         val origin = EndpointConfig.httpsOrigin(BuildConfig.IDENTITY_BASE_URL) ?: return IdentityGraph(null)
         val http = EndpointConfig.httpClient(origin, BuildConfig.IDENTITY_CERT_PINS) ?: return IdentityGraph(null)
         val client = IdentityClient(
@@ -81,14 +92,16 @@ internal object IdentityModule {
         // A confirmed deletion destroys the device key: the next sign-in from
         // this phone enrols a new one (docs/phase19/ACCOUNT-DELETION.md R3).
         // Google sign-in's nonce comes from the same key that signs the
-        // proofs above. Credential Manager's state is cleared on sign-out in
-        // A3; until then onSignedOut is the authenticator's no-op default.
+        // proofs above; with no Google client id configured there are no
+        // nonces, and Google sign-in reports itself not configured. Signing
+        // out clears Credential Manager's state (ADR-0035).
         return IdentityGraph(
             IdentityAuthenticator(
                 client,
                 store,
                 onAccountDeleted = key.holder::discard,
-                googleNonces = googleSignInNonces { key.proofs },
+                googleNonces = google.nonces { key.proofs },
+                onSignedOut = { google.clearCredentialState() },
             ),
         )
     }
@@ -113,13 +126,9 @@ internal object IdentityModule {
     }
 
     @Provides
-    fun accountDeletion(graph: IdentityGraph): AccountDeletionService {
+    fun accountDeletion(graph: IdentityGraph, google: GoogleSignInGraph): AccountDeletionService {
         val auth = graph.authenticator ?: return NoAccounts
-        return object : AccountDeletionService {
-            override val isConfigured: Boolean = true
-            override suspend fun isSignedIn(): Boolean = auth.isSignedIn()
-            override suspend fun deleteAccount(): AccountDeletionOutcome = auth.deleteAccount()
-        }
+        return accountDeletionService(auth::isSignedIn, auth::deleteAccount, google::clearCredentialState)
     }
 
     /**
@@ -149,6 +158,61 @@ internal object IdentityModule {
         override val isConfigured: Boolean = false
         override suspend fun isSignedIn(): Boolean = false
         override suspend fun deleteAccount(): AccountDeletionOutcome = AccountDeletionOutcome.NotSignedIn
+    }
+}
+
+/**
+ * Google sign-in in this build. [serverClientId] is the server (web) OAuth
+ * client id from BuildConfig.GOOGLE_SERVER_CLIENT_ID, or null when it is unset
+ * or malformed: Google sign-in is then off, and Credential Manager is never
+ * asked anything, not even to clear its state.
+ */
+public class GoogleSignInGraph internal constructor(
+    internal val serverClientId: String?,
+    private val clearer: CredentialStateClearer?,
+) {
+    public val isConfigured: Boolean get() = serverClientId != null
+
+    /**
+     * Google sign-in's nonces from [proofs] (the factory that signs every
+     * identity proof), or null when Google sign-in is off: the authenticator
+     * then answers NotConfigured without asking Google or the server anything.
+     */
+    internal fun nonces(proofs: () -> DpopProofFactory): GoogleSignInNonces? =
+        if (isConfigured) googleSignInNonces(proofs) else null
+
+    /**
+     * The credential source for one sign-in, bound to [activity] (Credential
+     * Manager shows its sheet over it), or null when Google sign-in is off.
+     */
+    public fun credentialSource(activity: Activity): GoogleCredentialSource? {
+        val clientId = serverClientId ?: return null
+        return CredentialManagerGoogleSource(clientId, CredentialManagerGoogleSource.requester(activity))
+    }
+
+    /** Best effort, bounded; see [CredentialStateClearer]. Nothing happens when Google sign-in is off. */
+    public suspend fun clearCredentialState() {
+        clearer?.clear()
+    }
+}
+
+/**
+ * Account deletion for the settings screen. Once the account is erased, or
+ * the server says the session had already ended, the session is gone from
+ * this phone, so Credential Manager's state is cleared too, as on sign-out
+ * (A2 review L2): the next person is offered the account chooser.
+ */
+internal fun accountDeletionService(
+    signedIn: suspend () -> Boolean,
+    delete: suspend () -> AccountDeletionOutcome,
+    clearState: suspend () -> Unit,
+): AccountDeletionService = object : AccountDeletionService {
+    override val isConfigured: Boolean = true
+    override suspend fun isSignedIn(): Boolean = signedIn()
+    override suspend fun deleteAccount(): AccountDeletionOutcome {
+        val outcome = delete()
+        if (outcome == AccountDeletionOutcome.Deleted || outcome == AccountDeletionOutcome.SessionEnded) clearState()
+        return outcome
     }
 }
 

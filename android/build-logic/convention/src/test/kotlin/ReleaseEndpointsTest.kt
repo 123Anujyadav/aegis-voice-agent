@@ -12,6 +12,7 @@ class ReleaseEndpointsTest {
         ReleaseEndpoints.EDGE_API_BASE_URL to "https://api.example.test:8443",
         ReleaseEndpoints.IDENTITY_CERT_PINS to "$pinA,$pinB",
         ReleaseEndpoints.EDGE_API_CERT_PINS to "$pinA, $pinB",
+        ReleaseEndpoints.GOOGLE_SERVER_CLIENT_ID to "123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com",
     )
 
     private fun problems(overrides: Map<String, String?>): List<String> {
@@ -28,10 +29,11 @@ class ReleaseEndpointsTest {
     @Test
     fun nothingSetNamesEveryProperty() {
         val all = ReleaseEndpoints.problems { null }
-        assertEquals(4, all.size)
+        assertEquals(5, all.size)
         for (name in listOf(
             ReleaseEndpoints.IDENTITY_BASE_URL, ReleaseEndpoints.EDGE_API_BASE_URL,
             ReleaseEndpoints.IDENTITY_CERT_PINS, ReleaseEndpoints.EDGE_API_CERT_PINS,
+            ReleaseEndpoints.GOOGLE_SERVER_CLIENT_ID,
         )) {
             assertTrue(all.any { it.startsWith("$name ") }, "$name is not named: $all")
         }
@@ -61,9 +63,28 @@ class ReleaseEndpointsTest {
     }
 
     @Test
+    fun theGoogleServerClientIdMustBeAnOAuthClientId() {
+        for (bad in listOf(
+            "", "abc", "123456789012-abc.apps.googleusercontent.com.evil.test", "123-ABC.apps.googleusercontent.com",
+            ".apps.googleusercontent.com", "123-abc.apps.googleusercontent.co", "123-abc_def.apps.googleusercontent.com",
+            " 123-abc.apps.googleusercontent.com", "123-abc.apps.googleusercontent.com ", "a".repeat(129) + ".apps.googleusercontent.com",
+        )) {
+            val found = problems(mapOf(ReleaseEndpoints.GOOGLE_SERVER_CLIENT_ID to bad))
+            assertEquals(1, found.size, "$bad: $found")
+            assertTrue(found.single().startsWith(ReleaseEndpoints.GOOGLE_SERVER_CLIENT_ID), "$bad: $found")
+        }
+    }
+
+    @Test
     fun messagesNeverEchoAValue() {
         val secretLooking = "https://identity.example.test/leak-this-path"
-        val found = problems(mapOf(ReleaseEndpoints.IDENTITY_BASE_URL to secretLooking, ReleaseEndpoints.IDENTITY_CERT_PINS to "leak-this-pin"))
+        val found = problems(
+            mapOf(
+                ReleaseEndpoints.IDENTITY_BASE_URL to secretLooking,
+                ReleaseEndpoints.IDENTITY_CERT_PINS to "leak-this-pin",
+                ReleaseEndpoints.GOOGLE_SERVER_CLIENT_ID to "leak-this-client",
+            ),
+        )
         assertTrue(found.none { "leak-this" in it }, "$found")
     }
 }

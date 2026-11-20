@@ -200,6 +200,7 @@ jobs:
             CS_IDENTITY_BASE_URL=https://identity.example.test CS_EDGE_API_BASE_URL=https://api.example.test \
             CS_IDENTITY_CERT_PINS="sha256/$(printf 'A%.0s' $(seq 42))A=,sha256/$(printf 'B%.0s' $(seq 42))A=" \
             CS_EDGE_API_CERT_PINS="sha256/$(printf 'C%.0s' $(seq 42))A=,sha256/$(printf 'D%.0s' $(seq 42))A=" \
+            CS_GOOGLE_SERVER_CLIENT_ID=000000000000-ci-placeholder.apps.googleusercontent.com \
             bash tools/scripts/android-release-bundle.sh
 
       # A release without its public endpoint configuration must fail, naming
@@ -212,7 +213,7 @@ jobs:
             echo "::error::the build accepted a release with no endpoint configuration"; exit 1
           fi
           grep -q "A release build needs its public endpoint configuration" "$log" || { cat "$log"; echo "::error::the build failed, but not on the endpoint configuration"; exit 1; }
-          for name in callscreen.identityBaseUrl callscreen.edgeApiBaseUrl callscreen.identityCertPins callscreen.edgeApiCertPins; do
+          for name in callscreen.identityBaseUrl callscreen.edgeApiBaseUrl callscreen.identityCertPins callscreen.edgeApiCertPins callscreen.googleServerClientId; do
             grep -q "$name" "$log" || { cat "$log"; echo "::error::$name was not named"; exit 1; }
           done
 
