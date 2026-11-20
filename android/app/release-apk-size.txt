@@ -15,4 +15,14 @@
 # PNGs were 1254 px and ~430 KB each); the rest is Compose's bitmap painting
 # (Image, painterResource), which the app did not use before. The logo is a
 # raster illustration, so a vector drawable is not an option.
-1464419
+# 2026-11-20: A2 sign-in and sign-out orchestration: +81,920 bytes over main's
+# staging APK measured on the same machine (1,464,735 -> 1,546,655). This is
+# not new app code: it is OkHttp's request machinery (RealCall, the connection
+# and HTTP/2 classes, the Android platform classes). This gate's build has no
+# identity origin, so on main R8 proves every network call dead and strips
+# that machinery; with A2 it can no longer prove it and keeps it. Runtime
+# behaviour is unchanged (no origin still means no client is built). With
+# placeholder origins set, as a release has them, main and A2 measure the same
+# 1,661,343 bytes (A2's own code adds 409 bytes of entries). So this gate
+# understates a configured release by about 197 KB.
+1546655
