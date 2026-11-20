@@ -86,6 +86,7 @@ class SessionRoutingTest {
     @DisplayName("A73's copy gives a reason only when the app knows it, and says on-device blocking continues")
     fun signedOutCopy() {
         assertEquals(listOf(SignedOutCopy.YOU_SIGNED_OUT), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, false))
+        assertEquals(listOf(SignedOutCopy.YOU_SIGNED_OUT), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_EVERYWHERE, false))
         assertEquals(listOf(SignedOutCopy.NOT_VERIFIED), SignedOutCopy.lines(SessionEndCause.STORED_SESSION_UNRECOVERABLE, false))
         for (cause in listOf(SessionEndCause.SESSION_ENDED, SessionEndCause.STORAGE_FAILED, SessionEndCause.NOT_SIGNED_IN, null)) {
             assertEquals(emptyList<String>(), SignedOutCopy.lines(cause, false), "$cause")

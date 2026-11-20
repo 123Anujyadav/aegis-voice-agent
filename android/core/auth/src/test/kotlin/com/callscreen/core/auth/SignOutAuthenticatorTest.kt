@@ -299,11 +299,13 @@ class SignOutAuthenticatorTest {
         assertEquals(2, taken(2).size)
 
         val ended = signedIn()
+        hookRuns.set(0)
         server.enqueue(problem(401, "ERR_INVALID_TOKEN"))
         assertEquals(RevokeAllOutcome.SessionEnded, ended.signOutEverywhere())
         taken(1)
         assertEquals(StoredSessionResult.Absent, store.read())
         assertEquals(SessionState.SignedOut(SessionEndCause.SESSION_ENDED), ended.sessionState.value)
+        assertEquals(1, hookRuns.get(), "the session was removed, so other sign-in state is cleared too")
 
         val refused = signedIn()
         hookRuns.set(0)
