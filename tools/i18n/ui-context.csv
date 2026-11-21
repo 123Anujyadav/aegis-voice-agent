@@ -2,6 +2,7 @@ name,kind
 app_signed_out_title,heading
 app_signed_out_you_signed_out,text
 app_signed_out_you_signed_out_everywhere,text
+app_signed_out_not_confirmed,text
 app_signed_out_not_verified,text
 app_signed_out_blocking_still_on,text
 app_signed_out_sign_in,button
@@ -145,6 +146,11 @@ onboarding_google_message_offline,message
 onboarding_google_message_service_unavailable,message
 onboarding_google_message_could_not_save,message
 onboarding_google_message_unexpected,message
+onboarding_google_already_signed_in,message
+onboarding_google_already_signed_in_detail,text
+onboarding_google_already_continue,button
+onboarding_google_already_sign_out,button
+onboarding_google_signing_out,message
 protection_dashboard_app_bar,top-bar
 protection_dashboard_title,heading
 protection_dashboard_no_data,text

@@ -13,6 +13,7 @@ import com.callscreen.core.auth.GoogleCredentialSource
 import com.callscreen.core.auth.GoogleSignInOutcome
 import com.callscreen.core.auth.SessionEndCause
 import com.callscreen.core.auth.SessionState
+import com.callscreen.core.auth.SignOutOutcome
 import com.callscreen.core.auth.GoogleNonceRequest
 import com.callscreen.core.auth.GoogleSignInNonces
 import com.callscreen.core.auth.IdentityAuthenticator
@@ -25,6 +26,7 @@ import com.callscreen.core.network.identity.IdentityError
 import com.callscreen.core.network.identity.IdentityResult
 import com.callscreen.core.network.identity.IntegrityTokens
 import com.callscreen.core.network.identity.OtpChallenge
+import com.callscreen.core.network.identity.ProofClock
 import com.callscreen.core.security.dpop.DpopProofFactory
 import com.callscreen.core.security.dpop.DeviceProofKey
 import com.callscreen.core.security.dpop.GoogleNonce
@@ -69,8 +71,15 @@ public class EdgeGraph(public val client: EdgeApiClient?)
  * come from the key the session is bound to. It is created in Android
  * Keystore on first use, inside a client call on the IO dispatcher, never on
  * the main thread, and destroyed only after a confirmed account deletion.
+ *
+ * Every proof is dated by [clock] (F1): the device clock, corrected from
+ * identity's answers when it refuses a proof (IdentityClient), so identity's
+ * and edge-api's proofs both carry the corrected time.
  */
-internal class DeviceKey(val holder: DeviceProofKey = DeviceProofKey(KeystoreProofKeys())) {
+internal class DeviceKey(
+    val clock: ProofClock = ProofClock(),
+    val holder: DeviceProofKey = DeviceProofKey(KeystoreProofKeys()) { DpopProofFactory(it, nowSeconds = clock::nowSeconds) },
+) {
     val proofs: DpopProofFactory get() = holder.proofs()
 }
 
@@ -99,6 +108,7 @@ internal object IdentityModule {
             DeviceProofs { method, htu -> key.proofs.proof(method, htu) },
             integrityTokens(context),
             http,
+            proofClock = key.clock,
         )
         val store = EncryptedSessionStore(KeystoreSessionKey(), DataStoreBlobStore(context))
         // A confirmed deletion destroys the device key: the next sign-in from
@@ -114,6 +124,8 @@ internal object IdentityModule {
             onAccountDeleted = key.holder::discard,
             googleNonces = google.nonces { key.proofs },
             onSignedOut = { google.clearCredentialState() },
+            // F1: the key's thumbprint now, to recognise a confirmed key change.
+            deviceKeyThumbprint = { key.proofs.jwk.thumbprint },
         )
         google.clearOnSessionLoss(authenticator.sessionState, CoroutineScope(SupervisorJob() + Dispatchers.Default))
         return IdentityGraph(authenticator)
@@ -149,8 +161,10 @@ internal object IdentityModule {
         AccountSignOut(CoroutineScope(SupervisorJob() + Dispatchers.Default)) { graph.get().authenticator }
 
     @Provides
-    fun googleSignIn(graph: IdentityGraph, google: GoogleSignInGraph): GoogleSignInService =
-        googleSignInService(graph.authenticator?.let { auth -> auth::signInWithGoogle }, google)
+    fun googleSignIn(graph: IdentityGraph, google: GoogleSignInGraph, signOut: SignOutService): GoogleSignInService =
+        googleSignInService(graph.authenticator?.let { auth -> auth::signInWithGoogle }, google) {
+            signOut.signOut() is SignOutOutcome.SignedOut
+        }
 
     @Provides
     fun accountDeletion(graph: IdentityGraph, google: GoogleSignInGraph): AccountDeletionService {
@@ -274,6 +288,8 @@ public class GoogleSignInGraph internal constructor(
 internal fun googleSignInService(
     signInWithGoogle: (suspend (GoogleCredentialSource) -> GoogleSignInOutcome)?,
     google: GoogleSignInGraph,
+    /** Signs out the session already on this phone (Settings' sign-out, which outlives the screen). */
+    signOut: suspend () -> Boolean = { false },
 ): GoogleSignInService {
     if (signInWithGoogle == null || !google.isConfigured) return GoogleSignInNotConfigured
     return object : GoogleSignInService {
@@ -282,6 +298,8 @@ internal fun googleSignInService(
             val source = google.credentialSource(activity) ?: return GoogleSignInOutcome.NotConfigured
             return signInWithGoogle(source)
         }
+
+        override suspend fun signOut(): Boolean = signOut()
     }
 }
 
@@ -289,6 +307,7 @@ internal fun googleSignInService(
 private object GoogleSignInNotConfigured : GoogleSignInService {
     override val isConfigured: Boolean = false
     override suspend fun signIn(activity: Activity): GoogleSignInOutcome = GoogleSignInOutcome.NotConfigured
+    override suspend fun signOut(): Boolean = false
 }
 
 /**

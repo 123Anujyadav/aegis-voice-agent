@@ -33,10 +33,27 @@ public data class StoredSession(
     val refreshToken: String,
     /** When the access token expires, in epoch seconds, from the server's expiresIn. */
     val accessTokenExpiresAtEpochSeconds: Long,
+    /**
+     * The RFC 7638 thumbprint of the device key the session was bound to when
+     * it was stored (F1). It lets the app tell a confirmed key change (the
+     * only refused proof that ends the session) from every other refusal.
+     * Null in records written before it existed: such a session is never
+     * ended on a refused proof alone.
+     */
+    val deviceKeyThumbprint: String? = null,
+    /**
+     * The refresh operation in progress (ADR-0039): 32 lowercase hex
+     * characters, stored BEFORE the refresh is sent and kept until new tokens
+     * replace it, so a retry after a lost answer, even after a restart, names
+     * the same operation. Null when no refresh is unresolved.
+     */
+    val refreshOperationId: String? = null,
 ) {
     override fun toString(): String =
         "StoredSession(sessionId=<redacted>, accessToken=<redacted>, refreshToken=<redacted>, " +
-            "accessTokenExpiresAtEpochSeconds=$accessTokenExpiresAtEpochSeconds)"
+            "accessTokenExpiresAtEpochSeconds=$accessTokenExpiresAtEpochSeconds, " +
+            "deviceKeyThumbprint=${if (deviceKeyThumbprint == null) "null" else "<set>"}, " +
+            "refreshOperationId=${if (refreshOperationId == null) "null" else "<set>"})"
 }
 
 /** The outcome of reading the store. */

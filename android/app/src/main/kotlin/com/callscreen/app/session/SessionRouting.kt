@@ -13,7 +13,11 @@ import kotlinx.coroutines.CancellationException
 internal object SessionRouting {
 
     /** The ends of a session that only Settings' sign-out produces. */
-    private val SIGN_OUTS = setOf(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE)
+    private val SIGN_OUTS = setOf(
+        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE,
+        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED,
+        SessionEndCause.SIGNED_OUT_EVERYWHERE,
+    )
 
     /**
      * Where the splash screen goes. Decided from the session stored on this

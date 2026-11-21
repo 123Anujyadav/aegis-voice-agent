@@ -89,8 +89,8 @@ class AuthUiWiringTest {
         }
         // Signing out and deletion clear it themselves (A3); never signed in has nothing to clear.
         for (cause in listOf(
-            SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE,
-            SessionEndCause.ACCOUNT_DELETED, SessionEndCause.NOT_SIGNED_IN,
+            SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED,
+            SessionEndCause.SIGNED_OUT_EVERYWHERE, SessionEndCause.ACCOUNT_DELETED, SessionEndCause.NOT_SIGNED_IN,
         )) {
             assertFalse("$cause", GoogleSignInGraph.sessionLost(signedIn, out(cause)))
         }

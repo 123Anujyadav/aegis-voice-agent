@@ -75,11 +75,21 @@ class IdentityAuthenticatorTest {
     /** When set, the device key cannot sign: what a Keystore failure looks like to the client. */
     private var keyFails = false
 
+    /** The device key's thumbprint as the app would read it now (F1); null: unknown. */
+    private var thumbprint: String? = null
+
+    /** Operation ids handed out, in order: op(1), op(2), ... (ADR-0039). */
+    private var operations = 0
+    private fun op(n: Int) = "%032x".format(n)
+
     private fun authenticator(): IdentityAuthenticator {
         val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build()
         val proofs = DeviceProofs { _, _ -> if (keyFails) throw java.security.ProviderException("keystore unavailable") else "proof" }
         val client = IdentityClient(server.url("/").toString(), proofs, httpClient = http)
-        return IdentityAuthenticator(client, store, nowSeconds = { now }, io = Dispatchers.IO)
+        return IdentityAuthenticator(
+            client, store, nowSeconds = { now }, io = Dispatchers.IO,
+            deviceKeyThumbprint = { thumbprint }, operationIds = { op(++operations) },
+        )
     }
 
     private fun json(status: Int, body: String) =
@@ -146,7 +156,8 @@ class IdentityAuthenticatorTest {
         server.takeRequest()
         val sent = server.takeRequest()
         assertEquals("/v1/token/refresh", sent.path)
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", sent.body.readUtf8())
+        // ADR-0039: every refresh names its operation; the id is cleared once new tokens are stored.
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1","operationId":"${op(1)}"}""", sent.body.readUtf8())
         assertEquals(StoredSessionResult.Present(StoredSession(sessionId, "access-2", rt2, now + 900)), stored())
     }
 
@@ -166,19 +177,113 @@ class IdentityAuthenticatorTest {
     @Test
     @DisplayName("a session the server ended is cleared: SignedOut, sign in again")
     fun sessionEnded() = runBlocking {
-        for (code in listOf("ERR_INVALID_TOKEN", "ERR_INVALID_DPOP_PROOF")) {
+        server.enqueue(enrolled())
+        val auth = authenticator()
+        auth.enrol(requestId, "123456")
+        now += 10_000
+        server.enqueue(problem(401, "ERR_INVALID_TOKEN"))
+        assertEquals(AuthState.SignedOut(SignedOutReason.SESSION_ENDED), auth.accessToken())
+        assertEquals(StoredSessionResult.Absent, stored())
+    }
+
+    @Test
+    @DisplayName("F1: a refused proof keeps the session, with the same key or an unknown one; the next refresh works")
+    fun refusedProofKeepsTheSession() = runBlocking {
+        for (keyNow in listOf("jkt-enrolled", null)) {
+            thumbprint = "jkt-enrolled"
             server.enqueue(enrolled())
             val auth = authenticator()
             auth.enrol(requestId, "123456")
+            assertEquals("jkt-enrolled", (stored() as StoredSessionResult.Present).session.deviceKeyThumbprint)
+            thumbprint = keyNow
             now += 10_000
-            server.enqueue(problem(if (code == "ERR_INVALID_TOKEN") 401 else 400, code))
-            assertEquals(AuthState.SignedOut(SignedOutReason.SESSION_ENDED), auth.accessToken(), code)
-            assertEquals(StoredSessionResult.Absent, stored(), code)
+            server.enqueue(problem(400, "ERR_INVALID_DPOP_PROOF"))
+            assertEquals(AuthState.Unavailable(IdentityError.InvalidDeviceProof), auth.accessToken(), "key now $keyNow")
+            assertTrue(stored() is StoredSessionResult.Present, "a refused proof cleared the session")
+            assertEquals(SessionState.SignedIn, auth.sessionState.value)
+            server.enqueue(refreshed())
+            assertTrue(auth.accessToken() is AuthState.Authenticated, "the kept session did not refresh later")
+            store.clear()
         }
     }
 
     @Test
-    @DisplayName("a transient refresh failure keeps the session: the refresh token was not spent")
+    @DisplayName("F1: a refused proof after a CONFIRMED key change ends the session")
+    fun refusedProofAfterAKeyChangeEndsTheSession() = runBlocking {
+        thumbprint = "jkt-enrolled"
+        server.enqueue(enrolled())
+        val auth = authenticator()
+        auth.enrol(requestId, "123456")
+        thumbprint = "jkt-recreated"
+        now += 10_000
+        server.enqueue(problem(400, "ERR_INVALID_DPOP_PROOF"))
+        assertEquals(AuthState.SignedOut(SignedOutReason.SESSION_ENDED), auth.accessToken())
+        assertEquals(StoredSessionResult.Absent, stored())
+    }
+
+    @Test
+    @DisplayName("F1: a record stored before thumbprints existed is never ended on a refused proof; a success records the key")
+    fun legacyRecordWithoutThumbprint() = runBlocking {
+        store.write(StoredSession(sessionId, "access-1", rt1, now - 1))
+        thumbprint = "jkt-now"
+        val auth = authenticator()
+        server.enqueue(problem(400, "ERR_INVALID_DPOP_PROOF"))
+        assertEquals(AuthState.Unavailable(IdentityError.InvalidDeviceProof), auth.accessToken())
+        server.enqueue(refreshed())
+        assertTrue(auth.accessToken() is AuthState.Authenticated)
+        assertEquals("jkt-now", (stored() as StoredSessionResult.Present).session.deviceKeyThumbprint)
+    }
+
+    @Test
+    @DisplayName("ADR-0039: the operation id is stored before sending, reused by every retry and after a restart, and cleared on success")
+    fun operationIdSurvivesLostAnswers() = runBlocking {
+        server.enqueue(enrolled())
+        authenticator().enrol(requestId, "123456")
+        now += 10_000
+        server.enqueue(refreshed().setBodyDelay(2, TimeUnit.SECONDS)) // the server rotated; the answer is lost
+        assertEquals(AuthState.Unavailable(IdentityError.Network), authenticator().accessToken())
+        val pending = (stored() as StoredSessionResult.Present).session
+        assertEquals(op(1), pending.refreshOperationId)
+        assertEquals(rt1, pending.refreshToken, "the starting token must be kept for the retry")
+        server.takeRequest()
+        val first = server.takeRequest().body.readUtf8()
+        // A new authenticator: what a process restart sees.
+        server.enqueue(refreshed())
+        assertTrue(authenticator().accessToken() is AuthState.Authenticated)
+        val retry = server.takeRequest().body.readUtf8()
+        assertEquals(first, retry, "the retry must present the same token and operation id")
+        assertTrue(retry.contains(""""operationId":"${op(1)}""""))
+        val done = (stored() as StoredSessionResult.Present).session
+        assertEquals(null, done.refreshOperationId)
+        assertEquals(rt2, done.refreshToken)
+        // The next refresh is a new operation.
+        now += 10_000
+        server.enqueue(refreshed(refresh = "3".repeat(64)))
+        assertTrue(authenticator().accessToken() is AuthState.Authenticated)
+        assertTrue(server.takeRequest().body.readUtf8().contains(""""operationId":"${op(2)}""""))
+    }
+
+    @Test
+    @DisplayName("ADR-0039 (review L5): a pending refresh is settled before deletion, so deletion presents the current token")
+    fun pendingRefreshIsSettledBeforeDeletion() = runBlocking {
+        server.enqueue(enrolled())
+        authenticator().enrol(requestId, "123456")
+        now += 10_000
+        server.enqueue(refreshed().setBodyDelay(2, TimeUnit.SECONDS))
+        assertEquals(AuthState.Unavailable(IdentityError.Network), authenticator().accessToken())
+        server.enqueue(refreshed())
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertEquals(AccountDeletionOutcome.Deleted, authenticator().deleteAccount())
+        repeat(2) { server.takeRequest() } // enrolment, the lost refresh
+        val settle = server.takeRequest()
+        assertEquals("/v1/token/refresh", settle.path)
+        assertTrue(settle.body.readUtf8().contains(""""operationId":"${op(1)}""""))
+        val delete = server.takeRequest()
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", delete.body.readUtf8())
+    }
+
+    @Test
+    @DisplayName("a transient refresh failure keeps the session and its operation id: a retry recovers if the server rotated")
     fun transientRefreshFailureKeepsTheSession() = runBlocking {
         server.enqueue(enrolled())
         val auth = authenticator()

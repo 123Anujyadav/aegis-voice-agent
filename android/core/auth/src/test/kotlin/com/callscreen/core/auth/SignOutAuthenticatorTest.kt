@@ -158,6 +158,8 @@ class SignOutAuthenticatorTest {
         assertEquals(3, proofCount.get() - proofsBefore, "each attempt must sign its own proof")
         assertEquals(listOf(1_000L, 2_000L), waits)
         assertEquals(StoredSessionResult.Absent, store.read(), "offline, the phone is still signed out (Q2)")
+        // O-A (owner, 2026-11-20): the notice says the server did not confirm.
+        assertEquals(SessionState.SignedOut(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED), auth.sessionState.value)
         assertEquals(1, hookRuns.get())
     }
 

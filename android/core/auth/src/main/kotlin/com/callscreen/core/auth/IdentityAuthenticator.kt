@@ -7,6 +7,7 @@ import com.callscreen.core.network.identity.IdentityClient
 import com.callscreen.core.network.identity.IdentityError
 import com.callscreen.core.network.identity.IdentityResult
 import com.callscreen.core.network.identity.OtpChallenge
+import java.security.SecureRandom
 import kotlin.coroutines.cancellation.CancellationException
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.Dispatchers
@@ -151,8 +152,15 @@ public class SignOutRetry(
  * - **Fail closed.** A session the server ended, a stored session that cannot
  *   be opened, or tokens that cannot be stored all lead to SignedOut, and the
  *   store is cleared. A transient failure (offline, server unavailable, an
- *   unexpected response) keeps the stored session: the refresh token was not
- *   spent.
+ *   unexpected response) keeps the stored session AND its refresh operation
+ *   id: the server may have rotated the refresh token before the answer was
+ *   lost, and the next refresh, with the same id and the same token, recovers
+ *   new tokens instead of being treated as reuse (ADR-0039).
+ * - **A refused proof is not a sign-out** (F1, owner decision of 2026-11-20).
+ *   ERR_INVALID_DPOP_PROOF on refresh keeps the session (AuthState.Unavailable),
+ *   unless the device key has CONFIRMABLY changed: the session's stored key
+ *   thumbprint differs from the key's thumbprint now. Clock skew is corrected
+ *   by the client (ProofClock) before a refusal reaches here.
  * - **No policy is invented.** The only timing rule is refreshing an access
  *   token within [REFRESH_MARGIN_SECONDS] of the expiry the server reported,
  *   which matches the server's 60 s clock-skew allowance. Session lifetime and
@@ -190,6 +198,15 @@ public class IdentityAuthenticator(
     private val signOutRetry: SignOutRetry = SignOutRetry(),
     private val sleep: suspend (Long) -> Unit = { delay(it) },
     private val elapsedMillis: () -> Long = { System.nanoTime() / 1_000_000 },
+    /**
+     * The RFC 7638 thumbprint of the device key proofs are signed with now,
+     * or null when it cannot be read. Stored with every new session, and
+     * compared after a refused refresh proof (F1). The default knows none, so
+     * a refused proof never ends a session.
+     */
+    private val deviceKeyThumbprint: () -> String? = { null },
+    /** New refresh operation ids (ADR-0039): 16 random bytes as 32 lowercase hex characters. */
+    private val operationIds: () -> String = { randomOperationId() },
 ) {
     private val lock = Mutex()
     private val session = MutableStateFlow<SessionState>(SessionState.Unknown)
@@ -209,7 +226,10 @@ public class IdentityAuthenticator(
                 is IdentityResult.Success -> {
                     val tokens = result.value
                     val sessionId = tokens.sessionId ?: return@withContext EnrolOutcome.Failed(IdentityError.UnexpectedResponse(200))
-                    val stored = StoredSession(sessionId, tokens.accessToken, tokens.refreshToken, nowSeconds() + tokens.expiresInSeconds)
+                    val stored = StoredSession(
+                        sessionId, tokens.accessToken, tokens.refreshToken, nowSeconds() + tokens.expiresInSeconds,
+                        deviceKeyThumbprint = currentThumbprint(),
+                    )
                     if (persist(stored)) {
                         session.value = SessionState.SignedIn
                         EnrolOutcome.Enrolled
@@ -272,8 +292,9 @@ public class IdentityAuthenticator(
      */
     public suspend fun deleteAccount(): AccountDeletionOutcome = lock.withLock {
         withContext(io) {
-            val stored = (readStore() as? StoredSessionResult.Present)?.session
+            val read = (readStore() as? StoredSessionResult.Present)?.session
                 ?: return@withContext AccountDeletionOutcome.NotSignedIn
+            val stored = settled(read) ?: return@withContext AccountDeletionOutcome.SessionEnded
             when (val result = client.deleteAccount(stored.sessionId, stored.refreshToken)) {
                 is IdentityResult.Success -> {
                     // Erased on the server: a session left behind only fails its next refresh.
@@ -337,7 +358,10 @@ public class IdentityAuthenticator(
                     is IdentityResult.Success -> {
                         val tokens = result.value
                         val sessionId = tokens.sessionId ?: return@withContext GoogleSignInOutcome.Failed(IdentityError.UnexpectedResponse(200))
-                        val stored = StoredSession(sessionId, tokens.accessToken, tokens.refreshToken, nowSeconds() + tokens.expiresInSeconds)
+                        val stored = StoredSession(
+                            sessionId, tokens.accessToken, tokens.refreshToken, nowSeconds() + tokens.expiresInSeconds,
+                            deviceKeyThumbprint = currentThumbprint(),
+                        )
                         if (persist(stored)) {
                             session.value = SessionState.SignedIn
                             GoogleSignInOutcome.SignedIn
@@ -360,14 +384,17 @@ public class IdentityAuthenticator(
      * attempt carries a fresh proof, and a retry after a lost answer is
      * answered 204 again. Whatever the server answers, the session is then
      * removed from this phone (owner decision Q2), [sessionState] becomes
-     * SIGNED_OUT_ON_THIS_DEVICE, and [onSignedOut] runs. The device key is
-     * kept (Q3).
+     * SIGNED_OUT_ON_THIS_DEVICE (or SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED when
+     * the server did not confirm, so the notice can say so: owner decision
+     * O-A), and [onSignedOut] runs. The device key is kept (Q3).
      */
     public suspend fun signOut(): SignOutOutcome {
         val outcome = lock.withLock {
             val signedOut = withContext(io) {
-                val stored = (readStore() as? StoredSessionResult.Present)?.session
+                val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext SignOutOutcome.NotSignedIn
+                // A session the settling refresh found ended is signed out, as the server said.
+                val stored = settled(read) ?: return@withContext SignOutOutcome.SignedOut(serverConfirmed = true)
                 val result = withSignOutRetry { timeout -> client.logout(stored.sessionId, stored.refreshToken, timeout) }
                 val confirmed = result is IdentityResult.Success ||
                     (result is IdentityResult.Failure && result.error == IdentityError.SessionEnded)
@@ -375,7 +402,10 @@ public class IdentityAuthenticator(
                 SignOutOutcome.SignedOut(confirmed)
             }
             // Published from the caller's context, as before A2, still under the lock.
-            if (signedOut is SignOutOutcome.SignedOut) session.value = SessionState.SignedOut(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE)
+            if (signedOut is SignOutOutcome.SignedOut) {
+                val cause = if (signedOut.serverConfirmed) SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE else SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED
+                session.value = SessionState.SignedOut(cause)
+            }
             signedOut
         }
         if (outcome is SignOutOutcome.SignedOut) afterSignOut()
@@ -396,8 +426,9 @@ public class IdentityAuthenticator(
     public suspend fun signOutEverywhere(): RevokeAllOutcome {
         val outcome = lock.withLock {
             val revoked = withContext(io) {
-                val stored = (readStore() as? StoredSessionResult.Present)?.session
+                val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext RevokeAllOutcome.NotSignedIn
+                val stored = settled(read) ?: return@withContext RevokeAllOutcome.SessionEnded
                 when (val result = withSignOutRetry { timeout -> client.revokeAll(stored.sessionId, stored.refreshToken, timeout) }) {
                     is IdentityResult.Success -> {
                         runCatching { store.clear() }
@@ -462,11 +493,40 @@ public class IdentityAuthenticator(
         else -> false
     }
 
-    private suspend fun refresh(session: StoredSession): AuthState =
-        when (val result = client.refresh(session.sessionId, session.refreshToken)) {
+    /**
+     * [stored], with a refresh left unresolved by a lost answer settled first
+     * (ADR-0039): if the server rotated, the stored refresh token is
+     * superseded, and presenting it to deletion, logout or revoke-all would
+     * be reuse (the session revoked and a false theft alarm). So the pending
+     * operation is retried first and the session it leaves is used. Null when
+     * that refresh found the session ended (it is then signed out). If it
+     * cannot be settled now (offline, unavailable), [stored] is used as it is.
+     */
+    private suspend fun settled(stored: StoredSession): StoredSession? {
+        if (stored.refreshOperationId == null) return stored
+        return when (refresh(stored)) {
+            is AuthState.Authenticated -> (store.read() as? StoredSessionResult.Present)?.session
+            is AuthState.SignedOut -> null
+            is AuthState.Unavailable -> stored
+        }
+    }
+
+    /**
+     * Rotates [session]'s refresh token, as one refresh operation (ADR-0039):
+     * its id is stored with the session BEFORE the request is sent and kept
+     * until new tokens are stored, so every retry of an unresolved refresh,
+     * across restarts, names the same operation with the same refresh token.
+     */
+    private suspend fun refresh(session: StoredSession): AuthState {
+        val operation = session.refreshOperationId ?: startOperation(session)
+        return when (val result = client.refresh(session.sessionId, session.refreshToken, operation)) {
             is IdentityResult.Success -> {
                 val t = result.value
-                val next = StoredSession(session.sessionId, t.accessToken, t.refreshToken, nowSeconds() + t.expiresInSeconds)
+                // The server accepted this key's proof: it is the session's key.
+                val next = StoredSession(
+                    session.sessionId, t.accessToken, t.refreshToken, nowSeconds() + t.expiresInSeconds,
+                    deviceKeyThumbprint = session.deviceKeyThumbprint ?: currentThumbprint(),
+                )
                 if (persist(next)) {
                     this.session.value = SessionState.SignedIn
                     AuthState.Authenticated(t.accessToken)
@@ -476,11 +536,51 @@ public class IdentityAuthenticator(
                 }
             }
             is IdentityResult.Failure -> when (result.error) {
-                IdentityError.SessionEnded, IdentityError.InvalidDeviceProof -> signedOut(SignedOutReason.SESSION_ENDED)
+                IdentityError.SessionEnded -> signedOut(SignedOutReason.SESSION_ENDED)
+                // F1: a refused proof keeps the session, unless the key confirmably changed.
+                IdentityError.InvalidDeviceProof ->
+                    if (deviceKeyChanged(session)) signedOut(SignedOutReason.SESSION_ENDED) else AuthState.Unavailable(result.error)
                 IdentityError.InvalidInput -> signedOut(SignedOutReason.STORED_SESSION_UNRECOVERABLE)
                 else -> AuthState.Unavailable(result.error)
             }
         }
+    }
+
+    /**
+     * A new refresh operation id, stored with [session] before the refresh is
+     * sent. If it cannot be made or stored, null: the refresh goes without one,
+     * exactly as before ADR-0039 (a lost answer is then reuse), rather than not
+     * at all. The record is not cleared on that failure: it still holds the
+     * current refresh token.
+     */
+    private suspend fun startOperation(session: StoredSession): String? = try {
+        val id = operationIds().takeIf { OPERATION_ID.matches(it) }
+        if (id != null) store.write(session.copy(refreshOperationId = id))
+        id
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
+
+    /**
+     * Whether the device key has CONFIRMABLY changed since [session] was
+     * stored: both thumbprints known, and different. Anything unknown is not
+     * a change (F1: only a confirmed key mismatch may end the session).
+     */
+    private fun deviceKeyChanged(session: StoredSession): Boolean {
+        val stored = session.deviceKeyThumbprint ?: return false
+        val now = currentThumbprint() ?: return false
+        return stored != now
+    }
+
+    private fun currentThumbprint(): String? = try {
+        deviceKeyThumbprint()
+    } catch (e: CancellationException) {
+        throw e
+    } catch (e: Exception) {
+        null
+    }
 
     /**
      * Stores [session]. If that fails, the previous record is cleared too: its
@@ -517,5 +617,11 @@ public class IdentityAuthenticator(
         public const val REFRESH_MARGIN_SECONDS: Long = 60
 
         private const val SERVER_ERROR = 500
+
+        private val OPERATION_ID = Regex("^[0-9a-f]{32}$")
+
+        /** 16 random bytes as 32 lowercase hex characters. */
+        internal fun randomOperationId(): String =
+            ByteArray(16).also { SecureRandom().nextBytes(it) }.joinToString("") { "%02x".format(it) }
     }
 }

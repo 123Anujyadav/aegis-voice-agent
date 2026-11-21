@@ -31,9 +31,29 @@ public interface GoogleSignInService {
      * Manager sheet. The activity is used for this one call and never kept.
      */
     public suspend fun signIn(activity: Activity): GoogleSignInOutcome
+
+    /**
+     * Signs out the session already on this phone (owner decision of
+     * 2026-11-20: the existing session is never replaced; the person is told
+     * and offered an explicit sign-out). True once this phone is signed out.
+     */
+    public suspend fun signOut(): Boolean
 }
 
-public enum class GoogleSignInStep { READY, SIGNING_IN, SIGNED_IN }
+public enum class GoogleSignInStep {
+    READY,
+    SIGNING_IN,
+    SIGNED_IN,
+
+    /**
+     * A session is already on this phone. It is kept (never replaced); the
+     * screen says so and offers to continue with it or to sign out.
+     */
+    ALREADY_SIGNED_IN,
+
+    /** Signing out the existing session, at the person's request. */
+    SIGNING_OUT,
+}
 
 /** A message for the user. It never carries a token, an email or server text. */
 public enum class GoogleSignInMessage {
@@ -95,6 +115,38 @@ public class GoogleSignInViewModel @Inject constructor(
         }
     }
 
+    /** Continues onboarding with the session already on this phone. */
+    public fun continueWithExistingSession() {
+        mutable.update { if (it.step == GoogleSignInStep.ALREADY_SIGNED_IN) it.copy(step = GoogleSignInStep.SIGNED_IN, message = null) else it }
+    }
+
+    /**
+     * Signs out the session already on this phone, then offers Google sign-in
+     * again. Signing out always signs this phone out (owner decision Q2); if
+     * it fails anyway, the existing session is still shown, with a message.
+     */
+    public fun signOutExistingSession() {
+        if (mutable.value.step != GoogleSignInStep.ALREADY_SIGNED_IN) return
+        mutable.update { it.copy(step = GoogleSignInStep.SIGNING_OUT, message = null) }
+        viewModelScope.launch {
+            val signedOut = try {
+                service.signOut()
+            } catch (e: CancellationException) {
+                currentCoroutineContext().ensureActive()
+                false
+            } catch (e: Exception) {
+                false
+            }
+            mutable.update {
+                if (signedOut) {
+                    it.copy(step = GoogleSignInStep.READY, message = null)
+                } else {
+                    it.copy(step = GoogleSignInStep.ALREADY_SIGNED_IN, message = GoogleSignInMessage.UNEXPECTED)
+                }
+            }
+        }
+    }
+
     /**
      * Records that the screen navigated on after [GoogleSignInStep.SIGNED_IN].
      * The ViewModel outlives a rotation or a return to this destination, and
@@ -105,10 +157,10 @@ public class GoogleSignInViewModel @Inject constructor(
     }
 
     private fun apply(state: GoogleSignInState, outcome: GoogleSignInOutcome?): GoogleSignInState = when (outcome) {
-        GoogleSignInOutcome.SignedIn,
-        // A session already on this phone: it is kept, and onboarding goes on with it.
-        GoogleSignInOutcome.AlreadySignedIn,
-        -> state.copy(step = GoogleSignInStep.SIGNED_IN, message = null)
+        GoogleSignInOutcome.SignedIn -> state.copy(step = GoogleSignInStep.SIGNED_IN, message = null)
+        // A session already on this phone: it is kept, never replaced, and the
+        // screen says so (owner decision of 2026-11-20).
+        GoogleSignInOutcome.AlreadySignedIn -> state.copy(step = GoogleSignInStep.ALREADY_SIGNED_IN, message = null)
         // Closing the sheet is a choice, not an error: back to the button, no message.
         GoogleSignInOutcome.Cancelled -> state.copy(step = GoogleSignInStep.READY, message = null)
         else -> state.copy(step = GoogleSignInStep.READY, message = messageFor(outcome))

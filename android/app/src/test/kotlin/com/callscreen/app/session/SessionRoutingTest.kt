@@ -79,7 +79,11 @@ class SessionRoutingTest {
     @Test
     @DisplayName("a sign-out that ends while the deletion screen shows still gets its notice")
     fun signOutEndingOnTheDeletionScreen() {
-        for (cause in listOf(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_EVERYWHERE)) {
+        for (cause in listOf(
+            SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE,
+            SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED,
+            SessionEndCause.SIGNED_OUT_EVERYWHERE,
+        )) {
             assertEquals(cause, SessionRouting.signedOutNotice(signedIn, out(cause), AegisDestinations.ACCOUNT_DELETION))
         }
     }
@@ -94,6 +98,11 @@ class SessionRoutingTest {
     @DisplayName("A73's copy gives a reason only when the app knows it, and says on-device blocking continues")
     fun signedOutCopy() {
         assertEquals(listOf(SignedOutCopy.YOU_SIGNED_OUT), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, false))
+        // O-A: an unconfirmed sign-out adds the line that the server session ends by itself.
+        assertEquals(
+            listOf(SignedOutCopy.YOU_SIGNED_OUT, SignedOutCopy.NOT_CONFIRMED, SignedOutCopy.BLOCKING_STILL_ON),
+            SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED, true),
+        )
         assertEquals(listOf(SignedOutCopy.YOU_SIGNED_OUT_EVERYWHERE), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_EVERYWHERE, false))
         assertEquals(listOf(SignedOutCopy.NOT_VERIFIED), SignedOutCopy.lines(SessionEndCause.STORED_SESSION_UNRECOVERABLE, false))
         for (cause in listOf(SessionEndCause.SESSION_ENDED, SessionEndCause.STORAGE_FAILED, SessionEndCause.NOT_SIGNED_IN, null)) {

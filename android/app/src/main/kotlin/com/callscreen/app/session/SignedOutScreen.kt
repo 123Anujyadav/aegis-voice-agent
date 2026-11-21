@@ -74,21 +74,27 @@ internal object SignedOutCopy {
     @StringRes val YOU_SIGNED_OUT_EVERYWHERE: Int = R.string.app_signed_out_you_signed_out_everywhere
     @StringRes val NOT_VERIFIED: Int = R.string.app_signed_out_not_verified
 
+    /** O-A (owner, 2026-11-20): under "You signed out." when the server did not confirm it. */
+    @StringRes val NOT_CONFIRMED: Int = R.string.app_signed_out_not_confirmed
+
     /** A73's "screening is still active" line, for the screening this app does today: on the phone. */
     @StringRes val BLOCKING_STILL_ON: Int = R.string.app_signed_out_blocking_still_on
     @StringRes val SIGN_IN: Int = R.string.app_signed_out_sign_in
 
     @StringRes
     fun reason(cause: SessionEndCause?): Int? = when (cause) {
-        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE -> YOU_SIGNED_OUT
+        SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED -> YOU_SIGNED_OUT
         // Only after the server confirmed it (owner decision Q2); A2 reused YOU_SIGNED_OUT until A4.
         SessionEndCause.SIGNED_OUT_EVERYWHERE -> YOU_SIGNED_OUT_EVERYWHERE
         SessionEndCause.STORED_SESSION_UNRECOVERABLE -> NOT_VERIFIED
         else -> null
     }
 
-    fun lines(cause: SessionEndCause?, blockingOn: Boolean): List<Int> =
-        listOfNotNull(reason(cause), if (blockingOn) BLOCKING_STILL_ON else null)
+    fun lines(cause: SessionEndCause?, blockingOn: Boolean): List<Int> = listOfNotNull(
+        reason(cause),
+        if (cause == SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED) NOT_CONFIRMED else null,
+        if (blockingOn) BLOCKING_STILL_ON else null,
+    )
 }
 
 @Preview

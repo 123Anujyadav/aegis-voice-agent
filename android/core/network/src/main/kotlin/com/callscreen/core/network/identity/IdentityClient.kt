@@ -36,6 +36,15 @@ import okhttp3.Response
  *   caller retries, if it should, with a fresh proof.
  * - **[baseUrl] must be https**; plain http is accepted only for a loopback
  *   host, which only tests use.
+ * - **A refused proof is tried once more after a clock correction** (F1):
+ *   when identity answers ERR_INVALID_DPOP_PROOF and its `Date` header shows
+ *   [proofClock] is more than [ProofClock.TOLERANCE_SECONDS] off, the clock
+ *   is corrected and the request is sent again with a fresh proof, once.
+ *   Identity verifies the proof before anything else on every route (no code
+ *   spent, no Google token recorded, no rotation), so the retry is safe. A
+ *   call bounded by a timeout (sign-out) only learns the correction, for its
+ *   caller's next attempt. [proofClock] must be the clock [proofs] dates
+ *   proofs by.
  * - **The proof's htu** is [baseUrl] plus the route. In production that is
  *   identity's configured canonical URL (`CS_IDENTITY_ENROLLMENT_CANONICAL_URL`,
  *   `CS_IDENTITY_REFRESH_CANONICAL_URL`), which the app must be configured to
@@ -49,6 +58,7 @@ public class IdentityClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val refreshIntegrityIntervalSeconds: Long = REFRESH_INTEGRITY_INTERVAL_SECONDS,
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val proofClock: ProofClock? = null,
 ) {
     /**
      * When this client last asked for an integrity token (epoch seconds), or
@@ -80,21 +90,27 @@ public class IdentityClient(
     /** Validates [code] for [requestId], enrolling this device's key. */
     public fun enrol(requestId: String, code: String): IdentityResult<IssuedTokens> {
         if (!IdentityInput.requestId(requestId) || !IdentityInput.code(code)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.ENROLMENT) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.ENROLMENT, json.encodeToString(EnrolBody.serializer(), EnrolBody(requestId, code)), proof) { status, body ->
-            if (status != 200) return@call null
+        return proofCall(IdentityRoutes.ENROLMENT, json.encodeToString(EnrolBody.serializer(), EnrolBody(requestId, code))) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(EnrolResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)?.takeIf { IdentityInput.sessionId(r.sessionId) }
                 ?.let { IssuedTokens(it.accessToken, it.refreshToken, it.expiresInSeconds, r.sessionId) }
         }
     }
 
-    /** Rotates [refreshToken] for [sessionId], returning a new access and refresh token. */
-    public fun refresh(sessionId: String, refreshToken: String): IdentityResult<IssuedTokens> {
+    /**
+     * Rotates [refreshToken] for [sessionId], returning a new access and
+     * refresh token. [operationId] (ADR-0039) is the refresh operation's id,
+     * the same for every retry of one refresh: if identity rotated but the
+     * answer was lost, a retry with the same id and the same [refreshToken]
+     * gets new tokens instead of being treated as reuse.
+     */
+    public fun refresh(sessionId: String, refreshToken: String, operationId: String? = null): IdentityResult<IssuedTokens> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.REFRESH) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.REFRESH, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, body ->
-            if (status != 200) return@call null
+        if (operationId != null && !IdentityInput.refreshOperationId(operationId)) return IdentityResult.Failure(IdentityError.InvalidInput)
+        val request = json.encodeToString(RefreshRequestBody.serializer(), RefreshRequestBody(sessionId, refreshToken, operationId))
+        return proofCall(IdentityRoutes.REFRESH, request) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(RefreshResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)
         }
@@ -109,8 +125,7 @@ public class IdentityClient(
      */
     public fun deleteAccount(sessionId: String, refreshToken: String): IdentityResult<Unit> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.ACCOUNT_DELETION) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.ACCOUNT_DELETION, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, _ ->
+        return proofCall(IdentityRoutes.ACCOUNT_DELETION, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken))) { status, _ ->
             if (status == 204) Unit else null
         }
     }
@@ -140,9 +155,8 @@ public class IdentityClient(
      */
     public fun signInWithGoogle(idToken: String, nonceSeed: String): IdentityResult<IssuedTokens> {
         if (!IdentityInput.idToken(idToken) || !IdentityInput.nonceSeed(nonceSeed)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.GOOGLE_SIGN_IN) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.GOOGLE_SIGN_IN, json.encodeToString(GoogleSignInBody.serializer(), GoogleSignInBody(idToken, nonceSeed)), proof) { status, body ->
-            if (status != 200) return@call null
+        return proofCall(IdentityRoutes.GOOGLE_SIGN_IN, json.encodeToString(GoogleSignInBody.serializer(), GoogleSignInBody(idToken, nonceSeed))) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(EnrolResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)?.takeIf { IdentityInput.sessionId(r.sessionId) }
                 ?.let { IssuedTokens(it.accessToken, it.refreshToken, it.expiresInSeconds, r.sessionId) }
@@ -178,8 +192,7 @@ public class IdentityClient(
     /** A sign-out request: the refresh body and a proof for [route]; success only on 204. */
     private fun sessionCall(route: String, sessionId: String, refreshToken: String, timeoutMillis: Long?): IdentityResult<Unit> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof, timeoutMillis) { status, _ ->
+        return proofCall(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), timeoutMillis) { status, _ ->
             if (status == 204) Unit else null
         }
     }
@@ -224,13 +237,43 @@ public class IdentityClient(
         return now < last || now - last >= refreshIntegrityIntervalSeconds
     }
 
+    /**
+     * A POST carrying this device's proof for [route], tried once more with a
+     * fresh proof if identity refused the first one and its clock disagreed
+     * with [proofClock] (see the class notes). A proof that cannot be signed
+     * sends nothing.
+     */
+    private fun <T> proofCall(
+        route: String,
+        body: String,
+        timeoutMillis: Long? = null,
+        success: (Int, String) -> T?,
+    ): IdentityResult<T> {
+        val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
+        val (first, serverSeconds) = exchange(route, body, proof, timeoutMillis, success)
+        val clock = proofClock
+        if (clock == null || serverSeconds == null || first != IdentityResult.Failure(IdentityError.InvalidDeviceProof)) return first
+        if (!clock.correct(serverSeconds) || timeoutMillis != null) return first
+        val retry = proofFor(route) ?: return first
+        return exchange(route, body, retry, null, success).first
+    }
+
     private fun <T> call(
         route: String,
         body: String,
         proof: String?,
         timeoutMillis: Long? = null,
         success: (Int, String) -> T?,
-    ): IdentityResult<T> {
+    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis, success).first
+
+    /** One POST: its result, and the server's time from its `Date` header (epoch seconds), if any. */
+    private fun <T> exchange(
+        route: String,
+        body: String,
+        proof: String?,
+        timeoutMillis: Long?,
+        success: (Int, String) -> T?,
+    ): Pair<IdentityResult<T>, Long?> {
         val request = Request.Builder()
             .url(origin + route)
             .post(body.toRequestBody(JSON))
@@ -253,10 +296,10 @@ public class IdentityClient(
                 capCallTimeout(httpCall, timeoutMillis)
                 awaitWithin(httpCall, timeoutMillis)
             }
-            response.use { handle(it, success) }
+            response.use { handle(it, success) to it.headers.getDate("Date")?.time?.div(1000) }
         } catch (e: IOException) {
             // Includes a call that ran out of its timeout (InterruptedIOException).
-            IdentityResult.Failure(IdentityError.Network)
+            IdentityResult.Failure(IdentityError.Network) to null
         }
     }
 
@@ -399,6 +442,10 @@ private data class EnrolBody(val requestId: String, val code: String)
 
 @Serializable
 private data class RefreshBody(val sessionId: String, val refreshToken: String)
+
+/** The refresh body (ADR-0039): [operationId] is omitted when null. */
+@Serializable
+private data class RefreshRequestBody(val sessionId: String, val refreshToken: String, val operationId: String? = null)
 
 @Serializable
 private data class GoogleSignInBody(val idToken: String, val nonceSeed: String)

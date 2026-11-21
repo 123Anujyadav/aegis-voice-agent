@@ -49,6 +49,13 @@ class GoogleSignInViewModelTest {
         var gate: CompletableDeferred<Unit>? = null
         var throws = false
         var cancels = false
+        var signOuts = 0
+        var signOutResult = true
+
+        override suspend fun signOut(): Boolean {
+            signOuts++
+            return signOutResult
+        }
 
         override suspend fun signIn(activity: Activity): GoogleSignInOutcome {
             activities += activity
@@ -85,12 +92,64 @@ class GoogleSignInViewModelTest {
         assertEquals(1, service.activities.size)
     }
 
+    // Owner decision of 2026-11-20: an existing session is never replaced; its
+    // state is said, and an explicit sign-out is offered.
     @Test
-    fun aSessionAlreadyOnThePhoneLetsOnboardingGoOn() = runTest(dispatcher) {
-        val vm = GoogleSignInViewModel(FakeService(outcome = GoogleSignInOutcome.AlreadySignedIn))
+    fun aSessionAlreadyOnThePhoneIsShownAndKeptUntilTheChoice() = runTest(dispatcher) {
+        val service = FakeService(outcome = GoogleSignInOutcome.AlreadySignedIn)
+        val vm = GoogleSignInViewModel(service)
+        vm.signIn(activity())
+        advanceUntilIdle()
+        assertEquals(GoogleSignInStep.ALREADY_SIGNED_IN, vm.state.value.step)
+        assertEquals(null, vm.state.value.message)
+        vm.signIn(activity()) // no new sign-in from this state
+        advanceUntilIdle()
+        assertEquals(1, service.activities.size)
+        vm.continueWithExistingSession()
+        assertEquals(GoogleSignInStep.SIGNED_IN, vm.state.value.step)
+        assertEquals(0, service.signOuts)
+    }
+
+    @Test
+    fun signingOutTheExistingSessionOffersGoogleSignInAgain() = runTest(dispatcher) {
+        val service = FakeService(outcome = GoogleSignInOutcome.AlreadySignedIn)
+        val vm = GoogleSignInViewModel(service)
+        vm.signIn(activity())
+        advanceUntilIdle()
+        vm.signOutExistingSession()
+        assertEquals(GoogleSignInStep.SIGNING_OUT, vm.state.value.step)
+        vm.signOutExistingSession() // a double tap signs out once
+        advanceUntilIdle()
+        assertEquals(1, service.signOuts)
+        assertEquals(GoogleSignInStep.READY, vm.state.value.step)
+        assertEquals(null, vm.state.value.message)
+        service.outcome = GoogleSignInOutcome.SignedIn
         vm.signIn(activity())
         advanceUntilIdle()
         assertEquals(GoogleSignInStep.SIGNED_IN, vm.state.value.step)
+    }
+
+    @Test
+    fun aSignOutThatDoesNotSignOutKeepsTheExistingSessionShown() = runTest(dispatcher) {
+        val service = FakeService(outcome = GoogleSignInOutcome.AlreadySignedIn).apply { signOutResult = false }
+        val vm = GoogleSignInViewModel(service)
+        vm.signIn(activity())
+        advanceUntilIdle()
+        vm.signOutExistingSession()
+        advanceUntilIdle()
+        assertEquals(GoogleSignInStep.ALREADY_SIGNED_IN, vm.state.value.step)
+        assertEquals(GoogleSignInMessage.UNEXPECTED, vm.state.value.message)
+    }
+
+    @Test
+    fun theChoicesDoNothingOutsideTheExistingSessionState() = runTest(dispatcher) {
+        val service = FakeService()
+        val vm = GoogleSignInViewModel(service)
+        vm.continueWithExistingSession()
+        vm.signOutExistingSession()
+        advanceUntilIdle()
+        assertEquals(GoogleSignInStep.READY, vm.state.value.step)
+        assertEquals(0, service.signOuts)
     }
 
     @Test

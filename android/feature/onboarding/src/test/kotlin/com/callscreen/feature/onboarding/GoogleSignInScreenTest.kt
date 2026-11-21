@@ -54,6 +54,47 @@ class GoogleSignInScreenTest {
     }
 
     @Test
+    fun whileSigningInTheGoogleButtonCannotBeTappedAgain() {
+        compose.setContent { CallScreenTheme { GoogleSignInScreen(state = GoogleSignInState(step = GoogleSignInStep.SIGNING_IN), onContinue = {}) } }
+        compose.onNodeWithText(s(R.string.onboarding_google_continue)).assertIsNotEnabled()
+    }
+
+    // Owner decision of 2026-11-20: an existing session is never replaced; its
+    // state is said and an explicit sign-out offered.
+    @Test
+    fun aSessionAlreadyOnThePhoneIsSaidWithContinueAndSignOut() {
+        var continued = 0
+        var signedOut = 0
+        compose.setContent {
+            CallScreenTheme {
+                GoogleSignInScreen(
+                    state = GoogleSignInState(step = GoogleSignInStep.ALREADY_SIGNED_IN),
+                    onContinue = { error("Google must not be asked while a session is on the phone") },
+                    onContinueWithExisting = { continued++ },
+                    onSignOutExisting = { signedOut++ },
+                )
+            }
+        }
+        compose.onNodeWithText(s(R.string.onboarding_google_already_signed_in)).assertIsDisplayed()
+        compose.onNodeWithText(s(R.string.onboarding_google_already_signed_in_detail)).assertIsDisplayed()
+        compose.onNodeWithText(s(R.string.onboarding_google_continue)).assertDoesNotExist()
+        compose.onNodeWithText(s(R.string.onboarding_google_already_continue)).performScrollTo().performClick()
+        compose.onNodeWithText(s(R.string.onboarding_google_already_sign_out)).performScrollTo().performClick()
+        assertEquals(1, continued)
+        assertEquals(1, signedOut)
+    }
+
+    @Test
+    fun whileSigningOutTheChoicesAreDisabledAndTheWordsSaid() {
+        compose.setContent {
+            CallScreenTheme { GoogleSignInScreen(state = GoogleSignInState(step = GoogleSignInStep.SIGNING_OUT), onContinue = {}) }
+        }
+        compose.onNodeWithText(s(R.string.onboarding_google_signing_out)).assertIsDisplayed()
+        compose.onNodeWithText(s(R.string.onboarding_google_already_continue)).assertIsNotEnabled()
+        compose.onNodeWithText(s(R.string.onboarding_google_already_sign_out)).assertIsNotEnabled()
+    }
+
+    @Test
     fun aBuildWithoutGoogleSignInSaysSoAndCannotStartIt() {
         compose.setContent {
             CallScreenTheme { GoogleSignInScreen(state = GoogleSignInState(message = GoogleSignInMessage.NOT_CONFIGURED), onContinue = {}) }

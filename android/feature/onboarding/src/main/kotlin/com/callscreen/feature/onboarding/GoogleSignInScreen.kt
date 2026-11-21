@@ -11,6 +11,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AccountCircle
 import androidx.compose.material3.Icon
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
@@ -53,6 +54,8 @@ public fun GoogleSignInRoute(
         // Credential Manager shows its sheet over the Activity; it is looked
         // up at the tap and handed to that one sign-in, never kept.
         onContinue = { context.findActivity()?.let(viewModel::signIn) },
+        onContinueWithExisting = viewModel::continueWithExistingSession,
+        onSignOutExisting = viewModel::signOutExistingSession,
         modifier = modifier,
     )
 }
@@ -63,7 +66,10 @@ public fun GoogleSignInScreen(
     state: GoogleSignInState,
     onContinue: () -> Unit,
     modifier: Modifier = Modifier,
+    onContinueWithExisting: () -> Unit = {},
+    onSignOutExisting: () -> Unit = {},
 ) {
+    val existing = state.step == GoogleSignInStep.ALREADY_SIGNED_IN || state.step == GoogleSignInStep.SIGNING_OUT
     AegisScreenColumn(modifier = modifier) {
         Column(
             horizontalAlignment = Alignment.CenterHorizontally,
@@ -87,7 +93,29 @@ public fun GoogleSignInScreen(
                 style = CallScreenTheme.typography.bodyLarge,
                 color = CallScreenTheme.colors.content.secondary,
             )
-            // The button shows only a spinner while signing in, so the words are said here.
+            if (existing) {
+                Text(
+                    text = stringResource(R.string.onboarding_google_already_signed_in),
+                    style = CallScreenTheme.typography.bodyLarge,
+                    fontWeight = FontWeight.Bold,
+                    color = CallScreenTheme.colors.content.primary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+                Text(
+                    text = stringResource(R.string.onboarding_google_already_signed_in_detail),
+                    style = CallScreenTheme.typography.bodyMedium,
+                    color = CallScreenTheme.colors.content.secondary,
+                )
+            }
+            if (state.step == GoogleSignInStep.SIGNING_OUT) {
+                Text(
+                    text = stringResource(R.string.onboarding_google_signing_out),
+                    style = CallScreenTheme.typography.bodyMedium,
+                    color = CallScreenTheme.colors.content.secondary,
+                    modifier = Modifier.semantics { liveRegion = LiveRegionMode.Polite },
+                )
+            }
+            // The words are said here while a sign-in is in flight (the button is disabled).
             if (state.step == GoogleSignInStep.SIGNING_IN) {
                 Text(
                     text = stringResource(R.string.onboarding_google_progress),
@@ -106,13 +134,28 @@ public fun GoogleSignInScreen(
             }
         }
 
-        AegisPrimaryButton(
-            text = stringResource(R.string.onboarding_google_continue),
-            onClick = onContinue,
-            enabled = state.message != GoogleSignInMessage.NOT_CONFIGURED,
-            isLoading = state.step == GoogleSignInStep.SIGNING_IN,
-            modifier = Modifier.padding(bottom = 16.dp),
-        )
+        if (existing) {
+            Column(horizontalAlignment = Alignment.CenterHorizontally, modifier = Modifier.padding(bottom = 16.dp)) {
+                AegisPrimaryButton(
+                    text = stringResource(R.string.onboarding_google_already_continue),
+                    onClick = onContinueWithExisting,
+                    enabled = state.step == GoogleSignInStep.ALREADY_SIGNED_IN,
+                )
+                TextButton(onClick = onSignOutExisting, enabled = state.step == GoogleSignInStep.ALREADY_SIGNED_IN) {
+                    Text(
+                        text = stringResource(R.string.onboarding_google_already_sign_out),
+                        color = CallScreenTheme.colors.action.primary.fill,
+                    )
+                }
+            }
+        } else {
+            GoogleSignInButton(
+                text = stringResource(R.string.onboarding_google_continue),
+                onClick = onContinue,
+                enabled = state.message != GoogleSignInMessage.NOT_CONFIGURED && state.step == GoogleSignInStep.READY,
+                modifier = Modifier.padding(bottom = 16.dp),
+            )
+        }
     }
 }
 

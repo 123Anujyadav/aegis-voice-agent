@@ -78,11 +78,19 @@
     <string name="onboarding_google_message_not_configured">Sign-in is not available in this build.</string>
     <string name="onboarding_google_message_no_account">There is no Google account on this phone. Add one in your phone\'s settings, then try again.</string>
     <string name="onboarding_google_message_google_unavailable">Google sign-in is not available on this phone right now. Check that Google Play services is up to date.</string>
-    <string name="onboarding_google_message_refused">This Google account cannot sign in yet.</string>
+    <!-- R-A (owner, 2026-11-20): the one message for every refusal (owner decision 5) -->
+    <string name="onboarding_google_message_refused">This Google account cannot sign in to Lily AI. If you were invited to test Lily AI, try again later or contact the person who invited you.</string>
+    <!-- Sign-in messages, shown on the sign-in step -->
     <string name="onboarding_google_message_offline">No connection. Check your network and try again.</string>
     <string name="onboarding_google_message_service_unavailable">Sign-in is not available right now. Try again in a moment.</string>
     <string name="onboarding_google_message_could_not_save">Your sign-in could not be saved on this device. Try again.</string>
     <string name="onboarding_google_message_unexpected">Something went wrong. Try again.</string>
+    <!-- A session already on this phone (owner, 2026-11-20: never replaced; its state said; an explicit sign-out offered) -->
+    <string name="onboarding_google_already_signed_in">This phone is already signed in to Lily AI.</string>
+    <string name="onboarding_google_already_signed_in_detail">Continue with that account, or sign out first to use a different Google account.</string>
+    <string name="onboarding_google_already_continue">Continue</string>
+    <string name="onboarding_google_already_sign_out">Sign out</string>
+    <string name="onboarding_google_signing_out">Signing out…</string>
 
     <!-- Screening role rationale (A09b): the spec's words; ScreeningRoleCopyTest holds them to it -->
     <string name="onboarding_role_title">Screen calls on your phone</string>

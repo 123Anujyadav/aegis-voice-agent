@@ -45,6 +45,9 @@ internal object IdentityInput {
     private val refreshToken = Regex("^[0-9a-f]{64}$")
     private val code = Regex("^[0-9]{6}$")
 
+    /** A refresh operation id (ADR-0039): 16 random bytes as 32 lowercase hex characters. */
+    private val refreshOperationId = Regex("^[0-9a-f]{32}$")
+
     /** A compact JWS, as the server's idTokenPattern accepts. */
     private val idToken = Regex("^[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+\\.[A-Za-z0-9_-]+$")
 
@@ -59,6 +62,7 @@ internal object IdentityInput {
     fun sessionId(s: String): Boolean = sessionId.matches(s)
     fun refreshToken(s: String): Boolean = refreshToken.matches(s)
     fun code(s: String): Boolean = code.matches(s)
+    fun refreshOperationId(s: String): Boolean = refreshOperationId.matches(s)
     fun idToken(s: String): Boolean = s.length <= MAX_ID_TOKEN_BYTES && idToken.matches(s)
     fun nonceSeed(s: String): Boolean = nonceSeed.matches(s)
 }
