@@ -841,7 +841,7 @@ func (p *Pipeline) onFrame(f media.Frame) error {
 			p.m.Backpressure.Inc(string(StageRecognise))
 			p.m.DroppedChunks.Inc(string(StageRecognise), ReasonQueueFull)
 
-		case errors.Is(err, speech.ErrSpeechSessionClosed):
+		case errors.Is(err, speech.ErrSpeechSessionClosed), errors.Is(err, speech.ErrSTTCancelled):
 			// THE TURN THAT OWNED THIS RECOGNISER HAS ENDED, and this frame
 			// arrived a moment too late.
 			//
@@ -1729,7 +1729,7 @@ func (s *synthesisSink) submit(chunks []speech.Chunk) error {
 // unless the stream was closed under the sink: a barge-in, the turn's deadline
 // or the call ending did that, and none of them is the voice failing.
 func (s *synthesisSink) noteRefusal(err error) {
-	if errors.Is(err, speech.ErrSpeechSessionClosed) {
+	if errors.Is(err, speech.ErrSpeechSessionClosed) || errors.Is(err, speech.ErrTTSCancelled) {
 		return
 	}
 	s.mu.Lock()

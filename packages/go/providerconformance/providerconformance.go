@@ -174,7 +174,57 @@ func STTChecks(t *testing.T, s STTSubject) []Check {
 			"Close abandons the stream and releases its resources; Results is closed when the stream ends.", c.resultsCloseAfterClose,
 		},
 		{"close is idempotent", "STTStream.Close abandons the stream and releases its resources. Idempotent.", c.closeIdempotent},
+		{
+			"every segment is valid",
+			"TranscriptSegment: Confidence is 0..1, or ConfidenceUnknown; Validate checks the segment (STT-1).", c.segmentsValid,
+		},
+		{
+			"sequence increases within a turn",
+			"Sequence orders segments within a turn. Monotonic per turn (STT-2).", c.sequenceMonotonic,
+		},
 	}
+}
+
+// results writes the frames, ends the audio and collects every segment.
+func (c sttSuite) results() (segs []speech.TranscriptSegment, err error) {
+	st, err := c.open()
+	if err != nil {
+		return nil, err
+	}
+	defer func() { err = closeReporting(st, err) }()
+	if werr := c.write(st); werr != nil {
+		return nil, werr
+	}
+	if cerr := st.CloseSend(); cerr != nil {
+		return nil, fmt.Errorf("CloseSend: %w", cerr)
+	}
+	return collect(st.Results(), c.bound)
+}
+
+func (c sttSuite) segmentsValid() error {
+	segs, err := c.results()
+	if err != nil {
+		return err
+	}
+	for i := range segs {
+		if verr := segs[i].Validate(); verr != nil {
+			return fmt.Errorf("segment %d: %w", i, verr)
+		}
+	}
+	return nil
+}
+
+func (c sttSuite) sequenceMonotonic() error {
+	segs, err := c.results()
+	if err != nil {
+		return err
+	}
+	for i := 1; i < len(segs); i++ {
+		if segs[i].Turn == segs[i-1].Turn && segs[i].Sequence <= segs[i-1].Sequence {
+			return fmt.Errorf("segment %d has sequence %d after %d in the same turn", i, segs[i].Sequence, segs[i-1].Sequence)
+		}
+	}
+	return nil
 }
 
 func (c sttSuite) id() error { return stableID(c.s.New(c.t).ID) }

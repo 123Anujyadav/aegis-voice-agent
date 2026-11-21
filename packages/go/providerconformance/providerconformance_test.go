@@ -41,13 +41,18 @@ func llmRequest() rt.GenerateRequest {
 
 func fakeSTT(*testing.T) speech.STTProvider {
 	return speech.NewFakeSTTProvider("fake-stt", []speech.TranscriptSegment{
-		{Text: "hello", IsFinal: false},
-		{Text: "hello there", IsFinal: true},
+		{Text: "hello", IsFinal: false, Sequence: 0},
+		{Text: "hello there", IsFinal: true, Sequence: 1},
 	}, nil)
 }
 
 func TestTheSpeechFakesConform(t *testing.T) {
 	RunSTT(t, STTSubject{New: fakeSTT, Config: sttConfig})
+	RunSTTIntegration(t, STTSubject{New: fakeSTT, Config: sttConfig})
+	RunTTSIntegration(t, TTSSubject{
+		New:    func(*testing.T) speech.TTSProvider { return speech.NewFakeTTSProvider("fake-tts", 2, nil) },
+		Config: ttsConfig,
+	})
 	RunTTS(t, TTSSubject{
 		New:    func(*testing.T) speech.TTSProvider { return speech.NewFakeTTSProvider("fake-tts", 2, nil) },
 		Config: ttsConfig,
@@ -185,4 +190,90 @@ func TestTheLLMSuiteCatchesIgnoredCancellationAndClose(t *testing.T) {
 	failing(t, checks, "cancelling the context makes Recv return promptly")
 	failing(t, checks, "after Close, Generate returns ErrClosed")
 	failing(t, checks, "generate returns promptly and the stream ends with io.EOF")
+}
+
+// --- VA-7: providers built to fail each integration-profile check.
+
+// lyingSTT reports an impossible confidence, repeats a sequence number, fails a
+// write after close with the wrong error, and blocks OpenSTT whatever its
+// context.
+type lyingSTT struct{ block bool }
+
+func (lyingSTT) ID() speech.ProviderID { return "lying-stt" }
+func (lyingSTT) Capabilities() speech.Capabilities {
+	return speech.Capabilities{SampleRates: []media.SampleRate{media.Rate8kHz}, Languages: []speech.Language{speech.LangEnglishIN}}
+}
+
+func (l lyingSTT) OpenSTT(_ context.Context, cfg speech.STTConfig) (speech.STTStream, error) {
+	if l.block {
+		select {} // ignores its context: the defect
+	}
+	ch := make(chan speech.TranscriptSegment, 2)
+	ch <- speech.TranscriptSegment{Session: cfg.Session, Turn: cfg.Turn, Segment: "s1", Sequence: 1, Confidence: 2}
+	ch <- speech.TranscriptSegment{Session: cfg.Session, Turn: cfg.Turn, Segment: "s2", Sequence: 1, Confidence: 0.5, IsFinal: true}
+	close(ch)
+	return &lyingSTTStream{results: ch}, nil
+}
+
+type lyingSTTStream struct {
+	results chan speech.TranscriptSegment
+	closed  bool
+}
+
+func (s *lyingSTTStream) Write(media.Frame) error {
+	if s.closed {
+		return errors.New("some other error") // the defect: not the closed-session sentinel
+	}
+	return nil
+}
+func (s *lyingSTTStream) Results() <-chan speech.TranscriptSegment { return s.results }
+func (s *lyingSTTStream) CloseSend() error                         { return nil }
+func (s *lyingSTTStream) Close() error                             { s.closed = true; return nil }
+
+func TestTheSTTChecksCatchALyingRecogniser(t *testing.T) {
+	sub := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{} }, Config: sttConfig, Bound: 50 * time.Millisecond}
+	failing(t, STTChecks(t, sub), "every segment is valid")
+	failing(t, STTChecks(t, sub), "sequence increases within a turn")
+	failing(t, STTIntegrationChecks(t, sub), "write after close reports a closed session")
+	blocking := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{block: true} }, Config: sttConfig, Bound: 50 * time.Millisecond}
+	failing(t, STTIntegrationChecks(t, blocking), "a cancelled context does not hold OpenSTT")
+}
+
+// wrongTTS produces frames in another format and refuses a closed stream with
+// the wrong error.
+type wrongTTS struct{}
+
+func (wrongTTS) ID() speech.ProviderID             { return "wrong-tts" }
+func (wrongTTS) Capabilities() speech.Capabilities { return speech.Capabilities{} }
+func (wrongTTS) OpenTTS(context.Context, speech.TTSConfig) (speech.TTSStream, error) {
+	return &wrongTTSStream{audio: make(chan media.Frame, 16)}, nil
+}
+
+type wrongTTSStream struct {
+	audio  chan media.Frame
+	closed bool
+	ended  bool
+}
+
+func (s *wrongTTSStream) Synthesize(speech.Chunk) error {
+	if s.closed {
+		return errors.New("some other error") // the defect
+	}
+	s.audio <- media.Frame{Format: media.PCM16Mono16k(), Payload: make([]byte, 640)} // the defect: not the config's 8 kHz
+	return nil
+}
+func (s *wrongTTSStream) Audio() <-chan media.Frame { return s.audio }
+func (s *wrongTTSStream) CloseSend() error {
+	if !s.ended {
+		s.ended = true
+		close(s.audio)
+	}
+	return nil
+}
+func (s *wrongTTSStream) Close() error { s.closed = true; return s.CloseSend() }
+
+func TestTheTTSChecksCatchAWrongVoice(t *testing.T) {
+	sub := TTSSubject{New: func(*testing.T) speech.TTSProvider { return &wrongTTS{} }, Config: ttsConfig}
+	failing(t, TTSIntegrationChecks(t, sub), "frames are in the configured format")
+	failing(t, TTSIntegrationChecks(t, sub), "synthesize after close reports a closed session")
 }

@@ -69,7 +69,11 @@ var (
 	ErrUnavailable = errors.New("piper: unavailable")
 
 	// ErrClosed is returned by an operation on a closed stream.
-	ErrClosed = errors.New("piper: stream is closed")
+	//
+	// It is also the port's speech.ErrSpeechSessionClosed (VA-7, PROVIDER-CONTRACTS.md
+	// STT-P2 / TTS-P3): the pipeline drops a frame or a clause that reaches a
+	// stream closed under it, and fails the call on any other error.
+	ErrClosed = fmt.Errorf("piper: stream is closed: %w", speech.ErrSpeechSessionClosed)
 
 	// ErrBackpressure is returned when the chunk queue is full.
 	ErrBackpressure = errors.New("piper: chunk queue is full")

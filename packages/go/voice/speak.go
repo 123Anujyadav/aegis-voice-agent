@@ -357,7 +357,7 @@ func (p *Pipeline) submitSpeech(ctx context.Context, chunks []speech.Chunk, stre
 				break
 			}
 			if !errors.Is(err, speech.ErrBackpressure) {
-				if errors.Is(err, speech.ErrSpeechSessionClosed) {
+				if errors.Is(err, speech.ErrSpeechSessionClosed) || errors.Is(err, speech.ErrTTSCancelled) {
 					return nil
 				}
 				return err

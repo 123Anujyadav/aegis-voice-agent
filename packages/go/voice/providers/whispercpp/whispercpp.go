@@ -52,7 +52,11 @@ var (
 	ErrUnavailable = errors.New("whispercpp: unavailable")
 
 	// ErrClosed is returned by an operation on a closed stream.
-	ErrClosed = errors.New("whispercpp: stream is closed")
+	//
+	// It is also the port's speech.ErrSpeechSessionClosed (VA-7, PROVIDER-CONTRACTS.md
+	// STT-P2 / TTS-P3): the pipeline drops a frame or a clause that reaches a
+	// stream closed under it, and fails the call on any other error.
+	ErrClosed = fmt.Errorf("whispercpp: stream is closed: %w", speech.ErrSpeechSessionClosed)
 
 	// ErrFormat is returned for audio the binary cannot accept.
 	ErrFormat = errors.New("whispercpp: unsupported audio format")
