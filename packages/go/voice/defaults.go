@@ -28,6 +28,11 @@ const (
 	// the caller hears, long enough not to spin.
 	defaultSpeechBackpressureRetry = 5 * time.Millisecond
 
+	// A generation that failed to start is retried after this long (VA-7).
+	// Long enough for a briefly unavailable model to recover, short against
+	// the turn's budget.
+	defaultGenerateRetryBackoff = 100 * time.Millisecond
+
 	// The default session limit is deliberately far below Phase 11D's 1024. A voice
 	// session holds a recognition process and a synthesis process; the binding
 	// constraint is local CPU and memory, not bookkeeping.

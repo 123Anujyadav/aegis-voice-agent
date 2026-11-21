@@ -236,6 +236,23 @@ type PipelineConfig struct {
 	// words: this package never logs, stores or publishes it, and copies it
 	// rather than writing into it.
 	History func() []rt.Message
+
+	// MaxTranscriptChars bounds the caller's words given to the engine and
+	// the model; longer is cut on a character boundary and marked Truncated.
+	// Zero means unbounded.
+	MaxTranscriptChars int
+
+	// MaxResponseChars bounds what is spoken of one answer; at the bound the
+	// model is stopped and the turn reports response_too_long. Zero means
+	// unbounded (MaxOutputTokens still bounds the model).
+	MaxResponseChars int
+
+	// GenerateRetries is how many times a generation that fails to start is
+	// retried within the turn. One that has started is never retried.
+	GenerateRetries int
+
+	// GenerateRetryBackoff is the wait before a retry. Zero uses the default.
+	GenerateRetryBackoff time.Duration
 }
 
 // PipelineObserver watches the pipeline without being able to steer it.
@@ -361,6 +378,12 @@ func (c *PipelineConfig) validateRequired() []string {
 // validateBounds reports a non-positive bound, or a tier that invokes no model.
 func (c *PipelineConfig) validateBounds() []string {
 	var problems []string
+	if c.MaxTranscriptChars < 0 || c.MaxResponseChars < 0 {
+		problems = append(problems, "MaxTranscriptChars and MaxResponseChars must not be negative")
+	}
+	if c.GenerateRetries < 0 || c.GenerateRetryBackoff < 0 {
+		problems = append(problems, "GenerateRetries and GenerateRetryBackoff must not be negative")
+	}
 	if c.MaxPendingFrames <= 0 {
 		problems = append(problems, "MaxPendingFrames must be positive")
 	}
@@ -1038,6 +1061,7 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 				// it, and the agent speaks unprompted at somebody who said
 				// nothing. Indistinguishable from silence, and handled as
 				// silence.
+				final.Text = cleanText(final.Text) // untrusted: no control characters reach the engine or the model
 				if !haveFinal || strings.TrimSpace(final.Text) == "" {
 					// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
 					//
@@ -1176,11 +1200,12 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	p.mu.Unlock()
 
 	// ---- the dialogue decision, which is not ours to make -----------------
+	said, truncated := p.boundTranscript(final.Text)
 	plan, err := p.cfg.Planner.Handle(conversation.Event{
 		Kind: conversation.EventUtterance,
 		// The recogniser's confidence travels with the words (G1,
 		// confidence.go): without it the engine took every utterance for noise.
-		Utterance: conversation.Utterance{Text: final.Text, ASRConfidence: asrConfidence(final.Confidence)},
+		Utterance: conversation.Utterance{Text: said, Truncated: truncated, ASRConfidence: asrConfidence(final.Confidence)},
 		Party:     conversation.PartyCaller,
 	})
 	if err != nil {
@@ -1293,18 +1318,22 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	}
 
 	sink := &synthesisSink{
-		pipeline: p,
-		chunker:  chunker,
-		stream:   ttsStream,
-		turn:     turn,
-		started:  p.clock.Now(),
+		pipeline:  p,
+		chunker:   chunker,
+		stream:    ttsStream,
+		turn:      turn,
+		started:   p.clock.Now(),
+		limit:     p.cfg.MaxResponseChars,
+		overLimit: make(chan struct{}),
 	}
 
-	dispatcher, err := p.cfg.Generator.Generate(ctx, rt.GenerateSpec{
+	// The caller's words go to the model as the user's, never into the
+	// system instruction.
+	dispatcher, err := p.generate(ctx, rt.GenerateSpec{
 		SessionID:       rt.SessionID(p.cfg.Session),
 		Tier:            p.cfg.Tier,
 		System:          p.cfg.System,
-		Messages:        p.messagesFor(final.Text),
+		Messages:        p.messagesFor(said),
 		MaxOutputTokens: p.cfg.MaxOutputTokens,
 	}, sink)
 	if err != nil {
@@ -1325,6 +1354,11 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	cut := false
 	select {
 	case <-dispatcher.Done():
+	case <-sink.overLimit:
+		// The answer reached MaxResponseChars: nothing more will be spoken,
+		// so the model is stopped rather than left to run on.
+		dispatcher.Abort()
+		<-dispatcher.Done()
 	case <-ctx.Done():
 		// A turn that ran out of time, was cancelled, or was barged in on.
 		// Abort is the frozen mechanism and it is what the 20 ms budget is
@@ -1496,6 +1530,9 @@ func answerOutcome(turnCtx context.Context, ttsStream speech.TTSStream, run answ
 	if pumped.delivered == 0 {
 		return unheardAnswer(sink, pumped)
 	}
+	if sink.wasBounded() {
+		return answerEnd{outcome: OutcomeCompleted, reason: ReasonResponseTooLong}
+	}
 	return answerEnd{outcome: OutcomeCompleted, reason: ReasonOK}
 }
 
@@ -1656,6 +1693,15 @@ type synthesisSink struct {
 	// refused is the first chunk the synthesiser refused for a reason other
 	// than backpressure (G10).
 	refused error
+
+	// The answer's bound (VA-7): limit is MaxResponseChars, chars what has
+	// been admitted, bounded whether the limit was reached; overLimit closes
+	// then, to stop the model.
+	limit     int
+	chars     int
+	bounded   bool
+	overLimit chan struct{}
+	boundOnce sync.Once
 }
 
 // Compile-time proof that the frozen sink port is satisfied.
@@ -1666,7 +1712,20 @@ func (s *synthesisSink) Write(c rt.Chunk) error {
 	if c.Kind != rt.ChunkText || c.Text == "" {
 		return nil
 	}
-	return s.submit(s.chunker.Push(c.Text))
+	// Untrusted: no control characters reach the voice, and no more than
+	// MaxResponseChars is spoken.
+	text, full := s.admit(cleanText(c.Text))
+	if text != "" {
+		if err := s.submit(s.chunker.Push(text)); err != nil {
+			return err
+		}
+	}
+	if full {
+		_ = s.submit(s.chunker.Flush()) //nolint:errcheck // the bound is what is reported; a refusal is recorded by submit
+		s.reachedBound()
+		return errResponseBounded
+	}
+	return nil
 }
 
 // AcceptsThinking is false: INV-AI-10 forbids chain-of-thought reaching any

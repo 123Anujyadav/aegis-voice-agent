@@ -1,0 +1,141 @@
+# Provider contracts for STT, LLM and TTS (VA-7)
+
+- **Status:** DEFINED for local, provider-neutral preparation, 2026-11-21 (owner authorisation VA-7).
+  - **No provider is selected or active:** OD-17 (speech models) and OD-5 (voice) are deferred, and paid inference is not authorised.
+  - Every check below runs against deterministic stand-ins only. No model is downloaded and no external service is called.
+- **What this document adds:**
+  - The ports themselves are frozen (`packages/go/speech`, `packages/go/runtime`), and their documentation is the first source of truth.
+  - This document states, as numbered requirements, what the **voice pipeline additionally relies on** when it drives a provider (the "integration profile").
+  - It also states the pipeline's own guarantees towards the caller and the conversation engine.
+- **Executable form:**
+  - Port-level and integration-profile checks: `packages/go/providerconformance` (`RunSTT`, `RunTTS`, `RunLLM`; `RunSTTIntegration`, `RunTTSIntegration`). Each check quotes the sentence it enforces.
+  - Pipeline guarantees: tests in `packages/go/voice`.
+  - The whole chain: end-to-end tests in `packages/go/voicesession`.
+
+## 1. Speech to text (`speech.STTProvider`, `speech.STTStream`)
+
+**From the port (frozen), already checked:**
+- `Write` must not block; under pressure it returns `ErrBackpressure`.
+- `Results` closes when the stream ends.
+- `CloseSend` ends the audio, and finals may still arrive.
+- `Close` is idempotent.
+
+**Added from the port's own documentation (VA-7 checks):**
+
+| ID | Requirement | Source |
+|---|---|---|
+| STT-1 | Every segment is valid: confidence in 0..1 or `ConfidenceUnknown`, `EndTime` not before `StartTime`, identifiers valid | `TranscriptSegment` / `Validate` |
+| STT-2 | `Sequence` is strictly increasing within a turn, partials and final alike | `TranscriptSegment.Sequence`: "Monotonic per turn" |
+
+**Integration profile (what the pipeline relies on):**
+
+| ID | Requirement | Why |
+|---|---|---|
+| STT-P1 | `OpenSTT` returns promptly when its context is already cancelled | The session's end reaches an opening recogniser only through the context. The pipeline closes open streams itself, so it does not rely on a provider closing `Results` on cancellation |
+| STT-P2 | `Write` after `Close` returns `ErrSpeechSessionClosed` (or `ErrSTTCancelled`), and does not block | The pipeline drops a frame that reaches a stream closed during turn teardown; **any other error fails the whole call** (`pipeline.go`, `onFrame`) |
+| STT-P3 | If the stream has an `Err() error` method, it returns nil after a normal end | The pipeline reports a non-nil `Err` after an empty result as a recogniser fault (G10) |
+| STT-P4 | A provider that knows its confidence reports it; one that does not reports `ConfidenceUnknown`, never 0 | 0 tells the engine the words are noise (G1); unknown is mapped deliberately (`voice/confidence.go`) |
+
+**What the pipeline does with recognition (tested in `voice`):**
+- **Final transcript:** only the last final is used.
+- **Bounds:** the transcript is bounded to `MaxTranscriptChars`. A longer one is cut on a character boundary and marked `Truncated` to the engine.
+- **Control characters:** removed before the engine or the model sees the text.
+- **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
+- **A recogniser that reports a failure:** a failed turn, not silence (G10).
+- **Provider health:** a successful recognition is reported to the router's circuit breaker. Recovery on the next turn comes from the router.
+
+## 2. Language model (`runtime.Provider`; the pipeline's `voice.Generator`)
+
+**From the port (frozen), already checked:**
+- `Generate` returns promptly.
+- The stream ends with `io.EOF`.
+- Cancelling the context makes `Recv` return within the 20 ms barge-in budget.
+- `Probe` respects its deadline.
+- `Generate` after `Close` returns `ErrClosed`.
+- Concurrent use is safe.
+
+**The typed request the pipeline sends** (`runtime.GenerateSpec`):
+
+| Field | Set from | Notes |
+|---|---|---|
+| `System` | `PipelineConfig.System` only | **Never** contains caller content |
+| `Messages` | The `History` port (earlier exchanges, oldest first), then one `user` message holding the caller's current utterance | Caller words appear **only** in `user` messages; earlier agent answers only in `assistant` messages. The window is bounded (6 exchanges, 4,000 characters, 1,000 per side) |
+| `MaxOutputTokens` | `PipelineConfig.MaxOutputTokens` | Required |
+| `Tier` | `PipelineConfig.Tier` | Required |
+
+**The response, and its validation (tested in `voice`):**
+
+| ID | Guarantee |
+|---|---|
+| LLM-G1 | Only text chunks are spoken; reasoning ("thinking") chunks never reach the caller (the speech sink refuses them, INV-AI-10) |
+| LLM-G2 | Control characters are removed before synthesis |
+| LLM-G3 | The answer is bounded to `MaxResponseChars`. Beyond it nothing more is spoken, and the turn is reported `completed (response_too_long)` |
+| LLM-G4 | **Model output never steers the call.** It is only ever spoken. It is never parsed for commands and never sent to the engine as an event. The engine's plan is made before generation starts and is not revisited. Text such as "END CALL" or "transfer me" in an answer changes nothing (tested end to end) |
+| LLM-G5 | An empty answer is a failed turn (`invalid_output`); a model failing mid-answer is a failed turn at `generate` (G10) |
+
+**Timeout, cancellation and retry:**
+- **Turn timeout:** the whole turn is bounded by `TurnTimeout`; a stalled model is a timeout (G7). A barge-in aborts generation through the runtime dispatcher (20 ms budget).
+- **Retry:** `GenerateRetries` (default 0 in `voice`; 1 in `voicesession`).
+  - A generation that **fails to start** is retried after `GenerateRetryBackoff`, while the turn has time left.
+  - It is never retried once any text has been produced: a retry then would repeat words the caller already heard.
+  - A failure mid-answer is not retried.
+
+## 3. Text to speech (`speech.TTSProvider`, `speech.TTSStream`)
+
+**From the port (frozen), already checked:**
+- Text yields audio, and `Audio` closes after `CloseSend` and after `Close`.
+- Frames are owned by the receiver.
+- `Close` is idempotent.
+
+**Integration profile:**
+
+| ID | Requirement | Why |
+|---|---|---|
+| TTS-P1 | Every frame is in the configured `Format` | The pipeline and the carrier are fixed to one format per call |
+| TTS-P2 | `Synthesize` returns promptly: success, `ErrBackpressure` when busy, or an error; it never blocks indefinitely | A speech (`Speak`) retries a busy clause; an answer's sink must not stall the model's stream |
+| TTS-P3 | `Synthesize` after `Close` returns `ErrSpeechSessionClosed` (or `ErrTTSCancelled`) | The pipeline treats it as the stream being closed under it (a barge-in, the deadline, the end of the call), never as a voice fault (G10, VA-5a) |
+| TTS-P4 | `OpenTTS` returns promptly when its context is already cancelled | A barge-in or hang-up while the voice opens ends the speech at once (VA-5a review) |
+| TTS-P5 | If the stream has an `Err() error` method, it returns nil after a normal end | A non-nil `Err` makes the turn `failed` (G10) |
+
+**What the pipeline does with synthesis (tested in `voice` and `voicesession`):**
+- **Streaming:** frames stream to the carrier as they arrive, guarded by the generation and turn context, so no stale frame is delivered after a barge-in.
+- **Completion:** reported per answer (`TurnReport`) and per speech (`SpeakReport`).
+- **Partial delivery:**
+  - Media backpressure on every frame: `failed (queue_full)`.
+  - Partly delivered speech is never `completed`.
+  - A busy voice never loses a clause of a speech.
+- **Non-interruptible system speech:** refuses barge-in until it has been heard in full (VA-5a).
+
+## 4. Latency budgets (ADR-0011)
+
+| Hop | p50 / p95 (ms) | Where it runs under ADR-0041 (proposed) |
+|---|---|---|
+| 1 Endpointing | 250 / 350 | Orchestrator (audio intelligence) |
+| 2, 10 Carrier ↔ gateway | 25 / 60 | `telephony-gateway`, relayed to `media-relay` |
+| 3, 9 Relay ingress, egress | 15 / 35 | `media-relay` |
+| 4 STT | 120 / 250 | Provider behind the STT port |
+| 5 Orchestration | 20 / 60 | Orchestrator (engine plan, gate), largely overlapped |
+| 6 LLM | 250 / 550 | Provider behind the runtime port |
+| 8 TTS | 90 / 180 | Provider behind the TTS port |
+
+- **End to end:** p50 ≤ 900 ms, p95 ≤ 1,500 ms, p99 ≤ 2,500 ms.
+- **Barge-in:** 20 ms from detection to the output stopping.
+- **Overlap rules:** recognition runs during endpointing; synthesis starts on the first complete clause while the model is still generating (§5.3, §12).
+- **Local evidence:** only the barge-in abort budget is measured locally, in `voice` tests. **No provider latency has been measured**, because no provider is active. These are budgets, not results.
+
+## 5. What the contract found (VA-7)
+
+- **The local adapters broke STT-P2 and TTS-P3, and the break mattered.**
+  - `whispercpp`, `whispercli` and `piper` returned their own `ErrClosed`, which did not match the port's `ErrSpeechSessionClosed`.
+  - With the real local recogniser, a frame reaching a stream closed during turn teardown (a known race) would have ended the whole call.
+  - **Fixed:** each `ErrClosed` now also matches `ErrSpeechSessionClosed`, and still matches itself. The pipeline also accepts the port's own `ErrSTTCancelled` and `ErrTTSCancelled`.
+- **The speech module's own fakes** (frozen) do not close `Results` or `Audio` when their context ends. The pipeline does not rely on that: it closes streams itself, which is why STT-P1 and TTS-P4 require only a prompt open.
+
+## 6. What remains provider-specific (and blocked)
+
+| Area | Gap | Blocked by |
+|---|---|---|
+| STT | Real adapter conformance (the local `whispercpp` adapter needs a model; a vendor adapter, e.g. Google STT, needs credentials and residency); real confidence calibration; language coverage for the six chosen languages | OD-17 |
+| LLM | A real model behind the runtime port; the system prompt; output quality and safety evaluation; cost | The LLM category and paid inference |
+| TTS | A voice (OD-5); real latency; per-language voices | OD-17, then OD-5 |
+| All | Measured latency against §4; vendor agreements for any cross-border processing (ADR-0012 §5.4) | The above, plus legal |
