@@ -42,6 +42,7 @@ import (
 //     default configuration accepts IntentFallback and the planner responds;
 //   - a yes/no expectation: any utterance containing a yes/no word is taken
 //     as an answer at full confidence.
+//
 // And a turn is not proof of clear speech: audio intelligence can force an
 // endpoint at its maximum turn length on a noisy line, and a recogniser can
 // hallucinate a short word from noise. Before G1 nothing was answered at all;
