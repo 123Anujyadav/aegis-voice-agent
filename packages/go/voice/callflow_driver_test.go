@@ -95,7 +95,9 @@ func (d *callDriver) GreetingSpoken() driverStep {
 }
 
 // AnswerSpoken: the agent's answer has finished playing (EventSpeechComplete).
-func (d *callDriver) AnswerSpoken() driverStep { return d.send(conversation.EventSpeechComplete, "spoken") }
+func (d *callDriver) AnswerSpoken() driverStep {
+	return d.send(conversation.EventSpeechComplete, "spoken")
+}
 
 // CallerSilent: a silence window passed with no caller speech (EventSilence).
 func (d *callDriver) CallerSilent() driverStep { return d.send(conversation.EventSilence, "silence") }
@@ -110,7 +112,9 @@ func (d *callDriver) CallerBargedIn() driverStep {
 }
 
 // TurnTimedOut: a turn exceeded its budget (EventTimeout).
-func (d *callDriver) TurnTimedOut() driverStep { return d.send(conversation.EventTimeout, "turn_timeout") }
+func (d *callDriver) TurnTimedOut() driverStep {
+	return d.send(conversation.EventTimeout, "turn_timeout")
+}
 
 // ProviderFailed: a provider failed the turn (EventFault).
 func (d *callDriver) ProviderFailed() driverStep { return d.send(conversation.EventFault, "provider") }
