@@ -130,7 +130,12 @@ func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
 	case OutcomeCompleted:
 		return d.AnswerSpoken(), true
 	case OutcomeInterrupted:
-		return d.CallerBargedIn(), true
+		// Not from the outcome: the barge-in must reach the engine from the
+		// session's speaking -> interrupted state-change event, which is
+		// published in transition order. The interrupted turn's outcome can
+		// arrive after the caller's next turn has already been planned (G9),
+		// and the engine would have dropped that turn as a backchannel.
+		return driverStep{}, false
 	case OutcomeTimeout:
 		return d.TurnTimedOut(), true
 	case OutcomeFailed:
@@ -200,7 +205,9 @@ func TestCallDriver_WholeCallLifecycleOnTheRealEngine(t *testing.T) {
 	wantStep(t, "silence", d.CallerSilent(), conversation.ActionWait, conversation.StateWaiting)
 	wantStep(t, "hang-up", d.CallerHungUp(), conversation.ActionEnd, conversation.StateEnded)
 
-	for _, s := range d.steps() {
+	steps := d.steps()
+	for i := range steps {
+		s := &steps[i]
 		if s.Err != nil {
 			t.Errorf("%v (%s) was refused: %v", s.Kind, s.Source, s.Err)
 		}
@@ -283,7 +290,9 @@ func TestCallDriver_SerialisesPipelineAndLifecycle(t *testing.T) {
 	// the answer it ends). What serialisation guarantees is that nothing is
 	// lost or entered twice: an utterance is never refused, and only an
 	// out-of-order speech-complete may be.
-	for _, s := range d.steps() {
+	steps := d.steps()
+	for i := range steps {
+		s := &steps[i]
 		if s.Err != nil && s.Kind != conversation.EventSpeechComplete {
 			t.Errorf("%v (%s) was refused under concurrency: %v", s.Kind, s.Source, s.Err)
 		}
