@@ -226,6 +226,16 @@ type PipelineConfig struct {
 
 	// Observer receives transcript and lifecycle notifications. Optional.
 	Observer PipelineObserver
+
+	// History supplies the call's earlier exchanges for generation, oldest
+	// first; the current utterance is appended after them. Optional: nil sends
+	// the current utterance alone.
+	//
+	// Called on the turn's goroutine, so it must be safe for concurrent use
+	// and must not block. What it returns is the caller's and the agent's
+	// words: this package never logs, stores or publishes it, and copies it
+	// rather than writing into it.
+	History func() []rt.Message
 }
 
 // PipelineObserver watches the pipeline without being able to steer it.
@@ -1263,7 +1273,7 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 		SessionID:       rt.SessionID(p.cfg.Session),
 		Tier:            p.cfg.Tier,
 		System:          p.cfg.System,
-		Messages:        []rt.Message{{Role: rt.RoleUser, Content: final.Text}},
+		Messages:        p.messagesFor(final.Text),
 		MaxOutputTokens: p.cfg.MaxOutputTokens,
 	}, sink)
 	if err != nil {
@@ -1317,6 +1327,18 @@ func (p *Pipeline) endDenied(tr *turnTrack, turn TurnID, reason string) {
 		p.noteTransition(terr)
 	}
 	p.endTurn(tr, OutcomeDenied, reason, StagePlan)
+}
+
+// messagesFor is what the model is sent for an utterance: the earlier exchanges
+// the History port supplies, then the utterance.
+func (p *Pipeline) messagesFor(utterance string) []rt.Message {
+	var earlier []rt.Message
+	if p.cfg.History != nil {
+		earlier = p.cfg.History()
+	}
+	out := make([]rt.Message, 0, len(earlier)+1)
+	out = append(out, earlier...)
+	return append(out, rt.Message{Role: rt.RoleUser, Content: utterance})
 }
 
 // answerRun is what a turn's answer did, gathered for its outcome.

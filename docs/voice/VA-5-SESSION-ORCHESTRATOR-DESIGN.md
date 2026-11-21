@@ -411,6 +411,21 @@ Cancellation (R9) is the same path, with `Pipeline.Cancel(reason)` and `EventHan
 
 **Open decisions:** N, the character cap, interrupted-turn handling, and whether any cross-call memory is ever wanted. The last would need a retention decision and is not proposed here.
 
+### 9.1 Recommended limits (2026-11-21, used as VA-5b's configurable defaults)
+
+| Limit | Recommendation | Why |
+|---|---|---|
+| Retained exchanges | **6** (one exchange = one caller utterance and the agent's answer to it) | A screening call is short, typically a handful of turns. Six covers "who, why, a follow-up, a correction" with room to spare, and keeps the prompt small for the latency budget (ADR-0011: p50 ≤ 900 ms) |
+| Total size | **4,000 characters** across the window (about 1,000 tokens) | Far below any model's context ceiling (the local test model declares 8,192 tokens), so the runtime never has to trim mid-exchange. Generation cost and latency grow with the prompt |
+| Per side of an exchange | **1,000 characters**, truncated at the end with no marker | One long answer cannot evict the whole history |
+| At the limit | **Drop the oldest whole exchange** until both caps hold. Never drop half an exchange | A half exchange (a question without its answer) misleads the model more than a missing one |
+| Summarising | **No: discard** | Summarising needs a model call, which is paid inference and not authorised. A summary is also a new derived record of the caller's words, which is a retention question (ADR-0012) |
+| Interrupted turns | **Not added** | The answer was cut off and the caller's next words follow. Adding a half-heard answer would make the model believe the caller heard it |
+| Unplanned, denied, failed, timed-out and cancelled turns | **Not added** | Only an answered exchange is context |
+| Lifetime | **The call.** In memory, owned by the session actor, discarded at `Ending` | Never persisted, logged, published or put in an event |
+
+All of these are `voicesession` configuration with these values as defaults, so changing them is a one-line decision.
+
 ## 10. Integration boundaries
 
 **What exists today** (repository survey of 2026-11-21). The frozen list is the Phase 14 thirteen (`docs/phase14/DEPENDENCY_MAP.md`). `voice` is not frozen, as `docs/phase14/DEPENDENCY_MAP.md` and the 2026-11-10 resolution in `docs/phase19/INTEGRATION-DEPENDENCY-MATRIX.md` record; the older Phase 13 map and `voiceintel/go.mod` still say otherwise:
