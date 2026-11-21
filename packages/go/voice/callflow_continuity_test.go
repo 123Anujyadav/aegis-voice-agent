@@ -24,10 +24,12 @@ func unclearSegments() []speech.TranscriptSegment {
 	return finalSegments("mm hmm the uh", 0.1)
 }
 
-// The caller asks, and asks again, and again: every turn is answered, the
-// engine keeps the accepted intent in the conversation scope from one turn to
-// the next, and it never falls back to idle or the greeting.
-func TestCallFlow_ContextCarriesAcrossTurns(t *testing.T) {
+// One conversation answers four turns and never restarts: every turn is
+// answered, the conversation's context holds the accepted intent after each,
+// and it never falls back to idle or the greeting. This does NOT prove that
+// context is carried from turn to turn: the engine rewrites last_intent on
+// every utterance, and it is the only entry reachable through call events.
+func TestCallFlow_OneConversationAnswersManyTurns(t *testing.T) {
 	t.Parallel()
 	const turns = 4
 	var script [][2]int
@@ -81,7 +83,7 @@ func TestCallFlow_ContextCarriesAcrossTurns(t *testing.T) {
 
 // The clarification loop, end to end: an unclear caller gets a first
 // clarification, then a final one, and on the third unclear turn the engine
-// escalates (noise_unrecoverable) and the conversation ends. The pipeline
+// escalates (noise_unrecoverable), a terminal state. The pipeline
 // ends each of those turns without failing it; what to do with an escalated
 // call (transfer, polite end) is the orchestrator's, and open (G4).
 func TestCallFlow_ClarificationLoopEscalatesAfterItsBudget(t *testing.T) {
@@ -137,7 +139,7 @@ func TestCallFlow_ClarificationThenAClearRequestIsAnswered(t *testing.T) {
 	// The first recognition is unclear, every later one clear: the same
 	// first-call routing the failure scenarios use, with no fault.
 	unclear := &recordingSTT{id: speech.ProviderID("stt-test"), afterAudio: true, segments: unclearSegments()}
-	c := newFaultedCallFlow(t, faultCase{stt: unclear})
+	c, _ := newFaultedCallFlow(t, faultCase{stt: unclear})
 	c.answer(t)
 	c.start(t)
 

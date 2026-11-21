@@ -128,6 +128,14 @@ func (d *callDriver) CallerHungUp() driverStep { return d.send(conversation.Even
 func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
 	switch outcome {
 	case OutcomeCompleted:
+		// OutcomeCompleted is reported for an answered turn, a non-respond
+		// plan, a recogniser that produced nothing usable, and a timed-out
+		// synthesis (G7, G10). Only a turn whose utterance the engine planned
+		// left it waiting for speech-complete; for the others the engine is
+		// still listening and would refuse it.
+		if !d.plannedSinceLastClose() {
+			return driverStep{}, false
+		}
 		return d.AnswerSpoken(), true
 	case OutcomeInterrupted:
 		// Not from the outcome: the barge-in must reach the engine from the
@@ -143,6 +151,23 @@ func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
 	default: // cancelled, denied: no lifecycle event is defined
 		return driverStep{}, false
 	}
+}
+
+// plannedSinceLastClose reports whether a pipeline utterance reached the
+// engine after the driver's last lifecycle event: the turn being closed is one
+// the engine planned.
+func (d *callDriver) plannedSinceLastClose() bool {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	for i := len(d.log) - 1; i >= 0; i-- {
+		if d.log[i].Source == "driver" {
+			return false
+		}
+		if d.log[i].Source == "pipeline" {
+			return true
+		}
+	}
+	return false
 }
 
 func (d *callDriver) last() driverStep {

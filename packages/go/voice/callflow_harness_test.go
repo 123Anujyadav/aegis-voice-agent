@@ -97,7 +97,10 @@ func (o *turnObserver) OnTurnComplete(outcome TurnOutcome, reason string) {
 	o.outcomes = append(o.outcomes, outcome)
 	o.reasons = append(o.reasons, reason)
 	o.mu.Unlock()
-	o.done <- outcome
+	select { // never block a pipeline goroutine; count() still sees every outcome
+	case o.done <- outcome:
+	default:
+	}
 }
 
 // next waits for the next turn to end.
@@ -160,6 +163,10 @@ func wireCallFlow(t *testing.T, base *harness, intel Intelligence) *callFlow {
 	}
 	c.pipeline = p
 	c.planner = nil
+	// The harness's own observer and scripted intelligence are not wired to
+	// this pipeline; leave nothing that looks usable.
+	c.obs = nil
+	c.intel = nil
 	return c
 }
 
@@ -327,6 +334,7 @@ func TestCallFlow_BargeInHandsTheFloorBackToTheCaller(t *testing.T) {
 	b.intel.mu.Lock()
 	b.intel.bargeAt = b.intel.frames + 1
 	b.intel.mu.Unlock()
+	deadline = time.Now().Add(40 * time.Second) // the barge-in turn speaks a long answer
 	for c.turns.count() < 2 {
 		if time.Now().After(deadline) {
 			c.turns.mu.Lock()

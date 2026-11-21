@@ -54,6 +54,7 @@ func TestCallFlow_SilenceOpensNoTurn(t *testing.T) {
 	if c.fsm.State() != StateListening {
 		t.Errorf("after silence the session is in %s, want listening", c.fsm.State())
 	}
+	// The engine's answer to R5 (driver only: this does not test the pipeline).
 	wantStep(t, "caller silent", c.driver.CallerSilent(), conversation.ActionWait, conversation.StateWaiting)
 	if c.fsm.Terminal() {
 		t.Errorf("silence ended the call (state %s)", c.fsm.State())
@@ -77,9 +78,18 @@ func TestCallFlow_TurnTimeoutCostsOneAnswerNotTheCall(t *testing.T) {
 	c.answer(t)
 	c.start(t)
 
+	began := time.Now()
 	c.feed(t, 3)
 	if out := c.turns.next(t, 15*time.Second); out == OutcomeFailed || out == OutcomeCancelled {
 		t.Fatalf("a hung synthesiser ended the turn %s; the turn timeout should reclaim it", out)
+	}
+	// The hang really happened: text was submitted, no audio came back, and
+	// it took the turn timeout to reclaim the turn.
+	if len(c.tts.submissions()) == 0 || c.tts.producedFrames() != 0 {
+		t.Fatalf("the synthesiser did not hang (%d submissions, %d frames)", len(c.tts.submissions()), c.tts.producedFrames())
+	}
+	if took := time.Since(began); took < 500*time.Millisecond {
+		t.Errorf("the turn ended after %s, before its 500ms timeout", took)
 	}
 	us := c.utterances()
 	if len(us) != 1 || us[0].Plan.Action != conversation.ActionRespond {
@@ -95,10 +105,8 @@ func TestCallFlow_TurnTimeoutCostsOneAnswerNotTheCall(t *testing.T) {
 		}
 		time.Sleep(time.Millisecond)
 	}
-	before := c.out.count()
-	time.Sleep(200 * time.Millisecond)
-	if after := c.out.count(); after != before {
-		t.Errorf("%d frames reached the caller after the timed-out turn", after-before)
+	if n := c.out.count(); n != 0 {
+		t.Errorf("%d frames reached the caller from a synthesiser that produced none", n)
 	}
 	assertDeclaredHistory(t, c.fsm)
 }
@@ -173,7 +181,8 @@ func TestCallFlow_CancellationEndsTheCallAtEveryStage(t *testing.T) {
 		},
 		{
 			"speaking",
-			harnessOpts{tokens: []string{"one", " two", " three", " four"}, tokenGap: 100 * time.Millisecond, sinkDelay: 50 * time.Millisecond},
+			// Forty frames at 50ms each: the first frame out is well before the last.
+			harnessOpts{tokens: []string{"one", " two", " three", " four"}, tokenGap: 100 * time.Millisecond, sinkDelay: 50 * time.Millisecond, framesPerChunk: 40},
 			func(c *callFlow) bool { return c.out.count() > 0 },
 		},
 	} {
@@ -203,6 +212,13 @@ func TestCallFlow_CancellationEndsTheCallAtEveryStage(t *testing.T) {
 			}
 			if f.fsm.State() != StateCancelled || !f.fsm.Terminal() {
 				t.Errorf("after Cancel the session is in %s, want cancelled (terminal)", f.fsm.State())
+			}
+			if c.name == "speaking" {
+				// The case is only meaningful if the session was still speaking.
+				h := f.fsm.History()
+				if last := h[len(h)-1]; last.From != StateSpeaking && last.From != StateSynthesizing {
+					t.Errorf("cancelled from %s, not while speaking", last.From)
+				}
 			}
 			before := f.out.count()
 			time.Sleep(150 * time.Millisecond)

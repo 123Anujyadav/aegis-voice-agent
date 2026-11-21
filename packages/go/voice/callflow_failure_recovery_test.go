@@ -111,23 +111,27 @@ func faultCases() []faultCase {
 	}
 }
 
-// newFaultedCallFlow builds a call flow whose first turn meets the fault.
-func newFaultedCallFlow(t *testing.T, fc faultCase) *callFlow {
+// newFaultedCallFlow builds a call flow whose first turn meets the fault. The
+// returned func counts the calls that reached the first-call wrapper.
+func newFaultedCallFlow(t *testing.T, fc faultCase) (*callFlow, func() int64) {
 	t.Helper()
 	base := newHarness(t, harnessOpts{segments: clearSegments(), turnTimeout: fc.turnTimeout})
 	cfg := base.pipeline.cfg
 
 	reg := newRegistry(t, ModeDevelopment)
+	firstCalls := func() int64 { return 0 }
 	var stt speech.STTProvider = base.stt
 	if fc.stt != nil {
-		stt = &firstFailsSTT{first: fc.stt, rest: base.stt}
+		w := &firstFailsSTT{first: fc.stt, rest: base.stt}
+		stt, firstCalls = w, w.calls.Load
 	}
 	if err := reg.RegisterSTT(stt, sttSpec()); err != nil {
 		t.Fatalf("RegisterSTT: %v", err)
 	}
 	var tts speech.TTSProvider = base.tts
 	if fc.tts != nil {
-		tts = &firstFailsTTS{first: fc.tts, rest: base.tts}
+		w := &firstFailsTTS{first: fc.tts, rest: base.tts}
+		tts, firstCalls = w, w.calls.Load
 	}
 	ttsSpec := sttSpec()
 	ttsSpec.Engine = "piper"
@@ -137,14 +141,15 @@ func newFaultedCallFlow(t *testing.T, fc faultCase) *callFlow {
 	}
 	cfg.Registry = reg
 	if fc.genErr != nil {
-		cfg.Generator = &firstFailsGenerator{err: fc.genErr, inner: base.gen}
+		w := &firstFailsGenerator{err: fc.genErr, inner: base.gen}
+		cfg.Generator, firstCalls = w, w.calls.Load
 	}
 	p, err := NewPipeline(cfg)
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
 	base.pipeline = p
-	return wireCallFlow(t, base, newTurnsIntel([2]int{1, 3}, [2]int{11, 13}))
+	return wireCallFlow(t, base, newTurnsIntel([2]int{1, 3}, [2]int{11, 13})), firstCalls
 }
 
 func TestCallFlow_ProviderFailureThenTheNextTurnIsAnswered(t *testing.T) {
@@ -152,7 +157,7 @@ func TestCallFlow_ProviderFailureThenTheNextTurnIsAnswered(t *testing.T) {
 	for _, fc := range faultCases() {
 		t.Run(fc.name, func(t *testing.T) {
 			t.Parallel()
-			c := newFaultedCallFlow(t, fc)
+			c, firstCalls := newFaultedCallFlow(t, fc)
 			c.answer(t)
 			c.start(t)
 
@@ -166,6 +171,7 @@ func TestCallFlow_ProviderFailureThenTheNextTurnIsAnswered(t *testing.T) {
 				t.Fatalf("a %s ended the call (state %s)", fc.name, c.fsm.State())
 			}
 			waitListening(t, c)
+			assertFaultInjected(t, c, fc, firstCalls())
 			if fc.afterPlanning {
 				// Candidate orchestrator policy (see the file comment).
 				if step := c.driver.AnswerSpoken(); step.Err != nil || step.State != conversation.StateListening {
@@ -195,6 +201,38 @@ func TestCallFlow_ProviderFailureThenTheNextTurnIsAnswered(t *testing.T) {
 	}
 }
 
+// assertFaultInjected proves the first turn met the faulty stand-in, not the
+// clean one, and that the caller heard nothing from it.
+func assertFaultInjected(t *testing.T, c *callFlow, fc faultCase, firstCalls int64) {
+	t.Helper()
+	if firstCalls != 1 {
+		t.Errorf("the faulty provider was called %d times in the first turn, want 1", firstCalls)
+	}
+	switch {
+	case fc.stt != nil:
+		if n := fc.stt.opened.Load(); n != 1 {
+			t.Errorf("the faulty recogniser opened %d streams, want 1", n)
+		}
+		if n := len(c.utterances()); n != 0 {
+			t.Errorf("a failed recognition reached the engine %d times, want 0", n)
+		}
+	case fc.tts != nil:
+		if n := fc.tts.streamCount(); fc.tts.openErr == nil && n != 1 {
+			t.Errorf("the faulty synthesiser opened %d streams, want 1", n)
+		}
+		if n := c.tts.streamCount(); n != 0 {
+			t.Errorf("the clean synthesiser served the faulted turn (%d streams)", n)
+		}
+	case fc.genErr != nil:
+		if n := c.gen.started.Load(); n != 0 {
+			t.Errorf("the clean generator served the faulted turn (%d starts)", n)
+		}
+	}
+	if n := c.out.count(); n != 0 {
+		t.Errorf("%d frames reached the caller from the faulted turn", n)
+	}
+}
+
 // waitListening waits for the session to return to listening after a turn.
 func waitListening(t *testing.T, c *callFlow) {
 	t.Helper()
@@ -217,7 +255,7 @@ func TestCallFlow_AMissingRecogniserEndsTheCall(t *testing.T) {
 		id:      speech.ProviderID("stt-test"),
 		openErr: fmt.Errorf("%w: whisper.cpp is not installed", speech.ErrProviderUnavailable),
 	}
-	c := newFaultedCallFlow(t, faultCase{stt: missing})
+	c, _ := newFaultedCallFlow(t, faultCase{stt: missing})
 	c.answer(t)
 	c.start(t)
 	c.feed(t, 3)

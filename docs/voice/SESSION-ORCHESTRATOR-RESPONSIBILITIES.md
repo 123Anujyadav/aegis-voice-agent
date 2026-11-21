@@ -7,7 +7,7 @@
 - **Source:**
   - the real `conversation` engine (frozen module), run with `DefaultConfig` and a deterministic classifier;
   - `voice.Pipeline` at `main` `0122752` plus the G1 fix (`490fe9e`).
-  - Every behaviour below was observed in those tests.
+  - Every behaviour below was observed at that commit. R1-R4, R6 (from listening), R7 and R8 are asserted by the driver tests. G3, the later-silence behaviour of R5, G6 and G8 were observed in exploratory runs and are deliberately not asserted (asserting a defect would establish it as intended).
 
 ## 1. The gap
 
@@ -26,23 +26,24 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 |---|---|---|---|
 | R1 | The call is connected and the agent may speak first | `EventStart` | `respond` (`greeting`); state `greeting` |
 | R2 | The greeting has finished playing | `EventGreetingComplete` | `wait` (`awaiting_caller`); state `listening` |
-| R3 | A turn completed and its answer finished playing (`OutcomeCompleted`) | `EventSpeechComplete` | `wait`; state `listening` |
+| R3 | A turn whose utterance the engine planned has ended, and its answer (if any) finished playing. Not every `OutcomeCompleted` qualifies (G10) | `EventSpeechComplete` | `wait`; state `listening` |
 | R4 | The caller talked over the agent: the session's **state-change event `speaking -> interrupted`**, NOT the turn outcome (see "Order" below) | `EventInterrupt` with `InterruptionUser` | `ignore` (`interrupted_user`); state `listening` |
 | R5 | A silence window passed with no caller speech | `EventSilence` | `wait` (`silence`); state `waiting`. Later silences are ignored (`silence_ignored`), and a later caller utterance is ignored too (G6) |
 | R6 | A turn exceeded its budget | `EventTimeout` | From `listening`: `end` (`timeout`); state `timeout` (terminal). **From `speaking`: refused (G3).** The pipeline never reports `OutcomeTimeout` (G7), so this cannot yet be triggered from the outcome |
-| R7 | A provider failed the turn (`OutcomeFailed`) | `EventFault` | `wait` (`fault`); state `error`, which nothing recovers (G8) |
+| R7 | A provider failed the turn (`OutcomeFailed`). Recogniser faults never report it: they end the turn as `completed` with no utterance (G10) | `EventFault` | `wait` (`fault`); state `error`, which nothing recovers (G8) |
 | R8 | The caller hung up, or the call was disconnected | `EventHangup` | `end` (`hangup`); state `ended` |
 | R9 | `OutcomeCancelled`, `OutcomeDenied` | No lifecycle event is defined | A product decision |
 
 **Cross-cutting duties:**
 - **Serialise.** `conversation.Conversation.Handle` takes no lock. The pipeline calls the planner on its own goroutine, and lifecycle events arrive from others, so every event must go through one lock (as `callDriver.deliver` does).
-- **Order.** Send speech-complete only after the answer it ends. The engine refuses a speech-complete when it is already listening ("already in state listening"). `TestCallDriver_SerialisesPipelineAndLifecycle` shows the refusal under random order.
+- **Order.** Send speech-complete only after the answer it ends. The engine refuses a speech-complete when it is already listening ("already in state listening"). `TestCallDriver_SerialisesPipelineAndLifecycle` tolerates the refusal under random order.
 - **Take the barge-in from the state-change event, not the turn outcome (G9).**
   - The barge-in moves the session `speaking -> interrupted -> listening` on the ingest goroutine. The FSM publishes each state change synchronously, in that order, before the next frame can open the caller's next turn.
   - The interrupted turn reports `OnTurnComplete(interrupted)` later, from its own goroutine. By then the caller's barge-in speech may already have become the next turn.
   - An orchestrator that waits for the outcome tells the engine too late. The engine, still `speaking`, drops what the caller said as a backchannel.
   - `TestCallFlow_BargeInHandsTheFloorBackToTheCaller` drives R4 from the state-change event. It shows the caller's barge-in speech answered, and its outcomes are compared as a set.
   - This was found as that test's flake under `-race`: observer reasons arrived as `[ok, barge_in]`.
+  - The handler runs ON the ingest goroutine, while the pipeline holds its floor lock (`bargein.go`). It must be quick and must not call back into the pipeline (for example `Cancel`), or it stalls the audio path or deadlocks. "In transition order" holds per goroutine: the FSM publishes outside its own lock.
 - **Speak what is planned.** The pipeline speaks only `respond` plans that follow an utterance. A greeting (R1), a `clarify` and an `end` have no path to speech today (§3, G5 and G4).
 
 ## 3. Known gaps and defects (not fixed; each needs a decision)
@@ -58,11 +59,12 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 | G7 | `OutcomeTimeout` is declared but the pipeline never reports it. A turn reclaimed by `TurnTimeout` reaches observers and metrics as `completed` | `voice` (`pipeline.go`) | Owner approval for a production fix (not made) |
 | G8 | After `EventFault` the engine is in `error` ("recoverable"), but no event recovers it. The next utterance is ignored, and speech-complete is refused (`error -> listening is not declared`) | `conversation` (frozen) | A freeze exception, or an orchestrator policy. The VA-3 tests use the **candidate** policy of closing a failed turn as spoken (R3) and not sending R7 |
 | G9 | Turn outcomes are not ordered across turns: an interrupted turn's outcome can arrive after the next turn's | `voice` (by design of the barge-in path) | Documented. Orchestrators must use the state-change event for R4 |
+| G10 | `OutcomeCompleted` with reason `ok` covers an answered turn and a non-respond plan alike. A recogniser crash, invalid output or empty final is also `completed` (`empty_transcript`), with no utterance sent. The outcome alone cannot tell whether the engine planned, or whether anything was spoken | `voice` (`pipeline.go`, `emptyTurn`) | Owner decision on a richer outcome. The test driver closes a turn (R3) only when an utterance reached the engine since its last lifecycle event |
 
 ## 4. What the tests prove, and what they do not
 
 **Proven** (with deterministic test doubles: scripted audio intelligence, stand-in recogniser and synthesiser, scripted generator and governor, and the real engine with a fixed classifier):
-- the engine's decisions for every event in §2;
+- the engine's decisions for R1-R4, R6 (from listening), R7 and R8 (driver tests);
 - that serialisation keeps concurrent delivery race-free (`-race`, in a Linux container);
 - that the pipeline passes confidence through (G1).
 
@@ -80,7 +82,7 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 | VA-1 harness | `callflow_harness_test.go` | A greeted call, then a two-turn exchange; a barge-in, then the caller's barge-in speech answered |
 | VA-2 | `callflow_silence_timeout_test.go` | Silence opens no turn; a turn timeout costs one answer, not the call; a non-respond plan ends the turn without ending the call; cancellation at each stage (listening, recognising, generating, speaking) |
 | VA-3 | `callflow_failure_recovery_test.go` | Seven provider faults on the first turn (recogniser crash or invalid output; synthesiser missing, crash, refusal or hang; language model unavailable), each followed by an answered next turn; a missing recogniser ends the call |
-| VA-4 | `callflow_continuity_test.go` | The accepted intent carried across four turns; the clarification loop (two clarifications, then escalation); a clarification followed by a clear request that is answered |
+| VA-4 | `callflow_continuity_test.go` | One conversation answering four turns without restarting (context carry-over itself is not provable through call events); the clarification loop (two clarifications, then escalation); a clarification followed by a clear request that is answered |
 
 **Limitations:**
 - Deterministic stand-ins only. No audio, model, latency or telephony.
