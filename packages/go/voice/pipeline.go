@@ -1015,8 +1015,10 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 
 	// ---- the dialogue decision, which is not ours to make -----------------
 	plan, err := p.cfg.Planner.Handle(conversation.Event{
-		Kind:      conversation.EventUtterance,
-		Utterance: conversation.Utterance{Text: final.Text},
+		Kind: conversation.EventUtterance,
+		// The recogniser's confidence travels with the words (G1,
+		// confidence.go): without it the engine took every utterance for noise.
+		Utterance: conversation.Utterance{Text: final.Text, ASRConfidence: asrConfidence(final.Confidence)},
 		Party:     conversation.PartyCaller,
 	})
 	if err != nil {
