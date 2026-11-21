@@ -42,7 +42,8 @@ type SilencePolicy struct {
 	Window time.Duration
 
 	// Reprompts is how many silent windows get a silence prompt; the window
-	// after the last ends the call for inactivity.
+	// after the last ends the call for inactivity. Zero means none, unless
+	// the whole policy is zero, which is the default policy.
 	Reprompts int
 }
 
@@ -99,6 +100,7 @@ const (
 	EndEscalated          = "escalated"
 	EndTransferred        = "transferred"
 	EndFaultBudget        = "fault_budget"
+	EndPipelineStopped    = "pipeline_stopped"
 )
 
 // Summary is what a call did: codes and counts only, never words.
@@ -109,6 +111,7 @@ type Summary struct {
 	BargeIns          int // engine-planned turns the caller talked over
 	Faults            int // failed planned turns, each recovered or ending the call
 	RecognitionFaults int // failed turns before planning
+	LostTurns         int // utterances whose plan never came (plan timeout)
 	Prompts           int // speeches the session started itself
 	ClosureTimeouts   int // planned turns closed by the session's own timeout
 }
@@ -241,16 +244,28 @@ func applyDefaults(cfg *Config) {
 	if cfg.Prompts == nil {
 		cfg.Prompts = noPrompts{}
 	}
-	if cfg.Window == (WindowLimits{}) {
-		cfg.Window = DefaultWindowLimits()
+	// Each limit on its own: a partly set window must not be one with a cap
+	// of zero.
+	def := DefaultWindowLimits()
+	if cfg.Window.MaxExchanges <= 0 {
+		cfg.Window.MaxExchanges = def.MaxExchanges
+	}
+	if cfg.Window.MaxChars <= 0 {
+		cfg.Window.MaxChars = def.MaxChars
+	}
+	if cfg.Window.MaxCharsPerSide <= 0 {
+		cfg.Window.MaxCharsPerSide = def.MaxCharsPerSide
+	}
+	// A zero policy is the default one. Otherwise Reprompts means what it
+	// says, zero included.
+	if cfg.Silence == (SilencePolicy{}) {
+		cfg.Silence = SilencePolicy{Window: defaultSilenceWindow, Reprompts: defaultReprompts}
 	}
 	if cfg.Silence.Window <= 0 {
 		cfg.Silence.Window = defaultSilenceWindow
 	}
 	if cfg.Silence.Reprompts < 0 {
 		cfg.Silence.Reprompts = 0
-	} else if cfg.Silence == (SilencePolicy{Window: cfg.Silence.Window}) {
-		cfg.Silence.Reprompts = defaultReprompts
 	}
 	if cfg.PlanTimeout <= 0 {
 		cfg.PlanTimeout = defaultPlanTimeout

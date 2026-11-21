@@ -155,9 +155,10 @@ type heard struct {
 }
 
 type fakeSTT struct {
-	mu     sync.Mutex
-	script []heard
-	opened int
+	mu      sync.Mutex
+	script  []heard
+	opened  int
+	openErr error // the recogniser is down: every OpenSTT fails
 }
 
 func (f *fakeSTT) ID() speech.ProviderID { return "stt-test" }
@@ -169,6 +170,9 @@ func (f *fakeSTT) Capabilities() speech.Capabilities {
 }
 
 func (f *fakeSTT) OpenSTT(_ context.Context, cfg speech.STTConfig) (speech.STTStream, error) {
+	if f.openErr != nil {
+		return nil, f.openErr
+	}
 	f.mu.Lock()
 	h := heard{text: "test placeholder question", conf: 0.9}
 	if f.opened < len(f.script) {
@@ -252,6 +256,12 @@ type fakeTTS struct {
 	mu     sync.Mutex
 	faults map[int]string // by stream index, from 0: "crash" | "hang"
 	opened int
+}
+
+func (f *fakeTTS) openedCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.opened
 }
 
 func (f *fakeTTS) ID() speech.ProviderID { return "tts-test" }
@@ -467,6 +477,7 @@ type callOpts struct {
 	silence     SilencePolicy
 	faultBudget int
 	window      WindowLimits
+	sttDown     error
 }
 
 type call struct {
@@ -499,7 +510,7 @@ func newCall(t *testing.T, o callOpts) *call {
 	if err != nil {
 		t.Fatalf("registry: %v", err)
 	}
-	stt := &fakeSTT{script: o.stt}
+	stt := &fakeSTT{script: o.stt, openErr: o.sttDown}
 	tts := &fakeTTS{frames: o.ttsFrames, gap: o.ttsGap, faults: o.ttsFaults}
 	spec := voice.ProviderSpec{
 		Class: voice.ClassProduction, Tier: speech.TierPrimary, Engine: "whisper.cpp", Version: "1.7.4",

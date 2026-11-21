@@ -2,6 +2,7 @@ package voicesession
 
 import (
 	"context"
+	"errors"
 	"testing"
 	"time"
 
@@ -118,15 +119,24 @@ func TestSession_SilenceWithoutApprovedWording(t *testing.T) {
 	}
 }
 
-// A caller who speaks resets the silence count.
+// A caller who speaks resets the silence count: after one reprompt they speak,
+// and the next silence gets a reprompt again rather than ending the call.
 func TestSession_SpeakingResetsTheSilenceCount(t *testing.T) {
 	t.Parallel()
-	c := startedCall(t, callOpts{silence: SilencePolicy{Window: 300 * time.Millisecond, Reprompts: 0}})
+	c := startedCall(t, callOpts{
+		prompts: testPrompts{PromptAnnouncement: true, PromptSilence: true},
+		silence: SilencePolicy{Window: 200 * time.Millisecond, Reprompts: 1},
+	})
+	// Stream 0 is the announcement; stream 1 is the first reprompt.
+	waitFor(t, "the first reprompt", func() bool { return c.tts.openedCount() == 2 })
+	c.listening(t)
 	c.says(t)
 	waitFor(t, "the answer", func() bool { return len(c.gen.asked()) == 1 })
 	sum := c.ended(t)
-	if sum.EndReason != EndInactivity || sum.Utterances != 1 || sum.Answered != 1 {
-		t.Errorf("summary %+v, want an answered turn, then inactivity", sum)
+	// Announcement, reprompt, then — the count reset — a second reprompt
+	// before the call ends. Without the reset it would end after one.
+	if sum.EndReason != EndInactivity || sum.Prompts != 3 || sum.Answered != 1 {
+		t.Errorf("summary %+v, want 3 prompts (the count reset), an answered turn, then inactivity", sum)
 	}
 }
 
@@ -204,7 +214,7 @@ func TestSession_ATimedOutAnswerDoesNotEndTheCall(t *testing.T) {
 func TestSession_ClarificationThenEscalation(t *testing.T) {
 	t.Parallel()
 	c := startedCall(t, callOpts{
-		prompts: testPrompts{PromptAnnouncement: true, PromptClarifyNoise: true},
+		prompts: testPrompts{PromptAnnouncement: true, PromptClarifyNoise: true, PromptGoodbye: true},
 		stt:     []heard{{text: "test placeholder mumble", conf: 0.1}},
 	})
 	for i := 0; i < 4 && !c.conv.State().IsTerminal(); i++ {
@@ -220,8 +230,10 @@ func TestSession_ClarificationThenEscalation(t *testing.T) {
 	if sum.EndReason != EndEscalated {
 		t.Fatalf("summary %+v, want escalated", sum)
 	}
-	if sum.Prompts < 2 {
-		t.Errorf("%d prompts spoken, want the announcement and at least one repeat request", sum.Prompts)
+	// The announcement, two repeat requests (the engine's noise budget), and
+	// the approved goodbye once the escalation ended the conversation.
+	if sum.Prompts != 4 {
+		t.Errorf("%d prompts spoken, want 4", sum.Prompts)
 	}
 	if len(c.gen.asked()) != 0 {
 		t.Error("unclear speech reached the model")
@@ -242,5 +254,76 @@ func TestSession_CallsDoNotShareContext(t *testing.T) {
 	waitFor(t, "the second call's answer", func() bool { return len(second.gen.asked()) == 1 })
 	if n := len(second.gen.asked()[0].Messages); n != 1 {
 		t.Errorf("a new call's first turn sent %d messages: it saw another call's context", n)
+	}
+}
+
+// ---- the review of VA-5b ----------------------------------------------------
+
+// The pipeline stopping on its own (the recogniser is down) ends the call: the
+// caller is not left in silence, and everything is released.
+func TestSession_APipelineThatStopsEndsTheCall(t *testing.T) {
+	t.Parallel()
+	c := startedCall(t, callOpts{sttDown: errors.New("test recogniser down")})
+	c.says(t)
+	sum := c.ended(t)
+	if sum.EndReason != EndPipelineStopped {
+		t.Fatalf("summary %+v, want pipeline_stopped", sum)
+	}
+	if c.leg.released.Load() == 0 || !c.conv.State().IsTerminal() {
+		t.Errorf("leg released %d, engine %s", c.leg.released.Load(), c.conv.State())
+	}
+}
+
+// A multi-clause answer is kept as it was spoken, clauses joined by spaces.
+func TestSession_AMultiClauseAnswerIsKeptWhole(t *testing.T) {
+	t.Parallel()
+	c := startedCall(t, callOpts{tokens: []string{"First test clause.", " Second test clause."}})
+	c.says(t)
+	waitFor(t, "the exchange to be kept", func() bool { return len(c.s.historyMessages()) == 2 })
+	if got := c.s.historyMessages()[1].Content; got != "First test clause. Second test clause." {
+		t.Errorf("the answer was kept as %q", got)
+	}
+}
+
+// The caller talks over a clarification said on the engine's behalf: that is
+// the engine's turn, so the engine is told (R4).
+func TestSession_BargeInOnAClarificationIsTheEngines(t *testing.T) {
+	t.Parallel()
+	c := startedCall(t, callOpts{
+		prompts:   testPrompts{PromptAnnouncement: true, PromptClarifyNoise: true},
+		stt:       []heard{{text: "test placeholder mumble", conf: 0.1}, {text: "test placeholder question", conf: 0.9}},
+		ttsFrames: 60, ttsGap: 2 * time.Millisecond,
+	})
+	c.says(t)
+	// Stream 1 is the clarification; wait until it is being heard.
+	waitFor(t, "the clarification to be heard", func() bool { return c.tts.openedCount() == 2 && c.leg.out.n.Load() > 60 })
+	c.intel.script(actBarge, actEnd)
+	c.leg.feed(t, 2)
+	waitFor(t, "the clear question to be answered", func() bool { return len(c.gen.asked()) == 1 })
+	c.leg.hangUp()
+	sum := c.ended(t)
+	if sum.BargeIns != 1 {
+		t.Errorf("summary %+v, want the barge-in on the clarification told to the engine", sum)
+	}
+}
+
+// A partly set window keeps its other limits at their defaults.
+func TestSession_APartlySetWindowKeepsItsOtherLimits(t *testing.T) {
+	t.Parallel()
+	cfg := Config{Window: WindowLimits{MaxExchanges: 3}}
+	applyDefaults(&cfg)
+	def := DefaultWindowLimits()
+	if cfg.Window.MaxExchanges != 3 || cfg.Window.MaxChars != def.MaxChars || cfg.Window.MaxCharsPerSide != def.MaxCharsPerSide {
+		t.Errorf("window limits %+v", cfg.Window)
+	}
+	cfg = Config{Silence: SilencePolicy{Window: time.Second}}
+	applyDefaults(&cfg)
+	if cfg.Silence.Reprompts != 0 {
+		t.Errorf("Reprompts 0 became %d", cfg.Silence.Reprompts)
+	}
+	cfg = Config{}
+	applyDefaults(&cfg)
+	if cfg.Silence.Reprompts != defaultReprompts || cfg.Silence.Window != defaultSilenceWindow {
+		t.Errorf("a zero policy became %+v, want the default one", cfg.Silence)
 	}
 }

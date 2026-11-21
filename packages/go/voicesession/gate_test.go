@@ -167,3 +167,59 @@ func TestGate_TheStateEventClosesTheTurnItNames(t *testing.T) {
 		t.Errorf("the late report counted a second barge-in")
 	}
 }
+
+// An engine left waiting (a plan to hold) is returned to the caller, not left
+// deaf to every later utterance.
+func TestGate_AnEngineLeftWaitingIsReturnedToTheCaller(t *testing.T) {
+	t.Parallel()
+	c := conversingSession(t)
+	c.s.snapshot()
+	if _, err := c.conv.Handle(conversation.Event{Kind: conversation.EventSilence}); err != nil {
+		t.Fatalf("silence: %v", err)
+	}
+	if c.conv.State() != conversation.StateWaiting {
+		t.Fatalf("set-up: the engine is in %s, want waiting", c.conv.State())
+	}
+	c.s.settle()
+	if !c.conv.State().IsAwaiting() {
+		t.Fatalf("after settle the engine is in %s, want an awaiting state", c.conv.State())
+	}
+}
+
+// Inactivity is never sent to the engine from a state that does not declare it
+// (G3): the call ends without it.
+func TestGate_InactivityRespectsTheEnginesState(t *testing.T) {
+	t.Parallel()
+	c := conversingSession(t)
+	if _, err := c.conv.Handle(conversation.Event{Kind: conversation.EventSilence}); err != nil {
+		t.Fatalf("silence: %v", err)
+	}
+	c.s.endForInactivity()
+	if hasState(c.engineStates(), conversation.StateTimeout) {
+		t.Error("the engine's timeout was sent from waiting")
+	}
+	if c.s.phase != phaseEnded || c.s.summary.EndReason != EndInactivity {
+		t.Errorf("phase %v, end reason %q", c.s.phase, c.s.summary.EndReason)
+	}
+}
+
+// The closure backstop closes a turn whose report never came.
+func TestGate_TheBackstopClosesATurnWithNoReport(t *testing.T) {
+	t.Parallel()
+	c := conversingSession(t)
+	s := c.s
+	s.onPlan(utteranceReq("t1"))
+	held := utteranceReq("t2")
+	s.onPlan(held)
+	s.onClosure(s.closure.seq)
+	if s.summary.ClosureTimeouts != 1 {
+		t.Fatalf("closure timeouts %d, want 1", s.summary.ClosureTimeouts)
+	}
+	if r := <-held.reply; r.err != nil {
+		t.Fatalf("the held utterance was refused after the backstop: %v", r.err)
+	}
+	// t1 closed, so t2 went through and is now the open turn.
+	if s.open == nil || s.open.turn != "t2" {
+		t.Fatalf("after the backstop the open turn is %+v, want t2", s.open)
+	}
+}

@@ -740,3 +740,29 @@ func TestSpeak_TheTextIsNeverPublished(t *testing.T) {
 		}
 	}
 }
+
+// SpeakTurn names the speech as its state changes do.
+func TestSpeak_SpeakTurnNamesTheSpeechsStateChanges(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, harnessOpts{})
+	obs := withSpeakObserver(t, h)
+	startSpeaking(t, h)
+	turn, err := h.pipeline.SpeakTurn(speakReq(true))
+	if err != nil || turn == "" {
+		t.Fatalf("SpeakTurn: %q, %v", turn, err)
+	}
+	obs.next(t, 20*time.Second)
+	events := h.pub.Events()
+	found := false
+	for i := range events {
+		if events[i].Type == EventStateChanged && events[i].To == StateSynthesizing {
+			found = true
+			if events[i].Turn != turn {
+				t.Errorf("listening -> synthesizing carries turn %q, SpeakTurn said %q", events[i].Turn, turn)
+			}
+		}
+	}
+	if !found {
+		t.Fatal("no listening -> synthesizing event was published")
+	}
+}

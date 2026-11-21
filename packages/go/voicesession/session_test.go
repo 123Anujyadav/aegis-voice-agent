@@ -30,10 +30,15 @@ func TestSession_NoApprovedAnnouncementMeansNoScreening(t *testing.T) {
 	if c.leg.released.Load() == 0 {
 		t.Error("the leg was not released")
 	}
-	if !c.conv.State().IsTerminal() {
+	// Nothing started: the engine never left idle, and the pipeline was
+	// never started (so it has no goroutines to wait for).
+	if c.conv.State() != conversation.StateIdle && !c.conv.State().IsTerminal() {
 		t.Errorf("the engine was left in %s", c.conv.State())
 	}
-	<-c.s.Pipeline().Done()
+	if c.s.pipeLive {
+		t.Error("the pipeline was started for an unscreened call")
+	}
+	<-c.s.Done()
 }
 
 // A greeted call, two answered turns with the first carried into the second,

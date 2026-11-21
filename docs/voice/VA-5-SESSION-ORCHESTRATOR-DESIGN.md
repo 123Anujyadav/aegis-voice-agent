@@ -512,10 +512,52 @@ All of these are `voicesession` configuration with these values as defaults, so 
 | 11 | Host process for the orchestrator (`services/go/session-orchestrator` or other) | Deployment, never before the items above |
 | 12 | OD-12 independent human security review (deferred; mandatory before Play or production) | Release |
 
-## 14. Proposed implementation milestones (none started)
+## 14. Proposed implementation milestones (superseded: see §15)
 
 1. **VA-5a:** `Pipeline.Speak` and non-interruptible speech (voice package), test-first. No wording: tests use placeholder text marked test-only.
 2. **VA-5b:** the `voicesession` actor with a fake `CallLeg`: R1–R9, snapshots and recovery, and VA-1 to VA-4 parity.
 3. **VA-5c:** `SilencePolicy` and `PromptLibrary`, wired to approved wording only.
 4. **VA-5d:** the dialogue window and the `History` port, with privacy tests.
 5. **VA-5e:** concurrency, leak and privacy hardening; an independent AI review; the owner's human review where security-relevant.
+
+## 15. As implemented (VA-5a and VA-5b, 2026-11-21)
+
+The owner authorised VA-5a and VA-5b together, with the context window and the G3, G6 and G8 alternatives. VA-5c to VA-5e were folded in, except approved wording, which still does not exist.
+
+**Commits (local):**
+
+| Commit | What |
+|---|---|
+| `0ab5b7b`, `7e310f6` | VA-5a: `Pipeline.Speak`, non-interruptible speech, `SpeakReport`; review fixes |
+| `cd0be2d` | The `History` port; the window limits in §9.1 |
+| `451dc2f` | VA-5b: `packages/go/voicesession` |
+| (the next commit) | VA-5b review fixes, `SpeakTurn`, this section |
+
+**What matches the design:**
+- One actor per call, with one FIFO mailbox (a single channel) carrying every input.
+- The state hook only posts. A full mailbox ends the call (`crashed`).
+- R1 to R8 as §3 describes. R4 is sent only for the engine-planned turn that the state event or report names, and only once.
+- The turn-closure gate (§6), the closure backstop and the plan timeout with abandonment.
+- G3: a timed-out answer closes with R3. `EventTimeout` is sent only for inactivity, and only from an awaiting state.
+- G6: the engine is never told of silence.
+- G8: a snapshot at every turn boundary, then `EventFault` and `Recover()`, with a per-call fault budget.
+- The window: §9.1 limits, in memory only, published to `History`, discarded at the end.
+
+**Where the implementation differs from the design, and why:**
+
+| Design | Implemented | Why |
+|---|---|---|
+| `Speak(ctx, req)` | `Speak(req)`, plus `SpeakTurn(req)`, which also returns the speech's turn | The speech's lifetime is the session's and the turn timeout's; a caller context added nothing. `SpeakTurn` lets R4 recognise a barge-in on a clarification said on the engine's behalf |
+| `SpeakRequest.Clip` (a pre-rendered announcement) | Not implemented | No approved announcement, so there is nothing to render |
+| `CallLeg.CallID`, `Transfer` | Not in the port | Call forwarding (X4) is not approved. A `transfer` plan ends the call (`transferred`) |
+| The opening question while the engine is in `greeting` | R2 is sent when the announcement completes; the opening question is the session's own prompt, spoken while the engine already listens | The design review's H1: an interrupted opening must not desynchronise the engine |
+| Hosting in `services/go/session-orchestrator` | A library only, hosted nowhere | Hosting is an owner decision (§13 item 11) |
+| The hardening allowlist | `voicesession` is in `go.work` (so `pr-go` builds, lints and race-tests it) but **not** in `hardening.yml` `AI_MODULES` | A guard test pins that list at 17 and requires its analysis to be re-checked before it changes. That is an owner and architecture step |
+
+**Additions found necessary:**
+- The pipeline stopping on its own ends the call (`pipeline_stopped`).
+- An engine left neither speaking, awaiting nor ended (a `wait` plan) is returned to the caller: speech-complete first, then a fault and `Recover()`; failing both, the call ends.
+- R3 that leaves the engine terminal ends the call.
+- A lost utterance (plan timeout) is counted (`LostTurns`) and gets the apology prompt, if one is approved.
+
+**Still not done (each needs a decision):** approved wording (G4/G5); legal review of the announcement; a telephony `CallLeg`; real providers (OD-17, OD-5, paid inference); the hardening-allowlist re-check; hosting.

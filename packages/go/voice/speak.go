@@ -101,12 +101,20 @@ type SpeakReportObserver interface {
 // session publishes state changes synchronously while it holds the floor, and
 // Speak takes the floor.
 func (p *Pipeline) Speak(req SpeakRequest) error {
+	_, err := p.SpeakTurn(req)
+	return err
+}
+
+// SpeakTurn is Speak, also returning the turn the speech runs as: the Turn its
+// state-change events carry. Read from the session afterwards it could already
+// be a newer turn's, if the speech ended at once.
+func (p *Pipeline) SpeakTurn(req SpeakRequest) (TurnID, error) {
 	if req.ID == "" || strings.TrimSpace(req.Text) == "" {
-		return fmt.Errorf("%w: a speech needs an id and words", ErrSpeakRefused)
+		return "", fmt.Errorf("%w: a speech needs an id and words", ErrSpeakRefused)
 	}
 	chunks, err := p.clauses(req.Text)
 	if err != nil {
-		return fmt.Errorf("%w: %s", ErrSpeakRefused, errText(err))
+		return "", fmt.Errorf("%w: %s", ErrSpeakRefused, errText(err))
 	}
 
 	// Registered with the session's goroutines under the lock that marks the
@@ -115,7 +123,7 @@ func (p *Pipeline) Speak(req SpeakRequest) error {
 	p.mu.Lock()
 	if !p.started || p.closing || p.ending.Load() || p.ctx.Err() != nil {
 		p.mu.Unlock()
-		return fmt.Errorf("%w: the session is not running", ErrSpeakRefused)
+		return "", fmt.Errorf("%w: the session is not running", ErrSpeakRefused)
 	}
 	p.wg.Add(1)
 	p.mu.Unlock()
@@ -130,16 +138,16 @@ func (p *Pipeline) Speak(req SpeakRequest) error {
 	// Asked before governance, so a decision is not spent on speech the
 	// floor would refuse anyway. Asked again, authoritatively, under the floor.
 	if state := p.cfg.FSM.State(); state != StateListening {
-		return fmt.Errorf("%w: the floor is not free (%s)", ErrSpeakRefused, state)
+		return "", fmt.Errorf("%w: the floor is not free (%s)", ErrSpeakRefused, state)
 	}
 
 	voice, err := p.cfg.Registry.PickTTS(p.cfg.Language)
 	if err != nil {
-		return fmt.Errorf("%w: %w: synthesis: %s", ErrSpeakRefused, ErrProviderUnavailable, errText(err))
+		return "", fmt.Errorf("%w: %w: synthesis: %s", ErrSpeakRefused, ErrProviderUnavailable, errText(err))
 	}
 
 	if denied := p.authoriseSpeech(); denied != nil {
-		return denied
+		return "", denied
 	}
 
 	p.mu.Lock()
@@ -154,12 +162,12 @@ func (p *Pipeline) Speak(req SpeakRequest) error {
 	generation, err := p.takeFloorToSpeak(seq, turn, req.Interruptible, cancel)
 	if err != nil {
 		cancel()
-		return err
+		return "", err
 	}
 
 	started = true
 	go p.speak(ctx, cancel, speechRun{req: req, seq: seq, turn: turn, chunks: chunks, generation: generation}, voice)
-	return nil
+	return turn, nil
 }
 
 // clauses cuts the text into the clauses the voice is given.

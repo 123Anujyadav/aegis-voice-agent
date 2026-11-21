@@ -28,7 +28,11 @@ func (s *Session) handle(ev event) {
 	case evState:
 		s.onState(e.from, e.to, e.turn)
 	case evChunk:
-		if s.open != nil && s.open.action == conversation.ActionRespond {
+		// Clauses arrive trimmed; they are joined as they were spoken.
+		if s.open != nil && s.open.action == conversation.ActionRespond && e.text != "" {
+			if s.answer.Len() > 0 {
+				s.answer.WriteByte(' ')
+			}
 			s.answer.WriteString(e.text)
 		}
 	case evSilence:
@@ -44,6 +48,14 @@ func (s *Session) onAnswered() {
 	if s.phase != phaseCreated {
 		return
 	}
+	// THE ANNOUNCEMENT IS THE CALLER'S LAWFUL BASIS. With no approved
+	// announcement the call is not screened: nothing starts, and nothing is
+	// improvised.
+	p, ok := s.cfg.Prompts.Prompt(PromptAnnouncement, 1)
+	if !ok {
+		s.finish(EndNoAnnouncement)
+		return
+	}
 	// R1. The engine plans the opening turn and holds the floor (greeting).
 	if _, err := s.conv.Handle(conversation.Event{Kind: conversation.EventStart}); err != nil {
 		s.finish(EndCrashed)
@@ -56,13 +68,6 @@ func (s *Session) onAnswered() {
 	s.pipeLive = true
 	go s.pumpFrames(s.runCtx)
 
-	// THE ANNOUNCEMENT IS THE CALLER'S LAWFUL BASIS. With no approved
-	// announcement the call is not screened: nothing is improvised.
-	p, ok := s.cfg.Prompts.Prompt(PromptAnnouncement, 1)
-	if !ok {
-		s.finish(EndNoAnnouncement)
-		return
-	}
 	s.phase = phaseAnnouncing
 	if !s.speak(p, PromptAnnouncement, false) {
 		s.finish(EndAnnouncementFailed)
@@ -71,12 +76,11 @@ func (s *Session) onAnswered() {
 
 // speak starts speech on the session's own initiative.
 func (s *Session) speak(p Prompt, kind PromptKind, interruptible bool) bool {
-	if err := s.pipe.Speak(voice.SpeakRequest{ID: p.ID, Text: p.Text, Interruptible: interruptible}); err != nil {
+	turn, err := s.pipe.SpeakTurn(voice.SpeakRequest{ID: p.ID, Text: p.Text, Interruptible: interruptible})
+	if err != nil {
 		return false
 	}
-	// The speech holds the floor from the moment Speak returns, so the turn
-	// the session is on now is the speech's.
-	s.prompt = &promptRun{id: p.ID, kind: kind, turn: s.fsm.Turn()}
+	s.prompt = &promptRun{id: p.ID, kind: kind, turn: turn}
 	s.summary.Prompts++
 	s.disarmSilence()
 	return true
@@ -170,6 +174,11 @@ func (s *Session) deliver(req *planRequest) {
 	s.summary.Utterances++
 
 	switch state := s.conv.State(); {
+	case state != conversation.StateSpeaking && !state.IsAwaiting() && !state.IsTerminal():
+		// The engine planned to hold (waiting) or is somewhere this session
+		// cannot follow. Left there it would treat every later utterance as
+		// an overlap; it is returned to the caller instead.
+		s.settle()
 	case state.IsTerminal():
 		// The engine ended, escalated or transferred as it planned. The
 		// pipeline reports the quiet turn next; the call ends then.
@@ -182,6 +191,22 @@ func (s *Session) deliver(req *planRequest) {
 		}
 		s.answer.Reset()
 		s.armClosure()
+	}
+}
+
+// settle returns an engine that is neither speaking, awaiting nor ended to the
+// caller: speech-complete (declared from waiting), else a fault and the
+// engine's own Recover(); if neither works, the call ends.
+func (s *Session) settle() {
+	_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventSpeechComplete}) //nolint:errcheck // the state, read next, decides
+	if s.conv.State().IsAwaiting() {
+		s.snapshot()
+		return
+	}
+	_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventFault, Reason: "unfollowable_plan"}) //nolint:errcheck // as above
+	_ = s.conv.Recover()                                                                                 //nolint:errcheck // as above
+	if !s.conv.State().IsAwaiting() {
+		s.beginEnding(EndCrashed, "")
 	}
 }
 
@@ -229,7 +254,7 @@ func (s *Session) onTurn(r voice.TurnReport) {
 		// Not the open turn: a recognition that never reached the engine,
 		// or a late report for a turn a barge-in already closed (G9).
 		if r.Outcome == voice.OutcomeFailed && !r.Planned {
-			s.summary.RecognitionFaults++
+			s.unplannedFailure(r.Stage)
 		}
 		return
 	}
@@ -250,6 +275,18 @@ func (s *Session) onTurn(r voice.TurnReport) {
 		// The report beat the state event: the same barge-in, once.
 		s.bargeIn()
 	}
+}
+
+// unplannedFailure accounts for a turn that failed before the engine planned.
+func (s *Session) unplannedFailure(stage voice.PipelineStage) {
+	if stage == voice.StagePlan {
+		// The caller was heard but the plan never came (a plan timeout): an
+		// apology, if approved, rather than silence.
+		s.summary.LostTurns++
+		s.apologise()
+		return
+	}
+	s.summary.RecognitionFaults++
 }
 
 // onCompleted closes a completed planned turn: an answer (kept as context only
@@ -280,6 +317,11 @@ func (s *Session) closeTurn(answered bool) {
 		s.summary.Answered++
 	}
 	s.answer.Reset()
+	if state := s.conv.State(); state.IsTerminal() {
+		// The plan just spoken was the conversation's last.
+		s.beginEnding(endReasonFor(state), PromptGoodbye)
+		return
+	}
 	s.snapshot()
 	s.releaseHeld()
 	s.armSilence()
@@ -291,7 +333,9 @@ func (s *Session) clarify() {
 	p, ok := s.cfg.Prompts.Prompt(PromptClarifyNoise, 1)
 	if !ok || !s.speak(p, PromptClarifyNoise, true) {
 		s.closeTurn(false)
+		return
 	}
+	s.armClosure() // the clarification has its own time to be said
 }
 
 // recoverTurn is G8, owner-approved: R7, then the engine's own Recover(),
@@ -344,6 +388,13 @@ func (s *Session) apologise() {
 
 func (s *Session) onState(from, to voice.SessionState, turn voice.TurnID) {
 	switch {
+	case to.Terminal():
+		// The pipeline stopped on its own (a provider it cannot work
+		// without, or an invariant): the call cannot go on, and the caller
+		// must not be left in silence.
+		if s.phase < phaseEnding {
+			s.finish(EndPipelineStopped)
+		}
 	case to == voice.StateInterrupted:
 		// R4 only for the engine-planned turn the event names: the open
 		// turn's answer, or a clarification said on its behalf. A prompt of
@@ -396,15 +447,23 @@ func (s *Session) onSilence(seq uint64) {
 	s.silence.timer = nil
 	s.silences++
 	if s.silences > s.cfg.Silence.Reprompts {
-		// The engine is awaiting the caller, so its timeout edge is declared.
-		_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventTimeout, Reason: "inactivity"}) //nolint:errcheck // the call ends either way
-		s.beginEnding(EndInactivity, PromptSilenceEnd)
+		s.endForInactivity()
 		return
 	}
 	if p, ok := s.cfg.Prompts.Prompt(PromptSilence, s.silences); ok && s.speak(p, PromptSilence, true) {
 		return
 	}
 	s.armSilence()
+}
+
+// endForInactivity ends a silent call. The engine's timeout is sent only from an
+// awaiting state, where its edge is declared (G3); otherwise the call ends
+// without it.
+func (s *Session) endForInactivity() {
+	if s.conv.State().IsAwaiting() {
+		_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventTimeout, Reason: "inactivity"}) //nolint:errcheck // the call ends either way
+	}
+	s.beginEnding(EndInactivity, PromptSilenceEnd)
 }
 
 // ---- the closure backstop ---------------------------------------------------
