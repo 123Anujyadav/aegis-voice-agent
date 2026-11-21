@@ -32,6 +32,9 @@ import (
 //     Both local recognisers (whispercli, whispercpp) always report
 //     ConfidenceUnknown, so mapping it to noise would mean they could never
 //     produce an answer.
+//   - A value outside the contract (outside 0..1 and not ConfidenceUnknown, or
+//     NaN) becomes 0: an unusable report is not evidence of clear speech, and
+//     the engine treats the utterance as noise and asks again.
 //
 // WHAT STILL STANDS BETWEEN AN UNKNOWN-CONFIDENCE UTTERANCE AND A RESPONSE, AND
 // WHAT DOES NOT (independent review of G1). Usually classification decides,
@@ -50,9 +53,6 @@ import (
 // recorded for the owner. Mitigations not taken here: passing Truncated for a
 // forced endpoint, or deriving a confidence from the recogniser's own
 // no-speech or log-probability output.
-//   - A value outside the contract (outside 0..1 and not ConfidenceUnknown, or
-//     NaN) becomes 0: an unusable report is not evidence of clear speech, and
-//     the engine treats the utterance as noise and asks again.
 //
 // The conversation module is frozen, so it cannot gain an explicit "unknown";
 // if it ever does, this mapping should pass that through instead.
