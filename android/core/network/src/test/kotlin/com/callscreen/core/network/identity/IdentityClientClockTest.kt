@@ -100,15 +100,14 @@ class IdentityClientClockTest {
     }
 
     @Test
-    @DisplayName("a timeout-bounded sign-out learns the correction but leaves the retry to its caller")
-    fun boundedSignOutLearnsOnly() {
+    @DisplayName("review: a timeout-bounded sign-out is corrected and retried once, within what is left of its timeout")
+    fun boundedSignOutRetriesWithinItsBudget() {
         server.enqueue(refused(device - 900))
-        assertEquals(IdentityResult.Failure(IdentityError.InvalidDeviceProof), client().logout(sessionId, refreshToken, 5_000))
-        assertEquals(1, server.requestCount)
-        assertEquals(-900, clock.offsetSeconds)
         server.enqueue(MockResponse().setResponseCode(204))
         assertTrue(client().logout(sessionId, refreshToken, 5_000) is IdentityResult.Success)
-        assertEquals(device - 900, iats.last(), "the caller's next attempt is dated by the corrected clock")
+        assertEquals(2, server.requestCount)
+        assertEquals(-900, clock.offsetSeconds)
+        assertEquals(device - 900, iats.last(), "the retry is dated by the corrected clock")
     }
 
     @Test

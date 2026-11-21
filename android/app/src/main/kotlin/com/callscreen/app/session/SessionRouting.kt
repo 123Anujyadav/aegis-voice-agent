@@ -12,7 +12,10 @@ import kotlinx.coroutines.CancellationException
  */
 internal object SessionRouting {
 
-    /** The ends of a session that only Settings' sign-out produces. */
+    /**
+     * The ends of a session that only a sign-out the person asked for produces
+     * (Settings, or the sign-in step's existing-session choice).
+     */
     private val SIGN_OUTS = setOf(
         SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE,
         SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED,

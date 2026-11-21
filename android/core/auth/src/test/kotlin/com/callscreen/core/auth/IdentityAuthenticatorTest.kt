@@ -282,6 +282,116 @@ class IdentityAuthenticatorTest {
         assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", delete.body.readUtf8())
     }
 
+    /** Enrols, then leaves a refresh pending: the server's answer to it is lost. */
+    private suspend fun pendingRefresh() {
+        server.enqueue(enrolled())
+        authenticator().enrol(requestId, "123456")
+        now += 10_000
+        server.enqueue(refreshed().setBodyDelay(2, TimeUnit.SECONDS))
+        assertEquals(AuthState.Unavailable(IdentityError.Network), authenticator().accessToken())
+        repeat(2) { server.takeRequest() } // enrolment, the lost refresh
+    }
+
+    @Test
+    @DisplayName("review H1: a server without ADR-0039 refuses the operation id; the refresh is retried once without it, and the session kept")
+    fun serverWithoutOperationIds() = runBlocking {
+        server.enqueue(enrolled())
+        val auth = authenticator()
+        auth.enrol(requestId, "123456")
+        server.takeRequest()
+        now += 10_000
+        server.enqueue(problem(400, "ERR_MALFORMED_BODY"))
+        server.enqueue(refreshed())
+        assertTrue(auth.accessToken() is AuthState.Authenticated)
+        assertTrue(server.takeRequest().body.readUtf8().contains("operationId"))
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeRequest().body.readUtf8())
+        assertEquals(rt2, (stored() as StoredSessionResult.Present).session.refreshToken)
+    }
+
+    @Test
+    @DisplayName("review: the operation id is in the store BEFORE the refresh request reaches the server")
+    fun operationIdStoredBeforeSending() = runBlocking {
+        server.enqueue(enrolled())
+        val auth = authenticator()
+        auth.enrol(requestId, "123456")
+        now += 10_000
+        var atArrival: String? = "unread"
+        server.dispatcher = object : Dispatcher() {
+            override fun dispatch(request: RecordedRequest): MockResponse {
+                atArrival = runBlocking { (store.read() as? StoredSessionResult.Present)?.session?.refreshOperationId }
+                return refreshed()
+            }
+        }
+        assertTrue(auth.accessToken() is AuthState.Authenticated)
+        assertEquals(op(1), atArrival)
+    }
+
+    @Test
+    @DisplayName("review: an operation id that cannot be stored sends the refresh without one, and keeps the record")
+    fun operationIdStoreFailure() = runBlocking {
+        server.enqueue(enrolled())
+        val auth = authenticator()
+        auth.enrol(requestId, "123456")
+        server.takeRequest()
+        now += 10_000
+        blobs.failWrites = true
+        server.enqueue(problem(503, "ERR_TEMPORARILY_UNAVAILABLE"))
+        assertEquals(AuthState.Unavailable(IdentityError.TemporarilyUnavailable), auth.accessToken())
+        blobs.failWrites = false
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeRequest().body.readUtf8())
+        assertEquals(rt1, (stored() as StoredSessionResult.Present).session.refreshToken)
+    }
+
+    @Test
+    @DisplayName("review L5: a pending refresh is settled before logout; the logout presents the new token, confirmed")
+    fun pendingRefreshSettledBeforeLogout() = runBlocking {
+        pendingRefresh()
+        server.enqueue(refreshed())
+        server.enqueue(MockResponse().setResponseCode(204))
+        val auth = authenticator()
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), auth.signOut())
+        assertTrue(server.takeRequest().body.readUtf8().contains(op(1)))
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", server.takeRequest().body.readUtf8())
+        assertEquals(out(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE), auth.sessionState.value)
+    }
+
+    @Test
+    @DisplayName("review L5: a pending refresh that cannot be settled sends no logout (it would be reuse): signed out here, unconfirmed")
+    fun unsettledRefreshSendsNoLogout() = runBlocking {
+        pendingRefresh()
+        server.enqueue(problem(503, "ERR_TEMPORARILY_UNAVAILABLE"))
+        val auth = authenticator()
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), auth.signOut())
+        assertEquals("/v1/token/refresh", server.takeRequest().path)
+        assertEquals(3, server.requestCount, "a logout was sent with a possibly superseded token")
+        assertEquals(StoredSessionResult.Absent, stored())
+        assertEquals(out(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED), auth.sessionState.value)
+    }
+
+    @Test
+    @DisplayName("review: a settling refresh that finds the session ended confirms the sign-out; a storage loss does not")
+    fun settlingOutcomesForLogout() = runBlocking {
+        pendingRefresh()
+        server.enqueue(problem(401, "ERR_INVALID_TOKEN"))
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), authenticator().signOut())
+        server.takeRequest()
+        pendingRefresh()
+        server.enqueue(refreshed())
+        blobs.failWrites = true
+        assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), authenticator().signOut())
+        blobs.failWrites = false
+    }
+
+    @Test
+    @DisplayName("review L5: revoke-all with an unsettled pending refresh is Failed, sends nothing, and keeps the session")
+    fun unsettledRefreshBlocksRevokeAll() = runBlocking {
+        pendingRefresh()
+        server.enqueue(problem(503, "ERR_TEMPORARILY_UNAVAILABLE"))
+        assertEquals(RevokeAllOutcome.Failed(IdentityError.TemporarilyUnavailable), authenticator().signOutEverywhere())
+        assertEquals(3, server.requestCount)
+        assertTrue(stored() is StoredSessionResult.Present)
+    }
+
     @Test
     @DisplayName("a transient refresh failure keeps the session and its operation id: a retry recovers if the server rotated")
     fun transientRefreshFailureKeepsTheSession() = runBlocking {

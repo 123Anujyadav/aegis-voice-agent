@@ -42,9 +42,9 @@ import okhttp3.Response
  *   is corrected and the request is sent again with a fresh proof, once.
  *   Identity verifies the proof before anything else on every route (no code
  *   spent, no Google token recorded, no rotation), so the retry is safe. A
- *   call bounded by a timeout (sign-out) only learns the correction, for its
- *   caller's next attempt. [proofClock] must be the clock [proofs] dates
- *   proofs by.
+ *   call bounded by a timeout (sign-out) retries only within what is left of
+ *   that timeout, so the bound holds. [proofClock] must be the clock [proofs]
+ *   dates proofs by.
  * - **The proof's htu** is [baseUrl] plus the route. In production that is
  *   identity's configured canonical URL (`CS_IDENTITY_ENROLLMENT_CANONICAL_URL`,
  *   `CS_IDENTITY_REFRESH_CANONICAL_URL`), which the app must be configured to
@@ -105,11 +105,16 @@ public class IdentityClient(
      * answer was lost, a retry with the same id and the same [refreshToken]
      * gets new tokens instead of being treated as reuse.
      */
-    public fun refresh(sessionId: String, refreshToken: String, operationId: String? = null): IdentityResult<IssuedTokens> {
+    public fun refresh(
+        sessionId: String,
+        refreshToken: String,
+        operationId: String? = null,
+        timeoutMillis: Long? = null,
+    ): IdentityResult<IssuedTokens> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
         if (operationId != null && !IdentityInput.refreshOperationId(operationId)) return IdentityResult.Failure(IdentityError.InvalidInput)
         val request = json.encodeToString(RefreshRequestBody.serializer(), RefreshRequestBody(sessionId, refreshToken, operationId))
-        return proofCall(IdentityRoutes.REFRESH, request) { status, body ->
+        return proofCall(IdentityRoutes.REFRESH, request, timeoutMillis) { status, body ->
             if (status != 200) return@proofCall null
             val r = json.decodeFromString(RefreshResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)
@@ -250,12 +255,16 @@ public class IdentityClient(
         success: (Int, String) -> T?,
     ): IdentityResult<T> {
         val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
+        val begun = System.nanoTime()
         val (first, serverSeconds) = exchange(route, body, proof, timeoutMillis, success)
         val clock = proofClock
         if (clock == null || serverSeconds == null || first != IdentityResult.Failure(IdentityError.InvalidDeviceProof)) return first
-        if (!clock.correct(serverSeconds) || timeoutMillis != null) return first
+        if (!clock.correct(serverSeconds)) return first
+        // A bounded call retries only within what is left of its timeout.
+        val left = timeoutMillis?.let { it - (System.nanoTime() - begun) / NANOS_PER_MILLI }
+        if (left != null && left <= 0) return first
         val retry = proofFor(route) ?: return first
-        return exchange(route, body, retry, null, success).first
+        return exchange(route, body, retry, left, success).first
     }
 
     private fun <T> call(
@@ -393,6 +402,7 @@ public class IdentityClient(
 
     public companion object {
         private const val METHOD = "POST"
+        private const val NANOS_PER_MILLI = 1_000_000L
         private const val INTEGRITY_HEADER = "Integrity-Token"
 
         /** Routes the server reads no integrity token on: none is requested for them. */

@@ -294,7 +294,11 @@ public class IdentityAuthenticator(
         withContext(io) {
             val read = (readStore() as? StoredSessionResult.Present)?.session
                 ?: return@withContext AccountDeletionOutcome.NotSignedIn
-            val stored = settled(read) ?: return@withContext AccountDeletionOutcome.SessionEnded
+            val stored = when (val settled = settle(read, timeoutMillis = null)) {
+                is Settled.Ready -> settled.session
+                is Settled.Unresolved -> return@withContext AccountDeletionOutcome.Failed(settled.error)
+                is Settled.Gone -> return@withContext AccountDeletionOutcome.SessionEnded
+            }
             when (val result = client.deleteAccount(stored.sessionId, stored.refreshToken)) {
                 is IdentityResult.Success -> {
                     // Erased on the server: a session left behind only fails its next refresh.
@@ -393,9 +397,19 @@ public class IdentityAuthenticator(
             val signedOut = withContext(io) {
                 val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext SignOutOutcome.NotSignedIn
-                // A session the settling refresh found ended is signed out, as the server said.
-                val stored = settled(read) ?: return@withContext SignOutOutcome.SignedOut(serverConfirmed = true)
-                val result = withSignOutRetry { timeout -> client.logout(stored.sessionId, stored.refreshToken, timeout) }
+                val start = elapsedMillis()
+                val stored = when (val settled = settle(read, settleBudgetMillis())) {
+                    is Settled.Ready -> settled.session
+                    // Unresolved: the stored token may be superseded, and sending it
+                    // would be reuse. This phone is signed out anyway (Q2), unconfirmed.
+                    is Settled.Unresolved -> {
+                        runCatching { store.clear() }
+                        return@withContext SignOutOutcome.SignedOut(serverConfirmed = false)
+                    }
+                    // Confirmed only when identity said the session had ended.
+                    is Settled.Gone -> return@withContext SignOutOutcome.SignedOut(serverConfirmed = settled.serverEnded)
+                }
+                val result = withSignOutRetry(start) { timeout -> client.logout(stored.sessionId, stored.refreshToken, timeout) }
                 val confirmed = result is IdentityResult.Success ||
                     (result is IdentityResult.Failure && result.error == IdentityError.SessionEnded)
                 runCatching { store.clear() }
@@ -428,8 +442,13 @@ public class IdentityAuthenticator(
             val revoked = withContext(io) {
                 val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext RevokeAllOutcome.NotSignedIn
-                val stored = settled(read) ?: return@withContext RevokeAllOutcome.SessionEnded
-                when (val result = withSignOutRetry { timeout -> client.revokeAll(stored.sessionId, stored.refreshToken, timeout) }) {
+                val start = elapsedMillis()
+                val stored = when (val settled = settle(read, settleBudgetMillis())) {
+                    is Settled.Ready -> settled.session
+                    is Settled.Unresolved -> return@withContext RevokeAllOutcome.Failed(settled.error)
+                    is Settled.Gone -> return@withContext RevokeAllOutcome.SessionEnded
+                }
+                when (val result = withSignOutRetry(start) { timeout -> client.revokeAll(stored.sessionId, stored.refreshToken, timeout) }) {
                     is IdentityResult.Success -> {
                         runCatching { store.clear() }
                         RevokeAllOutcome.SignedOutEverywhere
@@ -470,11 +489,12 @@ public class IdentityAuthenticator(
      * Each call signs a fresh proof (IdentityClient never resends one), and is
      * given the time left in the budget as its own timeout, so no attempt runs
      * past [SignOutRetry.deadlineMillis]: a retry is not started if its backoff
-     * would reach the deadline, or once none of the budget is left.
+     * would reach the deadline, or once none of the budget is left. The budget
+     * runs from [start], so time spent settling a pending refresh counts.
      */
-    private suspend fun <T> withSignOutRetry(call: (timeoutMillis: Long) -> IdentityResult<T>): IdentityResult<T> {
-        val start = elapsedMillis()
+    private suspend fun <T> withSignOutRetry(start: Long, call: (timeoutMillis: Long) -> IdentityResult<T>): IdentityResult<T> {
         fun remaining(): Long = signOutRetry.deadlineMillis - (elapsedMillis() - start)
+        if (remaining() <= 0) return IdentityResult.Failure(IdentityError.Network)
         var result = call(remaining())
         for (wait in signOutRetry.delaysMillis) {
             if (result !is IdentityResult.Failure || !mayPass(result.error)) return result
@@ -493,23 +513,40 @@ public class IdentityAuthenticator(
         else -> false
     }
 
+    /** What settling a pending refresh left (see [settle]). */
+    private sealed interface Settled {
+        /** A session whose refresh token is current: present it. */
+        data class Ready(val session: StoredSession) : Settled
+
+        /**
+         * A refresh is pending and could not be resolved now: the stored token
+         * may be superseded, so it must not be presented (it would be reuse).
+         */
+        data class Unresolved(val error: IdentityError) : Settled
+
+        /** No session is left on this phone; [serverEnded] when identity ended it. */
+        data class Gone(val serverEnded: Boolean) : Settled
+    }
+
     /**
      * [stored], with a refresh left unresolved by a lost answer settled first
-     * (ADR-0039): if the server rotated, the stored refresh token is
-     * superseded, and presenting it to deletion, logout or revoke-all would
-     * be reuse (the session revoked and a false theft alarm). So the pending
-     * operation is retried first and the session it leaves is used. Null when
-     * that refresh found the session ended (it is then signed out). If it
-     * cannot be settled now (offline, unavailable), [stored] is used as it is.
+     * (ADR-0039; independent review L5). If the server rotated, the stored
+     * refresh token is superseded, and presenting it to deletion, logout or
+     * revoke-all would be reuse (the session revoked and a false theft alarm).
+     * So the pending operation is retried first, within [timeoutMillis].
      */
-    private suspend fun settled(stored: StoredSession): StoredSession? {
-        if (stored.refreshOperationId == null) return stored
-        return when (refresh(stored)) {
-            is AuthState.Authenticated -> (store.read() as? StoredSessionResult.Present)?.session
-            is AuthState.SignedOut -> null
-            is AuthState.Unavailable -> stored
+    private suspend fun settle(stored: StoredSession, timeoutMillis: Long?): Settled {
+        if (stored.refreshOperationId == null) return Settled.Ready(stored)
+        return when (val state = refresh(stored, timeoutMillis)) {
+            is AuthState.Authenticated ->
+                (store.read() as? StoredSessionResult.Present)?.session?.let { Settled.Ready(it) } ?: Settled.Gone(serverEnded = false)
+            is AuthState.SignedOut -> Settled.Gone(serverEnded = state.reason == SignedOutReason.SESSION_ENDED)
+            is AuthState.Unavailable -> Settled.Unresolved(state.error)
         }
     }
+
+    /** At most half the sign-out budget goes to settling, so the sign-out itself still gets time. */
+    private fun settleBudgetMillis(): Long = signOutRetry.deadlineMillis / 2
 
     /**
      * Rotates [session]'s refresh token, as one refresh operation (ADR-0039):
@@ -517,9 +554,16 @@ public class IdentityAuthenticator(
      * until new tokens are stored, so every retry of an unresolved refresh,
      * across restarts, names the same operation with the same refresh token.
      */
-    private suspend fun refresh(session: StoredSession): AuthState {
+    private suspend fun refresh(session: StoredSession, timeoutMillis: Long? = null): AuthState {
         val operation = session.refreshOperationId ?: startOperation(session)
-        return when (val result = client.refresh(session.sessionId, session.refreshToken, operation)) {
+        var result = client.refresh(session.sessionId, session.refreshToken, operation, timeoutMillis)
+        if (operation != null && result == IdentityResult.Failure(IdentityError.InvalidInput)) {
+            // A server without ADR-0039 refuses the unknown field before anything
+            // else (nothing rotated): try once more without it, rather than
+            // treating the session as unrecoverable (independent review H1).
+            result = client.refresh(session.sessionId, session.refreshToken, null, timeoutMillis)
+        }
+        return when (result) {
             is IdentityResult.Success -> {
                 val t = result.value
                 // The server accepted this key's proof: it is the session's key.

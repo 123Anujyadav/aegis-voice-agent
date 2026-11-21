@@ -127,8 +127,9 @@ screening-role rationale or the assistant setup, as after `A03` before.
   Google is asked: the screen says "This phone is already signed in to Lily
   AI." and "Continue with that account, or sign out first to use a
   different Google account.", with **Continue** (onboarding goes on with the
-  existing session) and **Sign out** (Settings' sign-out, then the Google
-  button again; the signed-out notice A73 is shown as for any sign-out).
+  existing session) and **Sign out** (Settings' sign-out). The signed-out
+  notice A73 is then shown, as for any sign-out (with the O-A line if the
+  server did not confirm), and its **Sign in** starts onboarding again.
   These words are Claude Code's proposal, **not yet reviewed by the owner**.
 - **Retries** — Every attempt asks Google again, with a new nonce: an ID token
   is never sent twice (A1, L1).

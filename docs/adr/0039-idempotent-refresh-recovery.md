@@ -76,11 +76,15 @@ Unit (memory repository) and real-PostgreSQL, plus HTTP: a lost response then a 
 Backend on the local branch `feat/m1-sec-backend` (commit `1c7be19`); Android on `feat/m1-sec-android`. Implementation details beyond the protocol above:
 
 - **Recording:** a refresh with an id goes through `ReplaceSessionRecordingOperation` (the compare-and-swap and the record in one transaction). **Every rotation through `ReplaceSession` deletes the record** in the same transaction, so a refresh without an id (an old client, or a bug that drops the id) also ends the operation: "no later operation" holds by construction.
-- **A recovery keeps the record unchanged**, so a retry whose recovery response is lost too can recover again; the next refresh with the delivered tokens replaces or deletes it.
+- **Recovery is one-shot** (independent review M1, commit `075be9c`): the record is kept, marked `recovered`. A further retry of the same operation is refused (`401`) without revocation or alarm, since it proved the key, the operation and its starting token. So a lost *recovery* response ends the session on that phone (the user signs in again); nothing is revoked. The next refresh with the delivered tokens replaces or deletes the record.
+- **Residual risk (documented):** a duplicate of the original request delayed in the network past the client's timeout can still recover after the phone has used another answer, leaving the phone with a superseded token (its next refresh is then reuse). The app never has two requests of one operation in flight; this needs a delayed duplicate from the network path.
 - **The id's hash** is HMAC-SHA-256 under the identity key with its own domain (`callscreen.identity.refresh-operation.v1`).
 - **Configuration:** `CS_IDENTITY_REFRESH_RECOVERY_WINDOW` (a Go duration, 1m to 24h; unset is 24h; anything else refuses startup).
 - **Errors:** a malformed id is `400 ERR_INVALID_INPUT` before the proof is spent; a store that cannot read or write the record is `503 ERR_TEMPORARILY_UNAVAILABLE`, nothing rotated or revoked; a repository without operation records refuses an id the same way.
-- **Concurrency:** concurrent retries of one operation never revoke; each either recovers (rotating the then-current token) or loses the swap (`401`, nothing revoked). More than one may succeed in sequence, each rotating; that is safe, since every one of them proved the key and named the recorded operation.
+- **Concurrency:** concurrent retries of one operation never revoke; exactly one recovers, and the others lose the swap or find the operation recovered (`401`, nothing revoked).
+- **Store faults:** a session store that cannot answer during refresh is `503` (never `401`, which would sign the phone out).
+- **Android:** the id is stored before sending and kept until new tokens are stored. If a server without ADR-0039 refuses the field (`ERR_MALFORMED_BODY`), the refresh is retried once without it (independent review H1). A pending operation is settled before deletion, logout and revoke-all; if it cannot be settled, those requests are not sent (the stored token may be superseded), logout signs the phone out unconfirmed, and revoke-all and deletion report a failure.
+- **Deployment order:** deploy the backend before, or together with, an app that sends `operationId`. The fallback above keeps an older server usable, but without recovery.
 - **Audit and metric:** `identity.refresh.recovered` (session id only), counted in `identity_security_events_total{type}`.
 
 ## Approval record

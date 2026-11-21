@@ -157,3 +157,112 @@ If identity commits a rotation and the response is lost (timeout, dropped connec
 | 12 | External setup in the approved order (D2 → Google Cloud/OAuth → B3/staging → Play), each approved separately | decision record Q7 |
 
 None of these is decided by this report, and nothing in the code changes until the owner decides.
+
+## 11. Remediation status (2026-11-21, after the owner's authorization of 2026-11-20)
+
+Under the owner's "M1 security remediation authorization", the recommended direction was approved for all 12 decisions in §10 and in §5 of the decision record. These were implemented **locally only**: nothing was pushed, merged or deployed. **This is AI work. The OD-12 independent human review has not started, and OD-12 is not complete.**
+
+### 11.1 Commits
+
+| Branch (base) | Commit | What |
+|---|---|---|
+| `feat/m1-sec-backend` (`0122752`, main) | `16029a7` | R1: proof first in refresh and deletion; a refused proof or a store fault never revokes, alarms or rotates |
+| | `fcee299` | F1 server: refusal reasons and `identity_dpop_proof_refusals_total`; `identity.refresh.foreign_key_proof`; canonical-URL validation |
+| | `1c7be19` | ADR-0039: lost-refresh-response recovery (`operationId`, migration 0013) |
+| | `d306715` | ADR-0038: `sid` in access tokens; the session status view (migration 0014); edge-api session check (5 s positive-only cache, fail closed) |
+| | `075be9c` | Independent review fixes: one-shot recovery, store faults → 503, legacy refresh, trailing-dot URL |
+| `feat/m1-sec-android` (`ab18059`, A5) | `57fd189` | Decisions recorded; ADR-0038 accepted (direction); ADR-0039 and ADR-0040 |
+| | `24e1909` | ADR-0038 and ADR-0039 "as implemented" notes |
+| | `3efc13d` | Android: F1 client (clock correction, refused proof keeps the session), ADR-0039 client, O-A, R-A, the existing-session state, the Google button |
+| | `fc3fe1c` | UX specs: A02g, A73, Google branding sources |
+| | the commit adding this section | Independent review fixes (Android) |
+
+### 11.2 Evidence
+
+**Backend** (Go 1.26, golangci-lint v1.64.8, gofumpt):
+- Unit tests, vet, lint and format are clean for identity, edge-api, accesstoken, dpop and pgshared.
+- Real-PostgreSQL suites (postgres 17.2): 1299 passed, 0 failed, 1 allowed skip, including identity→edge-api E2E and the grants test.
+
+**Android:**
+- The full unit suite passes; the latest counts are in the PR package.
+- i18n tool tests: 25 passed.
+- The staging APK gate passed (+14,217 bytes, six languages).
+
+**Not run locally:**
+- `-race` (no C compiler).
+- govulncheck.
+- Android lint, ktlint and detekt as gates. The code base already has errors in files these changes did not touch; the new code was checked against them.
+- Instrumented and device tests (S1–S10).
+
+### 11.3 Independent AI reviews
+
+**Backend review:** no critical or high findings.
+- Fixed:
+  - M1: recovery is one-shot.
+  - M2: store faults during refresh returned 401.
+  - L3: the legacy refresh handled reuse before checking the device binding.
+  - Nit: a trailing-dot host.
+- Documented, not changed:
+  - L4: a client that loses a concurrent refresh swap gets 401. The app refreshes single-flight.
+  - L6: edge-api's role can read the whole status view. An EXECUTE-only lookup function is an option.
+  - Nits:
+    - refresh compares expiry with the system clock but the recovery window with the service clock;
+    - `dpop.ErrKeyMismatch` is an exported mutable variable;
+    - refusals with no DPoP header are not counted.
+
+**Android review:** one high finding, fixed.
+- H1: an app sending `operationId` to a server without ADR-0039 would sign everyone out. It now retries once without the field. Deploy the backend first.
+- Also fixed:
+  - Settling no longer reports a local storage loss as a confirmed sign-out.
+  - Settling counts against the 20-second sign-out budget.
+  - Sign-out calls retry after a clock correction, within their budget.
+  - An unsettled pending refresh blocks logout, revoke-all and deletion, so they never present a superseded token.
+  - The onboarding sign-out description is corrected.
+  - Tests were added for the gaps the reviewer found.
+- Documented, not changed:
+  - A failed write of rotated tokens still clears the record.
+  - An operation-id write that reports failure but actually commits is a theoretical mismatch.
+  - The O-A wording also appears for server refusals that are not network failures. The wording is the owner's.
+  - A clock retry at enrolment asks for a second Play Integrity token.
+  - The button's ripple is drawn over the 48 dp touch area, not the visible pill.
+  - Downgrading to an older build loses the stored session.
+
+### 11.4 Remaining risks
+
+| Risk | Status |
+|---|---|
+| A delayed duplicate of a refresh can recover after the phone has used another answer; the phone's next refresh is then reuse (ADR-0039) | Residual, rare; documented |
+| A lost *recovery* response ends the session on that phone; nothing is revoked | Accepted by design (one-shot) |
+| A session-store outage makes edge-api answer 503 for every protected request | By decision (fail closed) |
+| Google Sans is not bundled; Google's asset terms need confirming; the full-width pill needs design confirmation | Owner and design (see the branding note) |
+| N1 (web erasure lock order) | Deferred; must be fixed before web account deletion is enabled |
+| Account recovery | M2 architecture only (ADR-0040); nothing activated |
+
+### 11.5 OD-12 package readiness
+
+Ready as a review package:
+- the two local branches;
+- the PR drafts `SB-backend-pr.md` and `SA-android-pr.md` (local drafts folder);
+- ADR-0038, ADR-0039 and ADR-0040;
+- this report;
+- both AI reviews and what was done with each finding.
+
+Suggested reviewer focus:
+- **Recovery binding and the one-shot rule:** `app/refresh_recovery.go` and pgstore `ReplaceSessionRecordingOperation`.
+- **Proof-first order:** `identity.go` `RefreshDevice` and `erasure.go`.
+- **The edge-api session check and its grants:** `internal/auth/session.go`.
+- **The Android refresh and sign-out paths:** `IdentityAuthenticator.settle` and `refresh`, and `IdentityClient.proofCall`.
+- **Deployment order:** migrations, then identity, then edge-api with its grant, then the app.
+
+### 11.6 Next owner action
+
+Arrange the OD-12 independent human review of `feat/m1-sec-backend` and `feat/m1-sec-android`, together with the A2–A5 stack.
+
+After that review, each of these needs its own approval:
+- pushing to GitHub, after which CI runs `-race` and govulncheck;
+- the merges;
+- the deployment steps: migrations 0013 and 0014, and the edge-api grant.
+
+The owner also needs to review the new user-facing words:
+- the existing-session lines;
+- whether the "within about 15 minutes" Settings line can now be shortened.
