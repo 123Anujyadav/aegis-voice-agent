@@ -71,6 +71,18 @@
 
 Unit (memory repository) and real-PostgreSQL, plus HTTP: a lost response then a retry with the same id recovers once; a retry without the id, with another id, with another starting token, after the window, or after a later operation is reuse (revoked, one alarm); another key is refused without revocation; concurrent retries: exactly one rotation, no revocation; the operation record is cascaded away with the session; a store failure on the record answers 503 without revocation; old clients (no id) behave exactly as before. Android: the id is persisted before sending, survives a restart, is reused on retry, and is cleared on success and on sign-out.
 
+## As implemented locally (2026-11-20; not merged, not deployed)
+
+Backend on the local branch `feat/m1-sec-backend` (commit `1c7be19`); Android on `feat/m1-sec-android`. Implementation details beyond the protocol above:
+
+- **Recording:** a refresh with an id goes through `ReplaceSessionRecordingOperation` (the compare-and-swap and the record in one transaction). **Every rotation through `ReplaceSession` deletes the record** in the same transaction, so a refresh without an id (an old client, or a bug that drops the id) also ends the operation: "no later operation" holds by construction.
+- **A recovery keeps the record unchanged**, so a retry whose recovery response is lost too can recover again; the next refresh with the delivered tokens replaces or deletes it.
+- **The id's hash** is HMAC-SHA-256 under the identity key with its own domain (`callscreen.identity.refresh-operation.v1`).
+- **Configuration:** `CS_IDENTITY_REFRESH_RECOVERY_WINDOW` (a Go duration, 1m to 24h; unset is 24h; anything else refuses startup).
+- **Errors:** a malformed id is `400 ERR_INVALID_INPUT` before the proof is spent; a store that cannot read or write the record is `503 ERR_TEMPORARILY_UNAVAILABLE`, nothing rotated or revoked; a repository without operation records refuses an id the same way.
+- **Concurrency:** concurrent retries of one operation never revoke; each either recovers (rotating the then-current token) or loses the swap (`401`, nothing revoked). More than one may succeed in sequence, each rotating; that is safe, since every one of them proved the key and named the recorded operation.
+- **Audit and metric:** `identity.refresh.recovered` (session id only), counted in `identity_security_events_total{type}`.
+
 ## Approval record
 
 | Item | Value |

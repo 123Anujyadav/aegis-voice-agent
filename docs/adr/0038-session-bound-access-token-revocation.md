@@ -69,6 +69,19 @@ Facts verified in the code on 2026-11-20:
 3. **Android:** none required (a 401 already leads to refresh and, when refused, to the signed-out notice). The Settings copy changes once this ships (owner wording).
 4. **Rollout:** identity first (adds `sid`), then edge-api in "accept missing `sid`" mode, then cut-over after 16 minutes or more.
 
+## As implemented locally (2026-11-20; not merged, not deployed)
+
+Implemented on the local branch `feat/m1-sec-backend` (commit `d306715`), under the approved direction. Differences from the outline above, all implementation details:
+
+- **Migration number:** the view is migration **0014** (`0014_session_status_view.sql`); 0013 went to ADR-0039's operation records.
+- **No rollout window:** nothing is deployed, so no token without `sid` exists anywhere. `sid` is **required from the start** (`accesstoken.Verify` refuses a token without it); the "accept missing `sid`" mode and its cut-over were not built. If a deployment ever precedes this change, that mode must be added first.
+- **`sid` format:** 1 to 128 characters of `[A-Za-z0-9_-]` (identity's ids are `sess_` + 64 hex).
+- **Cache:** `SessionCacheTTL` = **5 s**, a constant (no configuration variable); live answers only, never past the session's `expires_at`; a refusal evicts; at most 4096 entries per replica (emptied when full of live entries).
+- **Order:** the session is checked **after** the token, the proof and the replay reservation, so only a request that proved possession of the key costs a lookup.
+- **Grants:** edge-api's role needs `SELECT` on `identity_session_status` (documented and tested in `services/go/edge-api/internal/auth/grants_test.go`, which also shows the role cannot read `identity_sessions`). Applying the grant is a deployment step for the owner/SRE.
+- **Metric:** `edge_api_session_checks_total{outcome}` with `live`, `cached`, `revoked`, `expired`, `unknown`, `mismatch`, `unavailable`.
+- **App copy:** the Settings line "Other phones lose access within about 15 minutes" is still true as an upper bound and was **not** changed; shortening it is an owner wording decision once this is deployed.
+
 ## Owner decisions this ADR needs
 
 - **D-1:** accept option 3 (or choose 2 as interim, or 1 with a dated reason).
