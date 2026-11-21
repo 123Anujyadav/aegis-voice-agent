@@ -4,10 +4,12 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/callscreen/callscreen-platform/packages/go/media"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 )
 
@@ -470,21 +472,36 @@ func wantPath(t *testing.T, h *harness, want ...SessionState) {
 	}
 }
 
-// Two non-interruptible speeches in a row share a generation. The first one's
-// release must not lift the second one's hold, and the hold is gone by the
-// time each report arrives.
-func TestSpeak_EachNonInterruptibleHoldIsItsOwn(t *testing.T) {
+// The hold belongs to one speech. Releasing another's — the late backstop of a
+// speech that already ended — never lifts it. Deterministic: the hold is set
+// directly rather than raced.
+func TestSpeak_ReleasingAnotherSpeechsHoldLeavesThisOne(t *testing.T) {
 	t.Parallel()
-	h := newHarness(t, harnessOpts{framesPerChunk: 20, sinkDelay: 5 * time.Millisecond})
+	h := newHarness(t, harnessOpts{})
+	h.pipeline.floor.Lock()
+	h.pipeline.unyieldingSpeech = 2
+	h.pipeline.floor.Unlock()
+
+	h.pipeline.releaseUnyielding(1)
+	if !h.pipeline.unyieldingHeld() {
+		t.Fatal("releasing speech 1's hold lifted speech 2's")
+	}
+	h.pipeline.releaseUnyielding(2)
+	if h.pipeline.unyieldingHeld() {
+		t.Fatal("releasing speech 2's own hold left it set")
+	}
+}
+
+// By the time a speech's report arrives, its hold is gone.
+func TestSpeak_TheHoldIsGoneWhenTheReportArrives(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, harnessOpts{framesPerChunk: 20, sinkDelay: 2 * time.Millisecond})
 	obs := withSpeakObserver(t, h)
 	startSpeaking(t, h)
 
 	for i := 1; i <= 2; i++ {
 		if err := h.pipeline.Speak(speakReq(false)); err != nil {
 			t.Fatalf("Speak %d: %v", i, err)
-		}
-		if !h.pipeline.unyieldingHeld() {
-			t.Fatalf("speech %d: no hold while non-interruptible speech plays", i)
 		}
 		if r := obs.next(t, 20*time.Second); r.Outcome != OutcomeCompleted {
 			t.Fatalf("speech %d reported %+v", i, r)
@@ -493,5 +510,233 @@ func TestSpeak_EachNonInterruptibleHoldIsItsOwn(t *testing.T) {
 			t.Fatalf("speech %d: the hold was still set when its report arrived", i)
 		}
 		waitState(t, h, StateListening)
+	}
+}
+
+// ---- review of VA-5a: backpressure, early barge-in and hang-up, no voice --
+
+// busyTTS is a voice that refuses every clause once with backpressure, then
+// takes it.
+type busyTTS struct{ *recordingTTS }
+
+func (b busyTTS) OpenTTS(ctx context.Context, cfg speech.TTSConfig) (speech.TTSStream, error) {
+	s, err := b.recordingTTS.OpenTTS(ctx, cfg)
+	if err != nil {
+		return nil, err
+	}
+	return &busyStream{TTSStream: s}, nil
+}
+
+type busyStream struct {
+	speech.TTSStream
+	mu      sync.Mutex
+	refused map[string]bool
+}
+
+func (b *busyStream) Synthesize(c speech.Chunk) error {
+	b.mu.Lock()
+	if b.refused == nil {
+		b.refused = map[string]bool{}
+	}
+	first := !b.refused[c.Text]
+	b.refused[c.Text] = true
+	b.mu.Unlock()
+	if first {
+		return speech.ErrBackpressure
+	}
+	return b.TTSStream.Synthesize(c)
+}
+
+// A busy voice costs time, never a clause: every clause is spoken.
+func TestSpeak_ABusyVoiceDropsNoClause(t *testing.T) {
+	t.Parallel()
+	inner := &recordingTTS{id: speech.ProviderID("tts-test"), framesPerChunk: 2}
+	h := newHarnessWithTTS(t, harnessOpts{}, busyTTS{inner})
+	obs := withSpeakObserver(t, h)
+	startSpeaking(t, h)
+
+	text := "Test clause one. Test clause two. Test clause three. Test clause four."
+	if err := h.pipeline.Speak(SpeakRequest{ID: "test-busy", Text: text}); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	r := obs.next(t, 20*time.Second)
+	if r.Outcome != OutcomeCompleted {
+		t.Fatalf("speech to a busy voice reported %+v, want completed", r)
+	}
+	if subs := inner.submissions(); len(subs) != 4 {
+		t.Errorf("%d of 4 clauses reached the voice", len(subs))
+	}
+}
+
+// halfSink takes every other frame and is too far behind for the rest.
+type halfSink struct {
+	inner FrameSink
+	mu    sync.Mutex
+	n     int
+}
+
+func (s *halfSink) Deliver(ctx context.Context, f media.Frame) error {
+	s.mu.Lock()
+	s.n++
+	drop := s.n%2 == 0
+	s.mu.Unlock()
+	if drop {
+		return ErrBackpressure
+	}
+	return s.inner.Deliver(ctx, f)
+}
+
+// Speech the media could take only part of was not heard in full.
+func TestSpeak_PartlyDeliveredSpeechIsNotCompleted(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, harnessOpts{framesPerChunk: 4})
+	obs := withSpeakObserver(t, h)
+	cfg := h.pipeline.cfg
+	cfg.Output = &halfSink{inner: h.out}
+	p, err := NewPipeline(cfg)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	h.pipeline = p
+	startSpeaking(t, h)
+
+	if err := h.pipeline.Speak(speakReq(false)); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	r := obs.next(t, 20*time.Second)
+	if r.Outcome != OutcomeFailed || r.Reason != ReasonQueueFull || r.FramesSpoken == 0 {
+		t.Fatalf("partly delivered speech reported %+v, want failed (queue_full) with some frames", r)
+	}
+	if err := h.pipeline.Err(); err != nil {
+		t.Errorf("slow media was recorded as a provider fault: %v", err)
+	}
+}
+
+// withTTSProvider re-registers the harness's providers with another voice,
+// keeping the rest of its configuration (intelligence, controller, observer).
+func withTTSProvider(t *testing.T, h *harness, tts speech.TTSProvider) {
+	t.Helper()
+	cfg := h.pipeline.cfg
+	reg := newRegistry(t, ModeDevelopment)
+	if err := reg.RegisterSTT(h.stt, sttSpec()); err != nil {
+		t.Fatalf("RegisterSTT: %v", err)
+	}
+	spec := sttSpec()
+	spec.Engine = "piper"
+	spec.Model = ModelIdentity{Model: ModelID("test-voice")}
+	if err := reg.RegisterTTS(tts, spec); err != nil {
+		t.Fatalf("RegisterTTS: %v", err)
+	}
+	cfg.Registry = reg
+	p, err := NewPipeline(cfg)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	h.pipeline = p
+}
+
+// A barge-in while the voice is still opening ends the speech at once, not a
+// whole synthesis (or a turn timeout) later.
+func TestSpeak_ABargeInWhileTheVoiceOpensEndsItAtOnce(t *testing.T) {
+	t.Parallel()
+	b := newBargeHarness(t, bargeOpts{})
+	b.intel.onsetAt, b.intel.endAt = 0, 0
+	stuck := stuckOpenTTS{&recordingTTS{id: speech.ProviderID("tts-test"), framesPerChunk: 1}}
+	withTTSProvider(t, b.harness, stuck)
+	cfgTimeout := b.pipeline.cfg.TurnTimeout
+	obs := withSpeakObserver(t, b.harness)
+	startSpeaking(t, b.harness)
+
+	if err := b.pipeline.Speak(speakReq(true)); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	waitState(t, b.harness, StateSynthesizing)
+	began := time.Now()
+	b.intel.mu.Lock()
+	b.intel.bargeAt = b.intel.frames + 1
+	b.intel.mu.Unlock()
+	b.feed(t, 1)
+
+	r := obs.next(t, 10*time.Second)
+	if r.Outcome != OutcomeInterrupted {
+		t.Fatalf("speech barged in on while opening reported %+v, want interrupted", r)
+	}
+	if took := time.Since(began); took > cfgTimeout/2 {
+		t.Errorf("the interrupted speech took %s to end (turn timeout %s)", took, cfgTimeout)
+	}
+	if err := b.pipeline.Err(); err != nil {
+		t.Errorf("a barge-in while the voice opened recorded a fault: %v", err)
+	}
+}
+
+// A hang-up while the voice is still opening ends the speech as cancelled.
+func TestSpeak_HangingUpWhileTheVoiceOpensCancelsIt(t *testing.T) {
+	t.Parallel()
+	stuck := stuckOpenTTS{&recordingTTS{id: speech.ProviderID("tts-test"), framesPerChunk: 1}}
+	h := newHarnessWithTTS(t, harnessOpts{}, stuck)
+	obs := withSpeakObserver(t, h)
+	startSpeaking(t, h)
+
+	if err := h.pipeline.Speak(speakReq(false)); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	waitState(t, h, StateSynthesizing)
+	if err := h.pipeline.Disconnect(); err != nil {
+		t.Fatalf("Disconnect: %v", err)
+	}
+	<-h.pipeline.Done()
+	reports := obs.all()
+	if len(reports) != 1 || reports[0].Outcome != OutcomeCancelled || reports[0].Reason != ReasonCallEnded {
+		t.Fatalf("speech hung up on while opening reported %+v, want one cancelled (call_ended)", reports)
+	}
+	if err := h.pipeline.Err(); err != nil {
+		t.Errorf("a hang-up while the voice opened recorded a fault: %v", err)
+	}
+}
+
+// No voice registered: Speak refuses at once, naming the missing provider.
+func TestSpeak_RefusesWithNoVoice(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, harnessOpts{})
+	cfg := h.pipeline.cfg
+	reg := newRegistry(t, ModeDevelopment)
+	if err := reg.RegisterSTT(h.stt, sttSpec()); err != nil {
+		t.Fatalf("RegisterSTT: %v", err)
+	}
+	cfg.Registry = reg
+	p, err := NewPipeline(cfg)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	h.pipeline = p
+	startSpeaking(t, h)
+
+	err = h.pipeline.Speak(speakReq(true))
+	if !errors.Is(err, ErrSpeakRefused) || !errors.Is(err, ErrProviderUnavailable) {
+		t.Fatalf("Speak with no voice: %v, want ErrSpeakRefused and ErrProviderUnavailable", err)
+	}
+	if h.fsm.State() != StateListening {
+		t.Errorf("a refused speech moved the session to %s", h.fsm.State())
+	}
+}
+
+// The words never leave the pipeline: no published event carries them.
+func TestSpeak_TheTextIsNeverPublished(t *testing.T) {
+	t.Parallel()
+	h := newHarness(t, harnessOpts{})
+	obs := withSpeakObserver(t, h)
+	startSpeaking(t, h)
+	if err := h.pipeline.Speak(speakReq(true)); err != nil {
+		t.Fatalf("Speak: %v", err)
+	}
+	r := obs.next(t, 20*time.Second)
+	if strings.Contains(fmt.Sprintf("%+v", r), "placeholder clause") {
+		t.Error("the speech report carries its text")
+	}
+	events := h.pub.Events()
+	for i := range events {
+		if strings.Contains(fmt.Sprintf("%+v", events[i]), "placeholder clause") {
+			t.Errorf("published event %d carries the speech's text", i)
+		}
 	}
 }

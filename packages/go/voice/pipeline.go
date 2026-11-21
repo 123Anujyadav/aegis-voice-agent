@@ -455,6 +455,11 @@ type Pipeline struct {
 	// speakSeq numbers speeches the agent starts itself (VA-5a).
 	speakSeq uint64
 
+	// closing is set, under mu, once the session's context has ended and
+	// before its goroutines are waited for: Speak registers a goroutine only
+	// while it is false.
+	closing bool
+
 	// unyieldingSpeech is the number of the non-interruptible speech holding
 	// the floor, or zero. Per speech, not per generation: consecutive speeches
 	// share a generation, and one's release must never clear the next one's
@@ -522,6 +527,13 @@ func (p *Pipeline) Start(ctx context.Context) error {
 		go p.ingest() //nolint:contextcheck // ingest runs for the session's lifetime on p.ctx, derived from ctx above
 
 		go func() {
+			// The context ends first — stop, or the caller of Start — and
+			// only then are the goroutines counted down. Marked under mu so
+			// Speak cannot add one to a group already being waited for.
+			<-p.ctx.Done()
+			p.mu.Lock()
+			p.closing = true
+			p.mu.Unlock()
 			p.wg.Wait()
 			close(p.done)
 		}()
@@ -866,14 +878,13 @@ func (p *Pipeline) beginTurn() error {
 		return fmt.Errorf("%w: recognition: %s", ErrProviderUnavailable, errText(err))
 	}
 
-	p.mu.Lock()
-	p.turnSeq++
-	turn := TurnID(fmt.Sprintf("%s-t%d", p.cfg.Session, p.turnSeq))
-	p.mu.Unlock()
-
-	p.cfg.FSM.SetTurn(turn)
-	if terr := p.cfg.FSM.To(p.ctx, StateSpeakingDetected, ReasonOK); terr != nil {
-		return p.classifyTransitionRace(terr, StateListening)
+	// The floor is checked, the turn named and the session moved in one step
+	// under the floor lock. The agent can now take the floor from listening
+	// too (Speak), and a turn that named itself first and then lost the floor
+	// would have relabelled the agent's speech with a turn that never existed.
+	turn, terr := p.openTurn()
+	if terr != nil {
+		return terr
 	}
 
 	stream, err := provider.OpenSTT(p.ctx, speech.STTConfig{
@@ -907,6 +918,26 @@ func (p *Pipeline) beginTurn() error {
 	p.wg.Add(1)
 	go p.recognize(turn, provider.ID(), stream)
 	return nil
+}
+
+// openTurn names a caller turn and moves listening -> speaking_detected, under
+// the floor lock.
+func (p *Pipeline) openTurn() (TurnID, error) {
+	p.floor.Lock()
+	defer p.floor.Unlock()
+	if got := p.cfg.FSM.State(); got != StateListening {
+		return "", fmt.Errorf("%w: expected %s, found %s", errTurnRaceLost, StateListening, got)
+	}
+	p.mu.Lock()
+	p.turnSeq++
+	turn := TurnID(fmt.Sprintf("%s-t%d", p.cfg.Session, p.turnSeq))
+	p.mu.Unlock()
+
+	p.cfg.FSM.SetTurn(turn)
+	if err := p.cfg.FSM.To(p.ctx, StateSpeakingDetected, ReasonOK); err != nil {
+		return "", p.classifyTransitionRace(err, StateListening)
+	}
+	return turn, nil
 }
 
 // errTurnRaceLost reports that the session moved on between observing its

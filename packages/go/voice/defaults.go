@@ -23,6 +23,11 @@ const (
 	// The default frame interval matches Phase 11B's DefaultPipelineConfig.
 	defaultFrameInterval = 20 * time.Millisecond
 
+	// A speech (Speak) offers a clause the voice was too busy to take again
+	// after this long. A quarter of a frame: short enough not to open a gap
+	// the caller hears, long enough not to spin.
+	defaultSpeechBackpressureRetry = 5 * time.Millisecond
+
 	// The default session limit is deliberately far below Phase 11D's 1024. A voice
 	// session holds a recognition process and a synthesis process; the binding
 	// constraint is local CPU and memory, not bookkeeping.

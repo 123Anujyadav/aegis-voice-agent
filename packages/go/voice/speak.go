@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"strings"
+	"time"
 
 	"github.com/callscreen/callscreen-platform/packages/go/governance"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
@@ -51,7 +52,9 @@ type SpeakRequest struct {
 	// Interruptible reports whether the caller may talk over it. False makes
 	// a barge-in be refused while this speech holds the floor: the
 	// announcement that is a caller's lawful basis must be heard in full
-	// (INV-CV-2, I1). A hang-up or cancellation still ends it.
+	// (INV-CV-2, I1). A hang-up, cancellation or the turn timeout still ends
+	// it. A caller whose onset was refused is not offered it again: speech
+	// that runs on past the end of the announcement may go unrecognised.
 	Interruptible bool
 }
 
@@ -60,8 +63,9 @@ type SpeakReport struct {
 	// ID is the request's ID.
 	ID string
 
-	// Outcome is completed, interrupted, cancelled (the call ended under it),
-	// failed or timeout.
+	// Outcome is completed (every clause was synthesised and every frame
+	// delivered), interrupted, cancelled (the call ended under it), failed or
+	// timeout.
 	Outcome TurnOutcome
 
 	// Reason is a declared reason code.
@@ -89,16 +93,27 @@ type SpeakReportObserver interface {
 // It may start only while the caller has not taken the floor: the session must
 // be listening. A caller already mid-turn is never talked over by the agent's
 // own initiative.
+//
+// The turn timeout bounds the whole speech, playback included: speech longer
+// than TurnTimeout is cut off and reported as a timeout.
+//
+// Never call Speak from an EventPublisher or a state-change callback: the
+// session publishes state changes synchronously while it holds the floor, and
+// Speak takes the floor.
 func (p *Pipeline) Speak(req SpeakRequest) error {
 	if req.ID == "" || strings.TrimSpace(req.Text) == "" {
 		return fmt.Errorf("%w: a speech needs an id and words", ErrSpeakRefused)
 	}
+	chunks, err := p.clauses(req.Text)
+	if err != nil {
+		return fmt.Errorf("%w: %s", ErrSpeakRefused, errText(err))
+	}
 
-	// Registered with the session's goroutines under the same lock stop uses
-	// to mark the call ending, so a speech either starts while the session is
-	// live or not at all.
+	// Registered with the session's goroutines under the lock that marks the
+	// session closing, so a speech either starts while the session is live or
+	// not at all.
 	p.mu.Lock()
-	if !p.started || p.ending.Load() || p.ctx.Err() != nil {
+	if !p.started || p.closing || p.ending.Load() || p.ctx.Err() != nil {
 		p.mu.Unlock()
 		return fmt.Errorf("%w: the session is not running", ErrSpeakRefused)
 	}
@@ -111,6 +126,12 @@ func (p *Pipeline) Speak(req SpeakRequest) error {
 			p.wg.Done()
 		}
 	}()
+
+	// Asked before governance, so a decision is not spent on speech the
+	// floor would refuse anyway. Asked again, authoritatively, under the floor.
+	if state := p.cfg.FSM.State(); state != StateListening {
+		return fmt.Errorf("%w: the floor is not free (%s)", ErrSpeakRefused, state)
+	}
 
 	voice, err := p.cfg.Registry.PickTTS(p.cfg.Language)
 	if err != nil {
@@ -125,18 +146,34 @@ func (p *Pipeline) Speak(req SpeakRequest) error {
 	p.speakSeq++
 	seq := p.speakSeq
 	p.mu.Unlock()
+	turn := TurnID(fmt.Sprintf("%s-s%d", p.cfg.Session, seq))
 
-	generation, err := p.takeFloorToSpeak(seq, req.Interruptible)
+	// The speech's context exists, and is reachable by a barge-in or a
+	// hang-up, from the moment the speech holds the floor.
+	ctx, cancel := context.WithTimeout(p.ctx, p.cfg.TurnTimeout)
+	generation, err := p.takeFloorToSpeak(seq, turn, req.Interruptible, cancel)
 	if err != nil {
+		cancel()
 		return err
 	}
 
-	turn := TurnID(fmt.Sprintf("%s-s%d", p.cfg.Session, seq))
-	p.cfg.FSM.SetTurn(turn)
-
 	started = true
-	go p.speak(req, seq, turn, voice, generation)
+	go p.speak(ctx, cancel, speechRun{req: req, seq: seq, turn: turn, chunks: chunks, generation: generation}, voice)
 	return nil
+}
+
+// clauses cuts the text into the clauses the voice is given.
+func (p *Pipeline) clauses(text string) ([]speech.Chunk, error) {
+	chunker, err := speech.NewChunker(p.cfg.Chunking)
+	if err != nil {
+		return nil, err
+	}
+	chunks := chunker.Push(text)
+	chunks = append(chunks, chunker.Flush()...)
+	if len(chunks) == 0 {
+		return nil, errors.New("the text yields nothing to say")
+	}
+	return chunks, nil
 }
 
 // authoriseSpeech asks governance, as every answer is asked.
@@ -171,10 +208,13 @@ func (p *Pipeline) authoriseSpeech() error {
 	return fmt.Errorf("%w: %w", ErrSpeakRefused, ErrSpeakDenied)
 }
 
-// takeFloorToSpeak moves the session from listening to synthesizing and reads
-// the generation, in one step under the floor lock — as a turn does — and
-// marks the floor unyielding for non-interruptible speech.
-func (p *Pipeline) takeFloorToSpeak(seq uint64, interruptible bool) (uint64, error) {
+// takeFloorToSpeak, in one step under the floor lock: checks the floor is free,
+// names the turn, moves listening -> synthesizing, reads the generation, marks
+// the floor unyielding for non-interruptible speech, and registers the
+// speech's cancel where a barge-in or hang-up will find it.
+func (p *Pipeline) takeFloorToSpeak(
+	seq uint64, turn TurnID, interruptible bool, cancel context.CancelFunc,
+) (uint64, error) {
 	p.floor.Lock()
 	defer p.floor.Unlock()
 
@@ -183,17 +223,21 @@ func (p *Pipeline) takeFloorToSpeak(seq uint64, interruptible bool) (uint64, err
 	if state := p.cfg.FSM.State(); state != StateListening {
 		return 0, fmt.Errorf("%w: the floor is not free (%s)", ErrSpeakRefused, state)
 	}
+	p.cfg.FSM.SetTurn(turn)
 	if err := p.cfg.FSM.To(p.ctx, StateSynthesizing, ReasonOK); err != nil {
-		// A caller's onset won the floor between the check and the move.
 		return 0, fmt.Errorf("%w: %s", ErrSpeakRefused, errText(err))
 	}
 	if !interruptible {
 		p.unyieldingSpeech = seq
 	}
+	p.mu.Lock()
+	p.activeTurnCancel = cancel
+	p.mu.Unlock()
 	return p.generation.Load(), nil
 }
 
-// releaseUnyielding ends a non-interruptible hold, if it is this speech's.
+// releaseUnyielding ends a non-interruptible hold, if it is this speech's. A
+// backstop: endSpeech releases it in the same step that hands the floor back.
 func (p *Pipeline) releaseUnyielding(seq uint64) {
 	p.floor.Lock()
 	defer p.floor.Unlock()
@@ -209,24 +253,24 @@ func (p *Pipeline) unyieldingHeld() bool {
 	return p.unyieldingSpeech != 0
 }
 
+// speechRun is one speech in flight.
+type speechRun struct {
+	req        SpeakRequest
+	seq        uint64
+	turn       TurnID
+	chunks     []speech.Chunk
+	generation uint64
+}
+
 // speak runs one speech to its end, on its own goroutine.
-func (p *Pipeline) speak(req SpeakRequest, seq uint64, turn TurnID, voice speech.TTSProvider, generation uint64) {
+func (p *Pipeline) speak(ctx context.Context, cancel context.CancelFunc, run speechRun, voice speech.TTSProvider) {
 	defer p.wg.Done()
-	// A backstop only: endSpeech releases the hold before it reports.
-	defer p.releaseUnyielding(seq)
-
-	ctx, cancel := context.WithTimeout(p.ctx, p.cfg.TurnTimeout)
 	defer cancel()
-
-	// A barge-in or a hang-up reaches this speech through here, as it reaches
-	// a turn.
-	p.mu.Lock()
-	p.activeTurnCancel = cancel
-	p.mu.Unlock()
+	defer p.releaseUnyielding(run.seq)
 
 	ttsStream, err := voice.OpenTTS(ctx, speech.TTSConfig{
 		Session:  speech.SessionID(p.cfg.Session),
-		Turn:     speech.TurnID(turn),
+		Turn:     speech.TurnID(run.turn),
 		Language: p.cfg.Language,
 		Format:   p.cfg.Format,
 		Prosody:  speech.DefaultProsody(),
@@ -241,13 +285,18 @@ func (p *Pipeline) speak(req SpeakRequest, seq uint64, turn TurnID, voice speech
 			p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
 			end.fault = fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err))
 		}
-		p.endSpeech(req, seq, generation, end, 0)
+		p.endSpeech(run, end, 0)
 		return
 	}
 
-	p.mu.Lock()
-	p.activeTTS = ttsStream
-	p.mu.Unlock()
+	// Registered only if the speech still holds the floor: a barge-in that
+	// landed while the voice was opening must not find this stream where it
+	// would close a newer turn's.
+	if !p.registerSpeechStream(ttsStream, run.generation) {
+		_ = ttsStream.Close() //nolint:errcheck // superseded before it spoke; closing only releases it
+		p.endSpeech(run, answerEnd{outcome: OutcomeInterrupted, reason: ReasonBargeIn}, 0)
+		return
+	}
 
 	audioDone := make(chan struct{})
 	var pumped pumpResult
@@ -255,10 +304,10 @@ func (p *Pipeline) speak(req SpeakRequest, seq uint64, turn TurnID, voice speech
 	go func() {
 		defer p.wg.Done()
 		defer close(audioDone)
-		pumped = p.pumpAudio(ctx, turn, ttsStream, generation)
+		pumped = p.pumpAudio(ctx, run.turn, ttsStream, run.generation)
 	}()
 
-	submitted, refused := p.submitSpeech(req.Text, ttsStream)
+	refused := p.submitSpeech(ctx, run.chunks, ttsStream)
 	_ = ttsStream.CloseSend() //nolint:errcheck // the end of text; how the speech ended is read from its audio
 	<-audioDone
 
@@ -268,47 +317,62 @@ func (p *Pipeline) speak(req SpeakRequest, seq uint64, turn TurnID, voice speech
 	}
 	p.mu.Unlock()
 
-	p.endSpeech(req, seq, generation, speechOutcome(ctx, ttsStream, submitted, refused, pumped), pumped.delivered)
+	p.endSpeech(run, speechOutcome(ctx, ttsStream, refused, pumped), pumped.delivered)
 }
 
-// submitSpeech hands the text to the voice a clause at a time. It returns how
-// many clauses were taken and the first refusal that was not the stream being
-// closed under it.
-func (p *Pipeline) submitSpeech(text string, stream speech.TTSStream) (submitted int, refused error) {
-	chunker, err := speech.NewChunker(p.cfg.Chunking)
-	if err != nil {
-		return 0, err
+// registerSpeechStream makes the speech's synthesis stream the one a barge-in
+// abandons, if the speech still holds the floor.
+func (p *Pipeline) registerSpeechStream(stream speech.TTSStream, generation uint64) bool {
+	p.floor.Lock()
+	defer p.floor.Unlock()
+	if p.generation.Load() != generation {
+		return false
 	}
-	chunks := append(chunker.Push(text), chunker.Flush()...)
+	p.mu.Lock()
+	p.activeTTS = stream
+	p.mu.Unlock()
+	return true
+}
+
+// submitSpeech hands the text to the voice a clause at a time.
+//
+// A CLAUSE IS NEVER DROPPED. The text is fixed, and an announcement with a
+// clause missing is not the announcement; a voice too busy to take a clause is
+// offered it again until it does or the speech ends. It stops at the first
+// refusal that is not backpressure, which it returns, or when the stream is
+// closed under it (a barge-in, the deadline or the call ending).
+func (p *Pipeline) submitSpeech(ctx context.Context, chunks []speech.Chunk, stream speech.TTSStream) error {
 	for _, c := range chunks {
-		err := stream.Synthesize(c)
-		switch {
-		case err == nil:
-			submitted++
-		case errors.Is(err, speech.ErrBackpressure):
+		for {
+			err := stream.Synthesize(c)
+			if err == nil {
+				break
+			}
+			if !errors.Is(err, speech.ErrBackpressure) {
+				if errors.Is(err, speech.ErrSpeechSessionClosed) {
+					return nil
+				}
+				return err
+			}
 			p.m.Backpressure.Inc(string(StageSynthesise))
-			p.m.DroppedChunks.Inc(string(StageSynthesise), ReasonQueueFull)
-		case errors.Is(err, speech.ErrSpeechSessionClosed):
-			// Closed under it: a barge-in, the deadline or the call ending.
-			return submitted, refused
-		default:
-			if refused == nil {
-				refused = err
+			select {
+			case <-ctx.Done():
+				return nil
+			case <-time.After(defaultSpeechBackpressureRetry):
 			}
 		}
 	}
-	return submitted, refused
+	return nil
 }
 
 // speechOutcome decides how a speech ended, short of an interruption or the
-// call ending: the deadline first, then whatever failed, then nothing heard.
-func speechOutcome(
-	ctx context.Context, stream speech.TTSStream, submitted int, refused error, pumped pumpResult,
-) answerEnd {
-	switch {
-	case timedOut(ctx) && pumped.cut:
+// call ending: the deadline first, then whatever failed, then anything the
+// caller did not hear.
+func speechOutcome(ctx context.Context, stream speech.TTSStream, refused error, pumped pumpResult) answerEnd {
+	if timedOut(ctx) {
 		return answerEnd{outcome: OutcomeTimeout, reason: ReasonTurnTimeout}
-	case refused != nil:
+	}
+	if refused != nil {
 		return answerEnd{
 			outcome: OutcomeFailed, reason: faultReason(refused),
 			fault: fmt.Errorf("%w: synthesising: %s", ErrProviderFailed, errText(refused)),
@@ -320,30 +384,29 @@ func speechOutcome(
 			fault: fmt.Errorf("%w: synthesis: %s", ErrProviderFailed, errText(err)),
 		}
 	}
-	if pumped.err != nil {
+	switch {
+	case pumped.err != nil:
 		return answerEnd{outcome: OutcomeFailed, reason: faultReason(pumped.err)}
-	}
-	if pumped.delivered == 0 {
-		if pumped.dropped > 0 {
-			return answerEnd{outcome: OutcomeFailed, reason: ReasonQueueFull}
-		}
+	case pumped.dropped > 0:
+		// Media too far behind took only part of it: not heard in full, and
+		// not the voice's fault.
+		return answerEnd{outcome: OutcomeFailed, reason: ReasonQueueFull}
+	case pumped.delivered == 0:
 		return answerEnd{
 			outcome: OutcomeFailed, reason: ReasonInvalidOutput,
-			fault: fmt.Errorf("%w: the speech produced no audio (%d clauses submitted)", ErrProviderFailed, submitted),
+			fault: fmt.Errorf("%w: the speech produced no audio", ErrProviderFailed),
 		}
 	}
 	return answerEnd{outcome: OutcomeCompleted, reason: ReasonOK}
 }
 
-// endSpeech hands the floor back and reports, once. The non-interruptible hold
-// is released first, so whoever acts on the report finds the floor as it is.
-func (p *Pipeline) endSpeech(req SpeakRequest, seq, generation uint64, end answerEnd, frames uint64) {
-	p.releaseUnyielding(seq)
-	r := SpeakReport{ID: req.ID, FramesSpoken: frames}
-	switch interrupted, err := p.yieldSpeech(generation, end.reason); {
+// endSpeech hands the floor back and reports, once.
+func (p *Pipeline) endSpeech(run speechRun, end answerEnd, frames uint64) {
+	r := SpeakReport{ID: run.req.ID, FramesSpoken: frames}
+	switch interrupted, err := p.yieldSpeech(run, end.reason); {
 	case p.sessionEnding():
 		r.Outcome, r.Reason = OutcomeCancelled, p.sessionEndReason()
-	case interrupted:
+	case interrupted || end.outcome == OutcomeInterrupted:
 		r.Outcome, r.Reason = OutcomeInterrupted, ReasonBargeIn
 	default:
 		// Recorded only now: a fault in speech the caller interrupted, or
@@ -359,14 +422,24 @@ func (p *Pipeline) endSpeech(req SpeakRequest, seq, generation uint64, end answe
 	}
 }
 
-// yieldSpeech returns the floor after a speech, unless an interruption or the
-// call's end already moved the session on.
-func (p *Pipeline) yieldSpeech(generation uint64, reason string) (interrupted bool, err error) {
+// yieldSpeech returns the floor after a speech, in one step under the floor
+// lock: the non-interruptible hold ends, and the session returns to listening
+// — unless an interruption or the call's end already moved it on. One step,
+// so no barge-in can land between the hold ending and the floor returning.
+func (p *Pipeline) yieldSpeech(run speechRun, reason string) (interrupted bool, err error) {
+	p.floor.Lock()
+	defer p.floor.Unlock()
+	if p.unyieldingSpeech == run.seq {
+		p.unyieldingSpeech = 0
+	}
 	if p.sessionEnding() {
 		return false, nil // stop makes the terminal transition
+	}
+	if p.generation.Load() != run.generation {
+		return true, nil
 	}
 	if reason == "" {
 		reason = ReasonOK
 	}
-	return p.yieldFloor(generation, reason)
+	return false, p.cfg.FSM.To(p.ctx, StateListening, reason)
 }
