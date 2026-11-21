@@ -212,6 +212,47 @@ func TestEdges_TheBackstopFinishesAFarewell(t *testing.T) {
 	}
 	// A stale backstop does nothing.
 	c.s.onClosure(c.s.closure.seq + 100)
+	if c.s.phase != phaseEnded || c.s.summary.EndReason != EndInactivity {
+		t.Errorf("a stale backstop changed the ended call: phase %v, reason %q", c.s.phase, c.s.summary.EndReason)
+	}
+}
+
+// An event of a type the actor does not know is a defect: the call ends
+// safely rather than leave a waiter hanging.
+func TestEdges_AnUnknownEventEndsTheCallSafely(t *testing.T) {
+	t.Parallel()
+	c := conversingSession(t)
+	c.s.handle("not an event")
+	if c.s.phase != phaseEnded || c.s.summary.EndReason != EndCrashed {
+		t.Fatalf("phase %v, reason %q, want ended (crashed)", c.s.phase, c.s.summary.EndReason)
+	}
+}
+
+// A failed answer whose leg has already hung up is the hang-up, not a fault.
+func TestEdges_AFailureOnAHungUpLegIsTheHangUp(t *testing.T) {
+	t.Parallel()
+	c := conversingSession(t)
+	c.s.onPlan(utteranceReq("t1"))
+	c.leg.hangUp()
+	c.s.onTurn(voice.TurnReport{Turn: "t1", Outcome: voice.OutcomeFailed, Stage: voice.StageAudioOut, Planned: true})
+	if c.s.summary.Faults != 0 || c.s.summary.EndReason != EndCallEnded || len(c.s.summary.Spoken) != 0 {
+		t.Fatalf("summary %+v, want call_ended, no fault, nothing said", c.s.summary)
+	}
+}
+
+// A negative budget means none: the first failure ends the call.
+func TestEdges_ANegativeFaultBudgetMeansNone(t *testing.T) {
+	t.Parallel()
+	cfg := Config{FaultBudget: -1}
+	applyDefaults(&cfg)
+	if cfg.FaultBudget != 0 {
+		t.Fatalf("FaultBudget -1 became %d, want 0", cfg.FaultBudget)
+	}
+	cfg = Config{}
+	applyDefaults(&cfg)
+	if cfg.FaultBudget != defaultFaultBudget {
+		t.Fatalf("FaultBudget 0 became %d, want the default", cfg.FaultBudget)
+	}
 }
 
 func TestEdges_EndReasons(t *testing.T) {

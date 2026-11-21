@@ -28,8 +28,8 @@ func TestCatalogue_HoldsExactlyTheApprovedWording(t *testing.T) {
 			t.Errorf("%s attempt %d: got %q %q (%v), want %q %q", w.kind, w.attempt, p.ID, p.Text, ok, w.id, w.text)
 		}
 	}
-	if len(approved) != len(want) {
-		t.Errorf("the catalogue holds %d entries; %d were approved", len(approved), len(want))
+	if n := len(approvedEntries()); n != len(want) {
+		t.Errorf("the catalogue holds %d entries; %d were approved", n, len(want))
 	}
 }
 
@@ -40,9 +40,9 @@ func TestCatalogue_HasNoAnnouncement(t *testing.T) {
 	if p, ok := ApprovedCatalogue().Prompt(PromptAnnouncement, 1); ok {
 		t.Fatalf("the approved catalogue holds an announcement (%s): none is approved", p.ID)
 	}
-	for _, p := range approved {
-		if containsFold(p.Text, "record") {
-			t.Errorf("%s mentions recording: nothing records, and that claim is barred", p.ID)
+	for _, e := range approvedEntries() {
+		if containsFold(e.prompt.Text, "record") {
+			t.Errorf("%s mentions recording: nothing records, and that claim is barred", e.prompt.ID)
 		}
 	}
 }

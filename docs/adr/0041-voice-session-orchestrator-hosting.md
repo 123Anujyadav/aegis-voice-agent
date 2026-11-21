@@ -1,11 +1,12 @@
-# ADR-0039 — Hosting the voice session orchestrator, and the in-process voice pipeline
+# ADR-0041 — Hosting the voice session orchestrator, and the in-process voice pipeline
 
 - **Status:** **Proposed** (DRAFT, 2026-11-21). **High-risk:** it amends accepted ADRs (0002, 0004, 0005) and changes where audio and call state live. It has no effect on implementation until the owner accepts it after an independent human review (`docs/adr/README.md`, "High-risk decisions"). The owner approved drafting only: "Do not … treat the hosting ADR as finally accepted until the design is presented."
-- **Number:** 0039. ADR-0038 is used on the backend security branch (`feat/m1-sec-backend`).
+- **Number:** 0041. ADR-0038, 0039 and 0040 are used on the Android security branch (`feat/m1-sec-android`: session-bound revocation, idempotent refresh recovery, account recovery). The highest number on any branch is 0040 (checked 2026-11-21).
 - **Supersedes:** nothing. **Amends, if accepted:**
   - ADR-0002 (service shape) and ADR-0005 (VAD in `media-relay`);
-  - ADR-0004 (where carrier media lands);
-  - the C4 container view (`docs/architecture/c4-container.md`).
+  - ADR-0004 (where the carrier's media WebSocket lands: see §5.4);
+  - the C4 container view (`docs/architecture/c4-container.md`: the AI tier and live state in Redis).
+- **Trust boundary B2** (`trust-boundaries.md:74`) is deliberately **not** changed (§5.4).
 - **Related:**
   - ADR-0011 (latency budget), ADR-0012 (privacy), ADR-0017 (voice service wiring);
   - [`docs/voice/ORCHESTRATOR-HOSTING.md`](../voice/ORCHESTRATOR-HOSTING.md), [`VA-5-SESSION-ORCHESTRATOR-DESIGN.md`](../voice/VA-5-SESSION-ORCHESTRATOR-DESIGN.md), [`CALL-CONTROL-CONTRACT.md`](../voice/CALL-CONTROL-CONTRACT.md).
@@ -18,9 +19,9 @@
 - **Nothing hosts it.** `services/go/session-orchestrator` is an empty scaffold ("No runners exist at Phase 2") on Go 1.23.
 - **The architecture documents predate the Go voice stack:**
   - `c4-container.md:115-120`: "Go for the telephony plane, Python for the AI tier".
-  - The orchestrator calls Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network, and keeps live state in Redis (:56, :89).
+  - The orchestrator calls Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network, and keeps live state in Redis (:52, :92).
   - ADR-0005 (:79-80) puts VAD in `media-relay`.
-  - Carrier media lands in `telephony-gateway` according to `c4-container.md:132-133`, but in `media-relay` according to ADR-0004 (:68-72).
+  - Carrier media lands in `telephony-gateway` according to `c4-container.md:129-130` and trust boundary B2 (`trust-boundaries.md:74`: "CPaaS → `telephony-gateway` … WSS with mutual auth"), but in `media-relay` according to ADR-0004 (:68-72).
 - **The owner prefers `session-orchestrator` as the host** (2026-11-21) and asked for this ADR to settle four questions.
 
 ## 2. Problem statement
@@ -32,7 +33,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 
 ## 3. Constraints
 
-- **Barge-in:** "a single frame interval" from VAD to the output stopping, and no queue between them (ADR-0004:157-159; `voice-pipeline.md:149-150`).
+- **Barge-in:** "a single frame interval" from VAD to the output stopping, and no queue between them (ADR-0004:206, :247; `voice-pipeline.md:151`).
 - **Latency:** p50 ≤ 900 ms and p95 ≤ 1,500 ms end to end; orchestration hop 20/60 ms (ADR-0011:80-105).
 - **Privacy:**
   - audio is never written to disk on the media path (I9, INV-VO-1);
@@ -70,10 +71,12 @@ Where does a call's orchestration run, and where do its audio processing, speech
    - A process that dies ends its calls: no cross-process recovery, by design.
    - This keeps the caller's words in one process for the call's life (ADR-0012, VA-5 owner decision), at the cost of failover (§7).
    - Session affinity is therefore mandatory: the media for a call must reach the process that holds its actor.
-4. **Carrier media ingress: `media-relay` (ADR-0004), not `telephony-gateway`.**
-   - `telephony-gateway` keeps signalling (SIP, trunks, call admission, the single-active fence).
-   - `media-relay` terminates the carrier media stream and feeds the orchestrator over the internal call-control stream (`CALL-CONTROL-CONTRACT.md` §4).
-   - The `c4-container.md:132-133` statement is corrected to match.
+4. **Carrier media enters at `telephony-gateway`, and is relayed internally to `media-relay`.**
+   - Trust boundary B2 is kept exactly as it is: one public media ingress, at `telephony-gateway`, with SIP diversion-header validation, mutually authenticated WSS, per-DID and per-source rate limits, and admission control.
+   - `telephony-gateway` forwards the admitted call's media over the private network to `media-relay`.
+   - `media-relay` does jitter buffering and transcoding, and feeds the orchestrator over the internal call-control stream (`CALL-CONTROL-CONTRACT.md` §4).
+   - **Of the two contradicting texts, ADR-0004's "the provider opens a WebSocket to `media-relay`" is the one amended,** because the alternative moves a security trust boundary. The internal forward costs one private-network hop inside ADR-0011's carrier-to-gateway budget (hops 2 and 10: 25 ms p50, 60 ms p95).
+   - Moving the public ingress to `media-relay` was considered and rejected (§8).
 
 ## 6. Why this option was selected
 
@@ -97,6 +100,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 - **C:** reverses ADR-0017 §8.
 - **D:** no gain.
 - **E:** merges two responsibilities ADR-0004 separates.
+- **Carrier media straight into `media-relay`** (ADR-0004 as written): it would move trust boundary B2, a second public ingress with its own diversion validation and rate limits, for a saving of one internal hop. Rejected as the larger security change.
 
 ## 9. Operational impact
 
@@ -111,7 +115,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 
 ## 10. Security impact
 
-- **Internal only:** the only public ingress is `edge-api` plus the CPaaS media exception, which lands in `media-relay`.
+- **Internal only:** the only public ingress is `edge-api` plus the CPaaS media exception, which still lands in `telephony-gateway` (B2 unchanged).
 - **mTLS and IRSA** on the call-control stream (`trust-boundaries.md:76`). No service mesh has been chosen; that remains open.
 - **No authentication middleware exists** (`middleware.go:1-4`). The service exposes no external API.
 - **No content leaves the process:** no logs, events or stores carry words or audio (I7, I9, `voicesession` design).
@@ -139,7 +143,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 None from production: nothing is deployed.
 
 On acceptance, these steps follow, each separately approved:
-1. Correct the C4 view and the ADR-0004 and ADR-0005 text by amendment records.
+1. Correct the C4 view (AI tier, Redis) and the ADR-0004 (media path) and ADR-0005 (VAD) text by amendment records. B2 needs no change.
 2. Upgrade the service to Go 1.25 and add a `Runner` with a fake `CallLeg`.
 3. Move the call-control contract into `contracts/proto`, with code generation.
 4. Build a `media-relay` adapter when telephony is authorised (P1-38, X4 and the carrier choice are blocked).
@@ -150,6 +154,7 @@ On acceptance, these steps follow, each separately approved:
 |---|---|
 | A process crash drops live calls | Draining, PDBs, per-pod session limits; acceptable for screening |
 | Session affinity is mis-routed | The call-control stream is per call and opened by `media-relay` to one pod, which holds it for the call's life |
+| The internal media forward adds latency | Measured as part of hops 2 and 10; the trigger in §16 applies |
 | Heavier pods | HPA on sessions; local models only with approval |
 | Architecture drift between docs | This ADR corrects C4, ADR-0004 and ADR-0005 together |
 

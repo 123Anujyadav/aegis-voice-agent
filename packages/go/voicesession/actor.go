@@ -39,6 +39,11 @@ func (s *Session) handle(ev event) {
 		s.onSilence(e.seq)
 	case evClosure:
 		s.onClosure(e.seq)
+	default:
+		// A mistyped send would otherwise be dropped silently, and whatever
+		// waited on it would hang until a timeout. It is a defect: end the
+		// call safely.
+		s.finish(EndCrashed)
 	}
 }
 
@@ -245,6 +250,9 @@ func (s *Session) onTurn(r voice.TurnReport) {
 	if r.Outcome == voice.OutcomeCancelled {
 		return
 	}
+	if s.endedUnderTurn(r) {
+		return
+	}
 	if t := s.terminal; t != nil && r.Turn == t.turn {
 		s.terminal = nil
 		s.beginEnding(t.reason, PromptGoodbye)
@@ -264,10 +272,7 @@ func (s *Session) onTurn(r voice.TurnReport) {
 	case voice.OutcomeCompleted:
 		s.onCompleted(o, r.Reason)
 	case voice.OutcomeTimeout:
-		// G3, owner-approved: a timed-out answer closes like any other; the
-		// engine's timeout is kept for call inactivity.
-		s.closeTurn(false)
-		s.apologise()
+		s.timedOut()
 	case voice.OutcomeDenied:
 		s.closeTurn(false)
 	case voice.OutcomeFailed:
@@ -278,13 +283,36 @@ func (s *Session) onTurn(r voice.TurnReport) {
 	}
 }
 
+// endedUnderTurn ends the call when a turn failed because the leg had already
+// ended: its media refused the answer before the hang-up reached the mailbox
+// (C9 is best-effort). That is the hang-up, not a provider fault, and nothing
+// is said to a dead leg.
+func (s *Session) endedUnderTurn(r voice.TurnReport) bool {
+	if (r.Outcome != voice.OutcomeFailed && r.Outcome != voice.OutcomeTimeout) || !s.legGone() {
+		return false
+	}
+	s.finish(EndCallEnded)
+	return true
+}
+
+// timedOut closes a timed-out answer. G3, owner-approved: it closes like any
+// other, and the engine's timeout is kept for call inactivity. It failed the
+// caller, so it counts against the budget.
+func (s *Session) timedOut() {
+	s.summary.Timeouts++
+	s.closeTurn(false)
+	if s.phase == phaseConversing {
+		s.chargeFault()
+	}
+}
+
 // unplannedFailure accounts for a turn that failed before the engine planned.
 func (s *Session) unplannedFailure(stage voice.PipelineStage) {
 	if stage == voice.StagePlan {
-		// The caller was heard but the plan never came (a plan timeout): an
-		// apology, if approved, rather than silence.
+		// The caller was heard but the plan never came (a plan timeout): it
+		// failed the caller, so it counts against the budget.
 		s.summary.LostTurns++
-		s.apologise()
+		s.chargeFault()
 		return
 	}
 	s.summary.RecognitionFaults++
@@ -352,14 +380,35 @@ func (s *Session) recoverTurn() {
 		s.beginEnding(EndEscalated, "")
 		return
 	}
-	if s.summary.Faults > s.cfg.FaultBudget {
-		s.beginEnding(EndFaultBudget, PromptFaultEnd)
+	if s.chargeFault() {
 		return
 	}
 	s.snapshot()
 	s.releaseHeld()
-	s.apologise()
 	s.armSilence()
+}
+
+// chargeFault counts a turn that failed the caller against the fault budget.
+// Within it, the caller hears the apology; beyond it, the call ends with the
+// fault-end prompt. It reports whether the call is ending.
+func (s *Session) chargeFault() bool {
+	s.charged++
+	if s.charged > s.cfg.FaultBudget {
+		s.beginEnding(EndFaultBudget, PromptFaultEnd)
+		return true
+	}
+	s.apologise()
+	return false
+}
+
+// legGone reports whether the far end has hung up.
+func (s *Session) legGone() bool {
+	select {
+	case <-s.cfg.Leg.HungUp():
+		return true
+	default:
+		return false
+	}
 }
 
 // bargeIn is R4: the caller talked over an engine-planned turn.

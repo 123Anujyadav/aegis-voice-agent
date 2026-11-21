@@ -31,13 +31,13 @@ type CallLeg interface {
 | C6 | The adapter **never blocks** delivering caller audio. If the session is behind, it drops and counts | A stalled consumer must not back up into the carrier |
 | C7 | `Output().Deliver(ctx, f)` **honours `ctx`** (returns at once if it is done); returns `voice.ErrBackpressure` when behind; and **refuses every frame once the leg has ended** | The stale-audio guard depends on `ctx`; no audio may reach a caller after the call ended |
 | C8 | `Release` is **idempotent**. It ends the media both ways (C4, C7). It need not close `HungUp`, since this side hung up | The session calls it exactly once at the end, but it must be safe to repeat |
-| C9 | **Hang-up ordering:** when the far end hangs up, the adapter closes `HungUp` **before** it fails `Deliver` for that reason. The session then disconnects the pipeline first | Otherwise the last turn is reported as a delivery failure, not a hang-up (G10 limitation) |
+| C9 | **Hang-up ordering:** when the far end hangs up, the adapter closes `HungUp` **before** it fails `Deliver` for that reason | Best-effort only: the hang-up and the failed delivery reach the session by different paths. So the session also checks: a failed or timed-out turn on a leg whose `HungUp` is closed is treated as the hang-up, never as a fault (`actor.go`, `legGone`) |
 | C10 | **No recording.** The adapter never writes audio to disk or any store (I9, INV-VO-1) and never logs audio or words | Nothing records (`ANNOUNCEMENT-DECISION.md` §1); ANN-R is barred |
 
 ## 3. What the orchestrator promises in return
 
 - It reads `Frames` continuously until the channel closes or the call ends.
-- It calls `Release` once at the end, **after** stopping the pipeline (so no frame is offered to a leg that is already released).
+- It calls `Release` once at the end, after asking the pipeline to stop. The pipeline's stop does not wait for its goroutines, so a frame in flight may still be offered after `Release`; C7 (refuse after the end, honour `ctx`) is what keeps it from the caller.
 - It never delivers audio before `Answered`.
 - It treats `HungUp` as the end of the call, at any point.
 

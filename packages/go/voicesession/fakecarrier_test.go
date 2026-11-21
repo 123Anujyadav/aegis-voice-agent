@@ -62,14 +62,16 @@ func (c *fakeCarrier) Release() error {
 
 // ---- the carrier side the test drives --------------------------------------
 
-// answer connects the caller (C1).
+// answer connects the caller (C1). A leg that has already ended is never
+// answered: Answered closes only when media can flow.
 func (c *fakeCarrier) answer() {
 	c.answerOnce.Do(func() {
 		c.mu.Lock()
-		if !c.ended {
-			c.live = true
+		defer c.mu.Unlock()
+		if c.ended {
+			return
 		}
-		c.mu.Unlock()
+		c.live = true
 		close(c.answered)
 	})
 }
@@ -121,9 +123,10 @@ func (c *fakeCarrier) isEnded() bool {
 
 // carrierEar is the caller's side of the agent's audio.
 type carrierEar struct {
-	leg      *fakeCarrier
-	heard    atomic.Int64
-	afterEnd atomic.Int64 // offered after the leg ended: refused (C7)
+	leg          *fakeCarrier
+	heard        atomic.Int64
+	afterEnd     atomic.Int64 // offered after the leg ended: refused (C7)
+	beforeAnswer atomic.Int64 // offered before answer: the orchestrator promised none
 }
 
 func (e *carrierEar) Deliver(ctx context.Context, _ media.Frame) error {
@@ -132,6 +135,12 @@ func (e *carrierEar) Deliver(ctx context.Context, _ media.Frame) error {
 	}
 	if e.leg.isEnded() {
 		e.afterEnd.Add(1)
+		return errLegEnded
+	}
+	select {
+	case <-e.leg.answered:
+	default:
+		e.beforeAnswer.Add(1)
 		return errLegEnded
 	}
 	e.heard.Add(1)

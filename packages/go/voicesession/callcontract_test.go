@@ -10,9 +10,10 @@ import (
 	"github.com/callscreen/callscreen-platform/packages/go/voice"
 )
 
-// The call-control contract (docs/voice/CALL-CONTROL-CONTRACT.md), as a test
-// any CallLeg adapter must pass. Run here against the fake carrier; a real
-// adapter, when one is authorised, runs the same checks.
+// The call-control contract (docs/voice/CALL-CONTROL-CONTRACT.md), checked
+// against the fake carrier. The checks drive the fake's own carrier-side hooks
+// (answer, hangUp, send); a real adapter, when one is authorised, needs the
+// same checks driven through its own test seams.
 
 func closed(ch <-chan struct{}) bool {
 	select {
@@ -104,6 +105,9 @@ func TestCallContract_HangUpBeforeAnswer(t *testing.T) { // C2
 		t.Fatal("hang-up before answer must close HungUp only")
 	}
 	c.answer()
+	if closed(c.Answered()) {
+		t.Error("Answered closed on a leg that had already ended (C1: only when media can flow)")
+	}
 	if got := c.send(1); got != 0 {
 		t.Error("audio flowed on a leg answered after it hung up")
 	}

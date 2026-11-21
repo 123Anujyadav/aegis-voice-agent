@@ -68,7 +68,7 @@
 | ID | `PromptKind` | Use | Proposed English wording | Trigger | Action | Interruptible |
 |---|---|---|---|---|---|---|
 | **AP-1** | `apology` | Optional | "Sorry, I had a problem there. Could you say that again?" | A planned turn `failed` (after R7 + `Recover()`) or `timeout` (after R3); or a lost turn (the plan timed out) | Spoken after the engine is back to listening | Yes |
-| **AP-END** | `fault_end` | Optional | "Sorry, I'm not able to continue this call right now. Please try again later. Goodbye." | The fault budget is spent (default: more than 2 failed planned turns) | Spoken, then the call ends (`fault_budget`) | No |
+| **AP-END** | `fault_end` | Optional | "Sorry, I'm not able to continue this call right now. Please try again later. Goodbye." | The fault budget is spent: more than 2 turns that failed the caller (a failed planned turn, a timed-out answer, or an utterance whose plan never came; counted together since the VA-6 review) | Spoken, then the call ends (`fault_budget`) | No |
 
 **Notes:**
 - A recogniser failure before planning gets no apology: the caller is simply heard on their next attempt.

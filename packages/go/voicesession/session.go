@@ -43,8 +43,9 @@ type SilencePolicy struct {
 	// to the caller, including after every reprompt has been said. With the
 	// defaults (6 s, 2 reprompts) a caller who never speaks hears SIL-1
 	// after 6 s, SIL-2 6 s after SIL-1 ends, and SIL-END 6 s after SIL-2
-	// ends: three intervals of silence, plus the time the prompts take. Any
-	// caller speech resets the count.
+	// ends: three intervals of silence, plus the time the prompts take. The
+	// count resets when an utterance reaches the engine; noise and failed
+	// recognition do not reset it.
 	Window time.Duration
 
 	// Reprompts is how many silent windows get a silence prompt; the window
@@ -87,10 +88,12 @@ type Config struct {
 	// timeout plus a grace period.
 	ClosureTimeout time.Duration
 
-	// FaultBudget is how many failed planned turns a call survives: each is
-	// recovered (EventFault, then Recover()) and apologised for; the next one
-	// beyond the budget ends the call with the fault-end prompt. With the
-	// default of 2, the third failure ends the call.
+	// FaultBudget is how many turns that failed the caller a call survives:
+	// a failed planned turn (recovered with EventFault, then Recover()), a
+	// timed-out answer, or an utterance whose plan never came. Each within
+	// the budget is apologised for; the next one ends the call with the
+	// fault-end prompt. With the default of 2, the third ends the call. Zero
+	// means the default; a negative value means none, so the first ends it.
 	FaultBudget int
 
 	// MailboxSize bounds the session's single event queue.
@@ -119,6 +122,7 @@ type Summary struct {
 	Answered          int // turns closed after a spoken answer
 	BargeIns          int // engine-planned turns the caller talked over
 	Faults            int // failed planned turns, each recovered or ending the call
+	Timeouts          int // answers the turn timeout cut short
 	RecognitionFaults int // failed turns before planning
 	LostTurns         int // utterances whose plan never came (plan timeout)
 	Prompts           int // speeches the session started itself
@@ -174,6 +178,7 @@ type Session struct {
 	window   *window
 	silence  timerSlot
 	silences int
+	charged  int // turns that failed the caller, against FaultBudget
 	closure  timerSlot
 	summary  Summary
 }
@@ -285,8 +290,11 @@ func applyDefaults(cfg *Config) {
 	if cfg.ClosureTimeout <= 0 {
 		cfg.ClosureTimeout = cfg.Pipeline.TurnTimeout + defaultClosureGrace
 	}
-	if cfg.FaultBudget <= 0 {
+	switch {
+	case cfg.FaultBudget == 0:
 		cfg.FaultBudget = defaultFaultBudget
+	case cfg.FaultBudget < 0:
+		cfg.FaultBudget = 0
 	}
 	if cfg.MailboxSize <= 0 {
 		cfg.MailboxSize = defaultMailboxSize

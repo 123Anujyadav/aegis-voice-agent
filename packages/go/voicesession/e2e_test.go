@@ -95,8 +95,8 @@ func afterTheCall(t *testing.T, c *call) {
 	if got := c.s.historyMessages(); got != nil {
 		t.Errorf("the call's context outlived it: %d messages", len(got))
 	}
-	if n := c.carrier.out.afterEnd.Load(); n != 0 {
-		t.Logf("%d frames offered after the leg ended were refused (C7)", n)
+	if n := c.carrier.out.beforeAnswer.Load(); n != 0 {
+		t.Errorf("%d frames of agent audio were offered before the call was answered", n)
 	}
 }
 
@@ -235,9 +235,10 @@ func TestE2E_TheCallerInterruptsAnAnswer(t *testing.T) {
 	c.settled(t)
 	c.carrier.hangUp()
 	sum := c.ended(t)
-	if sum.BargeIns != 1 || sum.Answered != 1 {
-		t.Errorf("summary %+v, want one barge-in and the interruption answered", sum)
+	if sum.BargeIns != 1 || sum.Answered != 1 || sum.Faults != 0 {
+		t.Errorf("summary %+v, want one barge-in, the interruption answered, no fault", sum)
 	}
+	wantSpoken(t, sum.Spoken, testAnnouncementID, "OPEN-1.v1")
 	afterTheCall(t, c)
 }
 
@@ -258,9 +259,10 @@ func TestE2E_CancellationMidAnswer(t *testing.T) {
 	waitFor(t, "the answer to be playing", func() bool { return c.carrier.out.heard.Load() > before })
 	cancel()
 	sum := c.ended(t)
-	if sum.EndReason != EndCancelled {
-		t.Errorf("summary %+v, want cancelled", sum)
+	if sum.EndReason != EndCancelled || sum.Faults != 0 {
+		t.Errorf("summary %+v, want cancelled with no fault", sum)
 	}
+	wantSpoken(t, sum.Spoken, testAnnouncementID, "OPEN-1.v1")
 	afterTheCall(t, c)
 	if err := c.s.Pipeline().Err(); err != nil {
 		t.Errorf("cancellation recorded a fault: %v", err)
@@ -275,14 +277,35 @@ func TestE2E_TheCallerHangsUpMidAnswer(t *testing.T) {
 	waitFor(t, "the answer to be playing", func() bool { return c.carrier.out.heard.Load() > before })
 	c.carrier.hangUp()
 	sum := c.ended(t)
-	if sum.EndReason != EndCallEnded {
-		t.Errorf("summary %+v, want call_ended", sum)
+	// The hang-up is the end of the call: not a fault, and no apology said
+	// to a dead leg, even if the answer's delivery failed first.
+	if sum.EndReason != EndCallEnded || sum.Faults != 0 {
+		t.Errorf("summary %+v, want call_ended with no fault", sum)
 	}
+	wantSpoken(t, sum.Spoken, testAnnouncementID, "OPEN-1.v1")
 	afterTheCall(t, c)
-	// Once the leg ended, nothing more was heard: every later frame was refused.
-	heard := c.carrier.out.heard.Load()
-	time.Sleep(100 * time.Millisecond)
-	if c.carrier.out.heard.Load() != heard {
-		t.Error("audio reached the caller after the call ended")
+}
+
+// A provider that keeps timing out uses up the fault budget too: two
+// apologies, then AP-END, never an endless string of apologies.
+func TestE2E_RepeatedTimeoutsEndWithAPEND(t *testing.T) {
+	t.Parallel()
+	// Streams: 0 ann, 1 OPEN-1, 2 hang, 3 AP-1, 4 hang, 5 AP-1, 6 hang.
+	c := e2eCall(t, callOpts{
+		ttsFaults: map[int]string{2: "hang", 4: "hang", 6: "hang"}, turnTimeout: 300 * time.Millisecond,
+	})
+	for i := 0; i < 3; i++ {
+		c.callerSays(t)
+		waitFor(t, "the answer to be asked for", func() bool { return len(c.gen.asked()) == i+1 })
+		if i < 2 {
+			waitFor(t, "the apology", func() bool { return c.tts.openedCount() >= 4+2*i })
+			c.settled(t)
+		}
 	}
+	sum := c.ended(t)
+	if sum.EndReason != EndFaultBudget || sum.Timeouts != 3 {
+		t.Fatalf("summary %+v, want fault_budget after three timeouts", sum)
+	}
+	wantSpoken(t, sum.Spoken, testAnnouncementID, "OPEN-1.v1", "AP-1.v1", "AP-1.v1", "AP-END.v1")
+	afterTheCall(t, c)
 }
