@@ -45,6 +45,13 @@ func (tr *turnTrack) transcribed() {
 	}
 }
 
+// transcriptCut records that the caller's words were cut to their bound.
+func (tr *turnTrack) transcriptCut(cut bool) {
+	if tr != nil && cut {
+		tr.report.TranscriptCut = true
+	}
+}
+
 // planned records the engine's plan.
 func (tr *turnTrack) planned(action conversation.Action) {
 	if tr != nil {

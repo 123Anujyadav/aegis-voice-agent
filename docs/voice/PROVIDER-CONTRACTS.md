@@ -38,7 +38,8 @@
 
 **What the pipeline does with recognition (tested in `voice`):**
 - **Final transcript:** only the last final is used.
-- **Bounds:** the transcript is bounded to `MaxTranscriptChars`. A longer one is cut on a character boundary and marked `Truncated` to the engine.
+- **Bounds:** the transcript is bounded to `MaxTranscriptChars`. A longer one is cut on a character boundary and recorded on the turn report (`TranscriptCut`).
+  - It is **not** marked `Truncated` to the engine. That flag means the caller was cut off mid-thought, and the engine answers it by asking them to repeat (found by the VA-7 end-to-end test).
 - **Control characters:** removed before the engine or the model sees the text.
 - **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
 - **A recogniser that reports a failure:** a failed turn, not silence (G10).

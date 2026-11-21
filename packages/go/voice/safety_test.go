@@ -66,7 +66,7 @@ func hasControl(s string) bool {
 
 // ---- caller text ----------------------------------------------------------------
 
-func TestSafety_ALongTranscriptIsBoundedAndMarked(t *testing.T) {
+func TestSafety_ALongTranscriptIsBoundedNotMarkedTruncated(t *testing.T) {
 	t.Parallel()
 	r := newSafetyRig(t, harnessOpts{segments: finalSaying(strings.Repeat("placeholder ", 40))},
 		func(c *PipelineConfig) { c.MaxTranscriptChars = 50 })
@@ -75,8 +75,13 @@ func TestSafety_ALongTranscriptIsBoundedAndMarked(t *testing.T) {
 	r.planner.mu.Lock()
 	u := r.planner.events[0].Utterance
 	r.planner.mu.Unlock()
-	if len(u.Text) > 50 || !u.Truncated {
-		t.Errorf("the engine got %d characters (truncated=%v), want at most 50, marked truncated", len(u.Text), u.Truncated)
+	if len(u.Text) > 50 {
+		t.Errorf("the engine got %d characters, want at most 50", len(u.Text))
+	}
+	// A size bound is not a caller cut off mid-thought: marking it Truncated
+	// would make the engine ask a caller to repeat a complete question.
+	if u.Truncated {
+		t.Error("a size-bounded utterance was marked Truncated")
 	}
 	msgs := r.gen.last(t).Messages
 	if got := msgs[len(msgs)-1].Content; len(got) > 50 {

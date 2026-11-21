@@ -238,8 +238,10 @@ type PipelineConfig struct {
 	History func() []rt.Message
 
 	// MaxTranscriptChars bounds the caller's words given to the engine and
-	// the model; longer is cut on a character boundary and marked Truncated.
-	// Zero means unbounded.
+	// the model; longer is cut on a character boundary. The cut is recorded on
+	// the TurnReport (TranscriptCut), NOT as the utterance's Truncated flag,
+	// which tells the engine the caller was cut off mid-thought and makes it
+	// ask them to repeat. Zero means unbounded.
 	MaxTranscriptChars int
 
 	// MaxResponseChars bounds what is spoken of one answer; at the bound the
@@ -326,6 +328,11 @@ type TurnReport struct {
 	// FramesSpoken is how many audio frames the media sink accepted for the
 	// turn.
 	FramesSpoken uint64
+
+	// TranscriptCut reports that the caller's words exceeded
+	// MaxTranscriptChars and were cut before the engine and the model saw
+	// them (VA-7).
+	TranscriptCut bool
 }
 
 func (c *PipelineConfig) validate() []string {
@@ -1200,12 +1207,13 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	p.mu.Unlock()
 
 	// ---- the dialogue decision, which is not ours to make -----------------
-	said, truncated := p.boundTranscript(final.Text)
+	said, wasCut := p.boundTranscript(final.Text)
+	tr.transcriptCut(wasCut)
 	plan, err := p.cfg.Planner.Handle(conversation.Event{
 		Kind: conversation.EventUtterance,
 		// The recogniser's confidence travels with the words (G1,
 		// confidence.go): without it the engine took every utterance for noise.
-		Utterance: conversation.Utterance{Text: said, Truncated: truncated, ASRConfidence: asrConfidence(final.Confidence)},
+		Utterance: conversation.Utterance{Text: said, ASRConfidence: asrConfidence(final.Confidence)},
 		Party:     conversation.PartyCaller,
 	})
 	if err != nil {

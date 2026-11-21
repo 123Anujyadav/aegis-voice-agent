@@ -20,7 +20,9 @@ import (
 //
 //   - neither reaches the engine, the model or the voice with control
 //     characters in it;
-//   - each is bounded (MaxTranscriptChars, MaxResponseChars);
+//   - each is bounded (MaxTranscriptChars, MaxResponseChars). A cut transcript
+//     is NOT marked Truncated: to the engine that means the caller was cut off
+//     mid-thought, and it would ask them to repeat a complete question;
 //   - the caller's words reach the model only as a user message, never as the
 //     system instruction;
 //   - the model's words are only ever spoken: never parsed, never turned into
