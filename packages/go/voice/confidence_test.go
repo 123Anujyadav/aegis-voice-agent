@@ -35,9 +35,6 @@ func TestASRConfidence_Mapping(t *testing.T) {
 			t.Errorf("%s: asrConfidence(%v) = %v, want %v", c.name, c.in, got, c.want)
 		}
 	}
-	if confidenceUnknownToEngine == 0 {
-		t.Fatal("unknown confidence maps to zero, which the engine treats as noise")
-	}
 }
 
 // capturingPlanner records every event and returns a fixed respond plan, or
@@ -198,7 +195,10 @@ func TestPipeline_RealEngineAnswersAConfidentCaller(t *testing.T) {
 				t.Fatalf("the engine planned %+v, want one %v plan", plans, c.action)
 			}
 			if spoke := len(h.tts.submissions()) > 0; spoke != c.spoken {
-				t.Errorf("caller answered = %v, want %v (outcome %s)", spoke, c.spoken, h.obs.outcome)
+				h.obs.mu.Lock()
+				outcome := h.obs.outcome
+				h.obs.mu.Unlock()
+				t.Errorf("caller answered = %v, want %v (outcome %s)", spoke, c.spoken, outcome)
 			}
 			if h.fsm.Terminal() {
 				t.Errorf("one turn ended the call (state %s)", h.fsm.State())

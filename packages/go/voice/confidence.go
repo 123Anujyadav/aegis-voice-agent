@@ -28,13 +28,27 @@ import (
 //     the engine's contract intends.
 //   - ConfidenceUnknown becomes confidenceUnknownToEngine (1.0): the engine's
 //     noise gate is NOT applied, because it is a judgement about evidence the
-//     recogniser did not give. It is not a claim that the words are right: the
-//     utterance still goes through classification, whose own accept, reject
-//     and ambiguity thresholds decide what happens. Speech was established
-//     upstream: a turn opens only after audio intelligence confirmed an onset
-//     and an endpoint. Both local recognisers (whispercli, whispercpp) always
-//     report ConfidenceUnknown, so mapping it to noise would mean they could
-//     never produce an answer.
+//     recogniser did not give. It is not a claim that the words are right.
+//     Both local recognisers (whispercli, whispercpp) always report
+//     ConfidenceUnknown, so mapping it to noise would mean they could never
+//     produce an answer.
+//
+// WHAT STILL STANDS BETWEEN AN UNKNOWN-CONFIDENCE UTTERANCE AND A RESPONSE, AND
+// WHAT DOES NOT (independent review of G1). Usually classification decides,
+// with its accept, reject and ambiguity thresholds. Two engine paths have no
+// threshold and are therefore no longer filtered by the noise gate for
+// unknown confidence:
+//   - the fallback intent: when the classifier recognises nothing, the
+//     default configuration accepts IntentFallback and the planner responds;
+//   - a yes/no expectation: any utterance containing a yes/no word is taken
+//     as an answer at full confidence.
+// And a turn is not proof of clear speech: audio intelligence can force an
+// endpoint at its maximum turn length on a noisy line, and a recogniser can
+// hallucinate a short word from noise. Before G1 nothing was answered at all;
+// the residual risk (a confirmation or a fallback reply from noise) is
+// recorded for the owner. Mitigations not taken here: passing Truncated for a
+// forced endpoint, or deriving a confidence from the recogniser's own
+// no-speech or log-probability output.
 //   - A value outside the contract (outside 0..1 and not ConfidenceUnknown, or
 //     NaN) becomes 0: an unusable report is not evidence of clear speech, and
 //     the engine treats the utterance as noise and asks again.
