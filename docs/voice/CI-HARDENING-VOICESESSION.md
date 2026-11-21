@@ -1,6 +1,6 @@
 # CI: adding `packages/go/voicesession` to hardening's `AI_MODULES`
 
-- **Status:** PROPOSAL for owner approval, 2026-11-21. **Not applied.** The change is the patch [`ci-hardening-voicesession.patch`](ci-hardening-voicesession.patch). It applies cleanly (`git apply --check`) to `feat/p3-va-callflow-harness` at `0a513fe`.
+- **Status:** **DECIDED** (owner, 2026-11-21: "Approve the proposed CI hardening patch"). Applied as one local commit on `feat/p3-va-callflow-harness`. The patch file [`ci-hardening-voicesession.patch`](ci-hardening-voicesession.patch) is kept as the record of exactly what was proposed and approved.
 - **Precedent:** Phase 14 T13 (`docs/phase14/FINAL_REPORT.md` §6; ADR-0017 "Consequences"). Adding an entry to `AI_MODULES` is "a new CI decision": assess it, and stop for approval rather than edit CI. This document is that assessment.
 
 ## 1. What happened
@@ -64,4 +64,4 @@ The patch changes two files:
 
 ## 6. Decision requested
 
-Approve option A. On approval it is applied as one local commit: the patch, plus this record moved from PROPOSAL to DECIDED. Pushing it to CI remains a separate approval.
+Option A was approved and applied: the patch, plus this record moved to DECIDED. All six CI wiring tests pass with it. Pushing it to CI remains a separate approval.
