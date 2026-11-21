@@ -442,6 +442,15 @@ type Pipeline struct {
 	// turn the end cuts short reports it (G10).
 	endReason string
 
+	// speakSeq numbers speeches the agent starts itself (VA-5a).
+	speakSeq uint64
+
+	// unyieldingSpeech is the number of the non-interruptible speech holding
+	// the floor, or zero. Per speech, not per generation: consecutive speeches
+	// share a generation, and one's release must never clear the next one's
+	// hold. Guarded by floor, not mu: the barge-in path reads it under floor.
+	unyieldingSpeech uint64
+
 	// The live turn's cancellable parts, so a barge-in can abandon them.
 	// Held here rather than passed around because the interruption arrives on
 	// the ingest goroutine, which has no other way to reach them.
@@ -629,13 +638,14 @@ func (p *Pipeline) Fail(reason string, cause error) error {
 func (p *Pipeline) stop(end SessionState, reason string) error {
 	var err error
 	p.stopOnce.Do(func() {
-		p.mu.Lock()
-		p.endReason = reason
-		p.mu.Unlock()
-
 		// Before the bump, so a turn goroutine that sees the generation move
 		// knows the call is ending and does not report it as an interruption.
+		// Under mu, so Speak either registers its goroutine before this or
+		// sees the call ending.
+		p.mu.Lock()
+		p.endReason = reason
 		p.ending.Store(true)
+		p.mu.Unlock()
 
 		// The generation bump comes FIRST. Everything already synthesised for
 		// the current turn becomes stale at this instant, so a frame in flight

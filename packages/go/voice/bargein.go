@@ -74,6 +74,10 @@ type interruptController struct {
 	// state said the agent did not hold the floor.
 	refusedByFloor atomic.Uint64
 
+	// refusedUnyielding counts detections refused while non-interruptible
+	// speech held the floor.
+	refusedUnyielding atomic.Uint64
+
 	// speechRefusals counts times Phase 11C declined an interruption this layer
 	// went on to perform anyway. A non-zero value is the two layers disagreeing
 	// about who holds the floor, which is worth seeing and is not an error.
@@ -150,6 +154,14 @@ func (c *interruptController) take(ctx context.Context, reason string) error {
 			"no speech to interrupt", ErrInvalidTransition, state)
 	}
 
+	// NON-INTERRUPTIBLE SPEECH (VA-5a). The announcement that is the caller's
+	// lawful basis must be heard in full (INV-CV-2, I1). Refused before the
+	// generation moves, so nothing of the speech is withheld.
+	if p.unyieldingSpeech != 0 {
+		c.refusedUnyielding.Add(1)
+		return ErrNotInterruptible
+	}
+
 	// FIRST, before anything that can block. See the file comment.
 	p.generation.Add(1)
 
@@ -196,6 +208,10 @@ func (c *interruptController) SpeechRefusals() uint64 { return c.speechRefusals.
 
 // RefusedByFloor returns detections refused because the agent was not speaking.
 func (c *interruptController) RefusedByFloor() uint64 { return c.refusedByFloor.Load() }
+
+// RefusedUnyielding returns detections refused because the agent's speech was
+// not interruptible.
+func (c *interruptController) RefusedUnyielding() uint64 { return c.refusedUnyielding.Load() }
 
 // ---------------------------------------------------------------------------
 

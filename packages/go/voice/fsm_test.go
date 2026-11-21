@@ -74,7 +74,7 @@ func TestFSM_TableIsExhaustivelyCorrect(t *testing.T) {
 	// consulted the table would pass for any table.
 	expected := map[SessionState]map[SessionState]bool{
 		StateCreated:          {StateListening: true},
-		StateListening:        {StateSpeakingDetected: true},
+		StateListening:        {StateSpeakingDetected: true, StateSynthesizing: true},
 		StateSpeakingDetected: {StateTranscribing: true, StateListening: true},
 		StateTranscribing:     {StateThinking: true, StateListening: true},
 		StateThinking:         {StateSynthesizing: true, StateListening: true},
