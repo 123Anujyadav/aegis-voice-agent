@@ -436,6 +436,9 @@ func TestCallFlow_BargeInHandsTheFloorBackToTheCaller(t *testing.T) {
 	if !historyHas(c.fsm, StateInterrupted) {
 		t.Error("the session never passed through interrupted")
 	}
+	if err := c.pipeline.Err(); err != nil {
+		t.Errorf("a barge-in recorded a fault: %v", err)
+	}
 	if c.fsm.Terminal() {
 		t.Errorf("a barge-in ended the call (state %s)", c.fsm.State())
 	}

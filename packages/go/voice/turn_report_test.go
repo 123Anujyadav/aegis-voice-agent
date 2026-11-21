@@ -386,6 +386,113 @@ func TestTurnReport_AModelThatSaysNothing(t *testing.T) {
 	exactlyOne(t, h, obs)
 }
 
+// behindSink is media that is always too far behind to take a frame.
+type behindSink struct{}
+
+func (behindSink) Deliver(context.Context, media.Frame) error { return ErrBackpressure }
+
+// Media that never takes a frame is the media's problem: the turn failed at the
+// output, with queue_full, and no provider is blamed.
+func TestTurnReport_MediaTooFarBehindToTakeAnyAudio(t *testing.T) {
+	t.Parallel()
+	h, obs := newHarnessWith(t, harnessOpts{}, nil, nil, behindSink{})
+	r := runReported(t, h, obs)
+	checkReport(t, h, obs, r, wantReport{
+		outcome: OutcomeFailed, reason: ReasonQueueFull, stage: StageAudioOut,
+		transcribed: true, planned: true, action: conversation.ActionRespond,
+	})
+	if err := h.pipeline.Err(); err != nil {
+		t.Errorf("a slow media leg was recorded as a provider fault: %v", err)
+	}
+	exactlyOne(t, h, obs)
+}
+
+// brokenGenerator streams some tokens, then fails, through the real runtime
+// dispatcher.
+type brokenGenerator struct {
+	tokens []string
+	err    error
+}
+
+func (g brokenGenerator) Generate(ctx context.Context, _ rt.GenerateSpec, sinks ...rt.Sink) (*rt.Dispatcher, error) {
+	dcfg := rt.DefaultDispatcherConfig()
+	dcfg.SinkWriteTimeout = 5 * time.Second
+	dcfg.MaxChunkGap = 0
+	d, err := rt.NewDispatcher(dcfg, nil, nil)
+	if err != nil {
+		return nil, err
+	}
+	for _, s := range sinks {
+		if err := d.AddSink(s); err != nil {
+			return nil, err
+		}
+	}
+	go func() { d.Run(ctx, &brokenStream{tokens: g.tokens, err: g.err}) }()
+	return d, nil
+}
+
+type brokenStream struct {
+	tokens []string
+	err    error
+	pos    int
+}
+
+func (s *brokenStream) Recv() (rt.Chunk, error) {
+	if s.pos >= len(s.tokens) {
+		return rt.Chunk{}, s.err
+	}
+	c := rt.Chunk{Kind: rt.ChunkText, Text: s.tokens[s.pos], Index: s.pos}
+	s.pos++
+	return c, nil
+}
+
+func (s *brokenStream) Close() error { return nil }
+
+// withGenerator rebuilds the harness's pipeline around another generator.
+func withGenerator(t *testing.T, h *harness, g Generator) {
+	t.Helper()
+	cfg := h.pipeline.cfg
+	cfg.Generator = g
+	p, err := NewPipeline(cfg)
+	if err != nil {
+		t.Fatalf("NewPipeline: %v", err)
+	}
+	h.pipeline = p
+}
+
+// A model that dies after part of the answer was spoken failed the turn: the
+// caller heard half an answer.
+func TestTurnReport_AModelThatFailsMidAnswer(t *testing.T) {
+	t.Parallel()
+	h, obs := newHarnessWith(t, harnessOpts{}, nil, nil, nil)
+	withGenerator(t, h, brokenGenerator{
+		tokens: []string{"Your balance is fifty pounds.", " And your"},
+		err:    errors.New("the model process exited"),
+	})
+	r := runReported(t, h, obs)
+	checkReport(t, h, obs, r, wantReport{
+		outcome: OutcomeFailed, reason: ReasonCrashed, stage: StageGenerate,
+		transcribed: true, planned: true, action: conversation.ActionRespond, spoke: true,
+	})
+	if err := h.pipeline.Err(); !errors.Is(err, ErrProviderFailed) {
+		t.Errorf("the model's failure was recorded as %v, want ErrProviderFailed", err)
+	}
+	exactlyOne(t, h, obs)
+}
+
+// One that becomes unavailable before saying anything.
+func TestTurnReport_AModelThatBecomesUnavailableBeforeAnyText(t *testing.T) {
+	t.Parallel()
+	h, obs := newHarnessWith(t, harnessOpts{}, nil, nil, nil)
+	withGenerator(t, h, brokenGenerator{err: fmt.Errorf("%w: the daemon went away", rt.ErrProviderUnavailable)})
+	r := runReported(t, h, obs)
+	checkReport(t, h, obs, r, wantReport{
+		outcome: OutcomeFailed, reason: ReasonUnavailable, stage: StageGenerate,
+		transcribed: true, planned: true, action: conversation.ActionRespond,
+	})
+	exactlyOne(t, h, obs)
+}
+
 // deadSink is media that refuses every frame.
 type deadSink struct{}
 

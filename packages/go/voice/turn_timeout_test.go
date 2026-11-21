@@ -34,6 +34,11 @@ func assertTimedOut(t *testing.T, h *harness) {
 	if got := h.metrics.TurnsCompleted.Value(string(OutcomeCompleted)); got != 0 {
 		t.Errorf("%d turns counted as completed, want 0", got)
 	}
+	// A timeout is not a provider fault: nothing failed, the turn ran out of
+	// time (review of G7/G10).
+	if err := h.pipeline.Err(); err != nil {
+		t.Errorf("a timed-out turn recorded a fault: %v", err)
+	}
 
 	// The session went back to listening, and says why.
 	if h.fsm.Terminal() {
@@ -121,11 +126,14 @@ func TestTurnTimeout_HangingUpBeforeTheTimeoutIsNotATimeout(t *testing.T) {
 	if got := h.metrics.TurnsCompleted.Value(string(OutcomeTimeout)); got != 0 {
 		t.Errorf("%d turns counted as timed out after a hang-up", got)
 	}
-	h.obs.mu.Lock()
-	outcome := h.obs.outcome
-	h.obs.mu.Unlock()
-	if outcome == OutcomeTimeout {
-		t.Error("a turn cut short by a hang-up was reported as a timeout")
+	// Nothing was reported as completed at all: the turn did not complete.
+	for _, e := range h.obs.order() {
+		if e == "turn_complete" {
+			t.Error("a turn cut short by a hang-up was reported to OnTurnComplete")
+		}
+	}
+	if err := h.pipeline.Err(); err != nil {
+		t.Errorf("a hang-up recorded a fault: %v", err)
 	}
 }
 

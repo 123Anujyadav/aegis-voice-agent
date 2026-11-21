@@ -1167,16 +1167,7 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	p.m.GovernanceDecisions.Inc(decision.Outcome.String())
 
 	if !decision.Outcome.Permits() {
-		p.publish(VoiceEvent{
-			Type:    EventGovernanceDenied,
-			Session: p.cfg.Session, Turn: turn, Call: p.cfg.Call,
-			Reason: ReasonDenied,
-			At:     p.clock.Now(),
-		})
-		if terr := p.cfg.FSM.To(p.ctx, StateListening, ReasonGovernanceDeny); terr != nil {
-			p.noteTransition(terr)
-		}
-		p.endTurn(tr, OutcomeDenied, decision.Reason, StagePlan)
+		p.endDenied(tr, turn, decision.Reason)
 		return
 	}
 
@@ -1213,9 +1204,14 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 		Prosody:  speech.DefaultProsody(),
 	})
 	if err != nil {
-		p.m.ProviderFailures.Inc(string(voice.ID()), string(KindTTS), ReasonStartFailed)
-		p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
-		p.note(fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err)))
+		// A voice that could not open because the turn had already ended —
+		// its deadline, a barge-in or the call's end — did not fail, and its
+		// health must not pay for it.
+		if ctx.Err() == nil {
+			p.m.ProviderFailures.Inc(string(voice.ID()), string(KindTTS), ReasonStartFailed)
+			p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
+			p.note(fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err)))
+		}
 		p.failSynthesisIn(ctx, tr, generation, ReasonStartFailed, StageSynthesise)
 		return
 	}
@@ -1261,7 +1257,9 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 		MaxOutputTokens: p.cfg.MaxOutputTokens,
 	}, sink)
 	if err != nil {
-		p.note(fmt.Errorf("%w: generation: %s", ErrProviderFailed, errText(err)))
+		if ctx.Err() == nil { // as for the voice above
+			p.note(fmt.Errorf("%w: generation: %s", ErrProviderFailed, errText(err)))
+		}
 		_ = ttsStream.Close() //nolint:errcheck // the failure just noted is the one reported; closing only releases the stream
 		<-audioDone
 		p.failSynthesisIn(ctx, tr, generation, ReasonUnavailable, StageGenerate)
@@ -1273,6 +1271,7 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	p.activeDispatcher = dispatcher
 	p.mu.Unlock()
 
+	cut := false
 	select {
 	case <-dispatcher.Done():
 	case <-ctx.Done():
@@ -1281,12 +1280,46 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 		// measured against.
 		dispatcher.Abort()
 		<-dispatcher.Done()
+		cut = true
 	}
 
 	// The sink closes the text side; audio may still be arriving.
 	<-audioDone
 
-	p.completeTurn(ctx, tr, dispatcher, ttsStream, generation, sink, pumped)
+	p.completeTurn(ctx, tr, dispatcher, ttsStream, generation, answerRun{
+		sink: sink, pumped: pumped, cut: cut, result: dispatcher.Result(),
+	})
+}
+
+// endDenied ends a turn governance refused to let the agent answer.
+func (p *Pipeline) endDenied(tr *turnTrack, turn TurnID, reason string) {
+	p.publish(VoiceEvent{
+		Type:    EventGovernanceDenied,
+		Session: p.cfg.Session, Turn: turn, Call: p.cfg.Call,
+		Reason: ReasonDenied,
+		At:     p.clock.Now(),
+	})
+	if p.sessionEnding() {
+		p.endCancelled(tr)
+		return
+	}
+	if terr := p.cfg.FSM.To(p.ctx, StateListening, ReasonGovernanceDeny); terr != nil {
+		p.noteTransition(terr)
+	}
+	p.endTurn(tr, OutcomeDenied, reason, StagePlan)
+}
+
+// answerRun is what a turn's answer did, gathered for its outcome.
+type answerRun struct {
+	sink   *synthesisSink
+	pumped pumpResult
+
+	// cut reports that the turn's context ended generation before the model
+	// finished.
+	cut bool
+
+	// result is the model stream's own account of how it ended.
+	result rt.StreamResult
 }
 
 // completeTurn releases a finished turn's dispatcher and synthesis stream, then
@@ -1294,7 +1327,7 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 // the turn.
 func (p *Pipeline) completeTurn(
 	turnCtx context.Context, tr *turnTrack, dispatcher *rt.Dispatcher, ttsStream speech.TTSStream,
-	generation uint64, sink *synthesisSink, pumped pumpResult,
+	generation uint64, run answerRun,
 ) {
 	p.mu.Lock()
 	if p.activeDispatcher == dispatcher {
@@ -1305,7 +1338,7 @@ func (p *Pipeline) completeTurn(
 	}
 	p.mu.Unlock()
 
-	tr.spoke(sink.Submitted(), pumped.delivered)
+	tr.spoke(run.sink.Submitted(), run.pumped.delivered)
 
 	if p.sessionEnding() {
 		p.endCancelled(tr)
@@ -1328,7 +1361,7 @@ func (p *Pipeline) completeTurn(
 	// A PROVIDER THAT FAILED THE ANSWER FAILED THE TURN (G10). A voice that
 	// refused the text, died on its own, or media that would not take the
 	// audio all used to end here as an answered turn.
-	end := answerOutcome(turnCtx, ttsStream, sink, pumped)
+	end := answerOutcome(turnCtx, ttsStream, run)
 	interrupted, err := p.yieldFloor(generation, end.reason)
 	if interrupted {
 		if p.sessionEnding() {
@@ -1361,12 +1394,26 @@ type answerEnd struct {
 // answerOutcome decides how a turn that reached synthesis ended, short of an
 // interruption: its deadline first, then whatever failed. It records nothing;
 // the caller does, once it knows the turn was not interrupted.
-func answerOutcome(
-	turnCtx context.Context, ttsStream speech.TTSStream, sink *synthesisSink, pumped pumpResult,
-) answerEnd {
-	if timedOut(turnCtx) {
+func answerOutcome(turnCtx context.Context, ttsStream speech.TTSStream, run answerRun) answerEnd {
+	sink, pumped := run.sink, run.pumped
+
+	// THE DEADLINE CUT THE ANSWER SHORT — not merely passed by the time the
+	// turn was wrapped up. An answer the caller heard in full, whose turn
+	// expired a moment after the last frame, was not a timeout.
+	cutByDeadline := run.cut || pumped.cut || run.result.Err != nil
+	if timedOut(turnCtx) && cutByDeadline {
 		return answerEnd{outcome: OutcomeTimeout, reason: ReasonTurnTimeout}
 	}
+
+	// A MODEL THAT FAILED MID-ANSWER failed the turn, whatever was spoken
+	// before it did.
+	if err := modelFailure(run.result); err != nil {
+		return answerEnd{
+			outcome: OutcomeFailed, reason: faultReason(err), stage: StageGenerate,
+			fault: fmt.Errorf("%w: generation: %s", ErrProviderFailed, errText(err)),
+		}
+	}
+
 	if err := sink.failure(); err != nil {
 		return answerEnd{
 			outcome: OutcomeFailed, reason: faultReason(err), stage: StageSynthesise,
@@ -1383,23 +1430,42 @@ func answerOutcome(
 		// Already recorded by the pump.
 		return answerEnd{outcome: OutcomeFailed, reason: faultReason(pumped.err), stage: StageAudioOut}
 	}
-	// AN ANSWER NOBODY HEARD WAS NOT AN ANSWER.
-	//
-	// The engine planned a response and nothing reached the caller, with no
-	// provider admitting to a fault: the model produced no text, or the voice
-	// took the text and returned no audio. Reported as completed, it was the
-	// same "ok" as a spoken answer.
 	if pumped.delivered == 0 {
-		stage := StageSynthesise
-		if sink.Submitted() == 0 {
-			stage = StageGenerate
-		}
-		return answerEnd{
-			outcome: OutcomeFailed, reason: ReasonInvalidOutput, stage: stage,
-			fault: fmt.Errorf("%w: the answer produced no audio (%s)", ErrProviderFailed, stage),
-		}
+		return unheardAnswer(sink, pumped)
 	}
 	return answerEnd{outcome: OutcomeCompleted, reason: ReasonOK}
+}
+
+// modelFailure returns the model stream's failure, or nil. An abort is a
+// barge-in or the turn's end, not a failure.
+func modelFailure(result rt.StreamResult) error {
+	err := result.Err
+	if err == nil || result.Aborted || errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded) {
+		return nil
+	}
+	return err
+}
+
+// unheardAnswer ends a planned answer that delivered no audio.
+//
+// AN ANSWER NOBODY HEARD WAS NOT AN ANSWER. The engine planned a response and
+// nothing reached the caller, with no provider admitting to a fault: the model
+// produced no text, or the voice took the text and returned no audio. Reported
+// as completed, it was the same "ok" as a spoken answer.
+func unheardAnswer(sink *synthesisSink, pumped pumpResult) answerEnd {
+	if pumped.dropped > 0 {
+		// Audio existed and the media leg was too far behind to take any of
+		// it: the media's problem, not the voice's, and not a provider fault.
+		return answerEnd{outcome: OutcomeFailed, reason: ReasonQueueFull, stage: StageAudioOut}
+	}
+	stage := StageSynthesise
+	if sink.Submitted() == 0 {
+		stage = StageGenerate
+	}
+	return answerEnd{
+		outcome: OutcomeFailed, reason: ReasonInvalidOutput, stage: stage,
+		fault: fmt.Errorf("%w: the answer produced no audio (%s)", ErrProviderFailed, stage),
+	}
 }
 
 // timedOut reports whether a turn's own deadline has passed.
@@ -1670,6 +1736,7 @@ func (p *Pipeline) pumpAudio(
 			// session context is still live. The turn timeout exists precisely
 			// so one wedged provider costs one answer rather than the call.
 			p.withholdQueued(stream, generation)
+			result.cut = true
 			return result
 
 		case frame, ok := <-stream.Audio():
@@ -1705,6 +1772,7 @@ func (p *Pipeline) pumpAudio(
 					// failure — the frame was correctly refused.
 					p.withhold(1)
 					p.withholdQueued(stream, generation)
+					result.cut = true
 					return result
 				}
 				if errors.Is(err, ErrBackpressure) {
@@ -1713,6 +1781,7 @@ func (p *Pipeline) pumpAudio(
 					// does not arrive, because it plays over what came after it.
 					p.m.Backpressure.Inc(string(StageAudioOut))
 					p.m.DroppedChunks.Inc(string(StageAudioOut), ReasonQueueFull)
+					result.dropped++
 					continue
 				}
 				p.note(fmt.Errorf("%w: delivering audio: %s", ErrProviderFailed, errText(err)))

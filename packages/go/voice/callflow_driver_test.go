@@ -144,6 +144,12 @@ func (d *callDriver) AfterReport(r TurnReport) (driverStep, bool) {
 	case OutcomeTimeout:
 		return d.TurnTimedOut(), true
 	case OutcomeFailed:
+		// A turn that failed before the engine planned (a recogniser fault)
+		// left the engine listening; a fault event would strand it in its
+		// error state (G8) for a caller it never heard.
+		if !r.Planned {
+			return driverStep{}, false
+		}
 		return d.ProviderFailed(), true
 	default: // cancelled, denied: no lifecycle event is defined
 		return driverStep{}, false
@@ -301,5 +307,24 @@ func TestCallDriver_SerialisesPipelineAndLifecycle(t *testing.T) {
 		if s.Err != nil && s.Kind != conversation.EventSpeechComplete {
 			t.Errorf("%v (%s) was refused under concurrency: %v", s.Kind, s.Source, s.Err)
 		}
+	}
+}
+
+// A recogniser fault is reported failed but unplanned: the driver sends the
+// engine nothing, and the engine stays listening for the caller's next try.
+func TestCallDriver_AnUnplannedFailureLeavesTheEngineListening(t *testing.T) {
+	t.Parallel()
+	d := newCallDriver(t)
+	d.CallAnswered()
+	d.GreetingSpoken()
+	if _, sent := d.AfterReport(TurnReport{Outcome: OutcomeFailed, Reason: ReasonCrashed, Stage: StageRecognise}); sent {
+		t.Fatal("a fault event was sent for a turn the engine never planned")
+	}
+	if s := d.state(); s != conversation.StateListening {
+		t.Fatalf("after an unplanned failure the engine is in %v, want listening", s)
+	}
+	plan, err := d.Handle(utterance("what is my balance"))
+	if err != nil || plan.Action != conversation.ActionRespond {
+		t.Fatalf("the next utterance was planned %v (err %v), want respond", plan.Action, err)
 	}
 }

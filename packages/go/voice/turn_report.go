@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	"github.com/callscreen/callscreen-platform/packages/go/conversation"
+	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 )
 
@@ -161,7 +162,8 @@ func faultReason(err error) string {
 	switch {
 	case errors.Is(err, speech.ErrInvalidAudio):
 		return ReasonInvalidOutput
-	case errors.Is(err, speech.ErrProviderUnavailable), errors.Is(err, ErrProviderUnavailable):
+	case errors.Is(err, speech.ErrProviderUnavailable), errors.Is(err, ErrProviderUnavailable),
+		errors.Is(err, rt.ErrProviderUnavailable):
 		return ReasonUnavailable
 	default:
 		return ReasonCrashed
@@ -172,6 +174,13 @@ func faultReason(err error) string {
 type pumpResult struct {
 	// delivered is how many frames the media sink accepted.
 	delivered uint64
+
+	// dropped is how many frames the media sink was too far behind to take.
+	dropped uint64
+
+	// cut reports that the pump left because the turn's context ended, with
+	// audio possibly still to come.
+	cut bool
 
 	// err is a delivery failure that ended the pump, or nil.
 	err error
