@@ -127,7 +127,10 @@ type carrierEar struct {
 	heard        atomic.Int64
 	afterEnd     atomic.Int64 // offered after the leg ended: refused (C7)
 	beforeAnswer atomic.Int64 // offered before answer: the orchestrator promised none
+	failNext     atomic.Int64 // refuse this many frames with a media fault (not a hang-up)
 }
+
+var errMediaFault = errors.New("fake carrier: the media leg faulted")
 
 func (e *carrierEar) Deliver(ctx context.Context, _ media.Frame) error {
 	if err := ctx.Err(); err != nil {
@@ -142,6 +145,9 @@ func (e *carrierEar) Deliver(ctx context.Context, _ media.Frame) error {
 	default:
 		e.beforeAnswer.Add(1)
 		return errLegEnded
+	}
+	if e.failNext.Load() > 0 && e.failNext.Add(-1) >= 0 {
+		return errMediaFault
 	}
 	e.heard.Add(1)
 	return nil

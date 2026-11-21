@@ -254,7 +254,7 @@ type fakeTTS struct {
 	gap    time.Duration
 
 	mu     sync.Mutex
-	faults map[int]string // by stream index, from 0: "crash" | "hang"
+	faults map[int]string // by stream index, from 0: "crash" | "hang" | "refuse"
 	opened int
 }
 
@@ -333,6 +333,9 @@ func (s *ttsStream) produce() {
 }
 
 func (s *ttsStream) Synthesize(c speech.Chunk) error {
+	if s.fault == "refuse" {
+		return fmt.Errorf("%w: test voice refuses", speech.ErrInvalidAudio)
+	}
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.sendDone {
@@ -376,6 +379,8 @@ func (s *ttsStream) Err() error {
 type fakeGenerator struct {
 	tokens []string
 	gap    time.Duration
+	faults map[int]string // by call, from 0: "unavailable" (fails to start) | "midstream"
+	calls  int
 
 	mu    sync.Mutex
 	specs []rt.GenerateSpec
@@ -384,7 +389,12 @@ type fakeGenerator struct {
 func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sinks ...rt.Sink) (*rt.Dispatcher, error) {
 	g.mu.Lock()
 	g.specs = append(g.specs, spec)
+	fault := g.faults[g.calls]
+	g.calls++
 	g.mu.Unlock()
+	if fault == "unavailable" {
+		return nil, fmt.Errorf("%w: test model unavailable", rt.ErrProviderUnavailable)
+	}
 	dcfg := rt.DefaultDispatcherConfig()
 	dcfg.SinkWriteTimeout = 5 * time.Second
 	dcfg.MaxChunkGap = 0
@@ -401,7 +411,11 @@ func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sink
 	if len(tokens) == 0 {
 		tokens = []string{"Test placeholder answer."}
 	}
-	go func() { d.Run(ctx, &tokenStream{tokens: tokens, gap: g.gap}) }()
+	stream := &tokenStream{tokens: tokens, gap: g.gap}
+	if fault == "midstream" {
+		stream.failAfter = 1
+	}
+	go func() { d.Run(ctx, stream) }()
 	return d, nil
 }
 
@@ -412,12 +426,16 @@ func (g *fakeGenerator) asked() []rt.GenerateSpec {
 }
 
 type tokenStream struct {
-	tokens []string
-	gap    time.Duration
-	pos    int
+	tokens    []string
+	gap       time.Duration
+	pos       int
+	failAfter int // >0: the model dies after this many tokens
 }
 
 func (s *tokenStream) Recv() (rt.Chunk, error) {
+	if s.failAfter > 0 && s.pos >= s.failAfter {
+		return rt.Chunk{}, errors.New("test model died mid-answer")
+	}
 	if s.pos >= len(s.tokens) {
 		return rt.Chunk{Kind: rt.ChunkDone, Index: s.pos}, nil
 	}
@@ -473,6 +491,8 @@ type callOpts struct {
 	ttsFaults   map[int]string
 	tokens      []string
 	tokenGap    time.Duration
+	genFaults   map[int]string // by generation call, from 0
+	system      string         // the pipeline's system instruction
 	turnTimeout time.Duration
 	silence     SilencePolicy
 	faultBudget int
@@ -546,7 +566,7 @@ func newCall(t *testing.T, o callOpts) *call {
 		carrier = newFakeCarrier()
 		callLeg = carrier
 	}
-	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap}
+	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap, faults: o.genFaults}
 	s, err := New(Config{
 		Leg: callLeg, Conversation: conv, Prompts: o.prompts, Silence: o.silence,
 		FaultBudget: o.faultBudget, Window: o.window,
@@ -556,7 +576,7 @@ func newCall(t *testing.T, o callOpts) *call {
 			Governor: allowAll{}, Generator: gen, Metrics: voice.NewVoiceMetrics(),
 			MaxPendingFrames: 64, MaxPendingSegments: 16, MaxPendingAudio: 64,
 			TurnTimeout: o.turnTimeout, Tier: rt.TierFast,
-			Actor: governance.ActorID("voice-agent"), MaxOutputTokens: 256,
+			Actor: governance.ActorID("voice-agent"), MaxOutputTokens: 256, System: o.system,
 		},
 	})
 	if err != nil {

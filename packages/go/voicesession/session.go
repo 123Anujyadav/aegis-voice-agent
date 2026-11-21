@@ -26,7 +26,10 @@ const (
 	defaultPlanTimeout   = 2 * time.Second
 	defaultClosureGrace  = 2 * time.Second
 	defaultFaultBudget   = 2
-	defaultMailboxSize   = 256
+
+	// One retry for a model that fails to start (PROVIDER-CONTRACTS.md §2).
+	defaultGenerateRetries = 1
+	defaultMailboxSize     = 256
 
 	// The drain limit bounds how long the session waits for the pipeline to
 	// finish after the call ends.
@@ -244,6 +247,18 @@ func New(cfg Config) (*Session, error) {
 	s.fsm = fsm
 
 	pc := cfg.Pipeline
+	// Untrusted text is bounded like the context window's sides, and a model
+	// that fails to start gets one retry (PROVIDER-CONTRACTS.md), unless the
+	// configuration says otherwise.
+	if pc.MaxTranscriptChars == 0 {
+		pc.MaxTranscriptChars = cfg.Window.MaxCharsPerSide
+	}
+	if pc.MaxResponseChars == 0 {
+		pc.MaxResponseChars = cfg.Window.MaxCharsPerSide
+	}
+	if pc.GenerateRetries == 0 {
+		pc.GenerateRetries = defaultGenerateRetries
+	}
 	pc.Planner = s
 	pc.Observer = s
 	pc.Output = cfg.Leg.Output()

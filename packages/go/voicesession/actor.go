@@ -324,7 +324,8 @@ func (s *Session) unplannedFailure(stage voice.PipelineStage) {
 func (s *Session) onCompleted(o *openTurn, reason string) {
 	switch {
 	case o.action == conversation.ActionRespond:
-		s.closeTurn(reason == voice.ReasonOK)
+		// A bounded answer was still spoken, and is kept as context.
+		s.closeTurn(reason == voice.ReasonOK || reason == voice.ReasonResponseTooLong)
 	case o.action == conversation.ActionClarify && o.expectation == conversation.ExpectNothing:
 		s.clarify()
 	default:
