@@ -86,27 +86,48 @@ type faultCase struct {
 	tts           *recordingTTS // a faulty first synthesiser, or nil
 	genErr        error         // a failing first generation, or nil
 	turnTimeout   time.Duration
+
+	// How the faulted turn is reported (G7, G10). The stand-ins report no
+	// failure of their own (no Err method), so a recogniser that dies is
+	// indistinguishable from silence here.
+	outcome TurnOutcome
+	reason  string
 }
 
 func faultCases() []faultCase {
 	sttID, ttsID := speech.ProviderID("stt-test"), speech.ProviderID("tts-test")
 	tts := func(r *recordingTTS) *recordingTTS { r.id, r.framesPerChunk = ttsID, 1; return r }
 	return []faultCase{
-		{name: "recogniser crashes", stt: &recordingSTT{id: sttID, fault: "crash", afterAudio: true, segments: clearSegments()}},
-		{name: "recogniser returns invalid output", stt: &recordingSTT{id: sttID, fault: "invalid", afterAudio: true, segments: clearSegments()}},
+		{
+			name: "recogniser crashes", stt: &recordingSTT{id: sttID, fault: "crash", afterAudio: true, segments: clearSegments()},
+			outcome: OutcomeCompleted, reason: ReasonEmptyTranscript,
+		},
+		{
+			name: "recogniser returns invalid output", stt: &recordingSTT{id: sttID, fault: "invalid", afterAudio: true, segments: clearSegments()},
+			outcome: OutcomeCompleted, reason: ReasonEmptyTranscript,
+		},
 		{
 			name: "synthesiser missing", afterPlanning: true,
-			tts: tts(&recordingTTS{openErr: fmt.Errorf("%w: piper is not installed", speech.ErrProviderUnavailable)}),
+			tts:     tts(&recordingTTS{openErr: fmt.Errorf("%w: piper is not installed", speech.ErrProviderUnavailable)}),
+			outcome: OutcomeFailed, reason: ReasonStartFailed,
 		},
-		{name: "synthesiser crashes", afterPlanning: true, tts: tts(&recordingTTS{audioFault: "crash"})},
+		{
+			name: "synthesiser crashes", afterPlanning: true, tts: tts(&recordingTTS{audioFault: "crash"}),
+			outcome: OutcomeFailed, reason: ReasonInvalidOutput,
+		},
 		{
 			name: "synthesiser refuses every chunk", afterPlanning: true,
-			tts: tts(&recordingTTS{synthErr: fmt.Errorf("%w: unsupported voice", speech.ErrInvalidAudio)}),
+			tts:     tts(&recordingTTS{synthErr: fmt.Errorf("%w: unsupported voice", speech.ErrInvalidAudio)}),
+			outcome: OutcomeFailed, reason: ReasonInvalidOutput,
 		},
-		{name: "synthesiser hangs", afterPlanning: true, tts: tts(&recordingTTS{audioFault: "hang"}), turnTimeout: 600 * time.Millisecond},
+		{
+			name: "synthesiser hangs", afterPlanning: true, tts: tts(&recordingTTS{audioFault: "hang"}), turnTimeout: 600 * time.Millisecond,
+			outcome: OutcomeTimeout, reason: ReasonTurnTimeout,
+		},
 		{
 			name: "language model unavailable", afterPlanning: true,
-			genErr: fmt.Errorf("%w: no model is available", rt.ErrProviderUnavailable),
+			genErr:  fmt.Errorf("%w: no model is available", rt.ErrProviderUnavailable),
+			outcome: OutcomeFailed, reason: ReasonUnavailable,
 		},
 	}
 }
@@ -161,11 +182,14 @@ func TestCallFlow_ProviderFailureThenTheNextTurnIsAnswered(t *testing.T) {
 			c.answer(t)
 			c.start(t)
 
-			// Turn 1 meets the fault.
+			// Turn 1 meets the fault, and is reported for what it was.
 			c.feed(t, 3)
-			first := c.turns.next(t, 20*time.Second)
-			if first == OutcomeCancelled || first == OutcomeDenied {
-				t.Fatalf("the faulted turn ended %s", first)
+			first := c.turns.nextReport(t, 20*time.Second)
+			if first.Outcome != fc.outcome || first.Reason != fc.reason {
+				t.Errorf("the faulted turn was reported %s (%s), want %s (%s)", first.Outcome, first.Reason, fc.outcome, fc.reason)
+			}
+			if first.Planned != fc.afterPlanning || first.FramesSpoken != 0 {
+				t.Errorf("the faulted turn's report %+v: want planned=%t and nothing spoken", first, fc.afterPlanning)
 			}
 			if c.fsm.Terminal() {
 				t.Fatalf("a %s ended the call (state %s)", fc.name, c.fsm.State())

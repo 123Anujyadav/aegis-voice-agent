@@ -122,17 +122,15 @@ func (d *callDriver) ProviderFailed() driverStep { return d.send(conversation.Ev
 // CallerHungUp: the call ended (EventHangup).
 func (d *callDriver) CallerHungUp() driverStep { return d.send(conversation.EventHangup, "hangup") }
 
-// AfterTurn delivers the lifecycle event a pipeline turn outcome calls for:
-// the mapping a future orchestrator must implement. It returns false, sending
-// nothing, for outcomes with no defined event (see the responsibilities doc).
-func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
-	switch outcome {
+// AfterReport delivers the lifecycle event a turn's report calls for: the
+// mapping a future orchestrator must implement. It returns false, sending
+// nothing, where no event is defined (see the responsibilities doc).
+func (d *callDriver) AfterReport(r TurnReport) (driverStep, bool) {
+	switch r.Outcome {
 	case OutcomeCompleted:
-		// OutcomeCompleted is reported for an answered turn, a non-respond
-		// plan and a recogniser that produced nothing usable (G10). Only a turn whose utterance the engine planned
-		// left it waiting for speech-complete; for the others the engine is
-		// still listening and would refuse it.
-		if !d.plannedSinceLastClose() {
+		// Only a turn the engine planned left it waiting for speech-complete.
+		// An empty recognition never reached it, and it would refuse (G10).
+		if !r.Planned {
 			return driverStep{}, false
 		}
 		return d.AnswerSpoken(), true
@@ -150,23 +148,6 @@ func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
 	default: // cancelled, denied: no lifecycle event is defined
 		return driverStep{}, false
 	}
-}
-
-// plannedSinceLastClose reports whether a pipeline utterance reached the
-// engine after the driver's last lifecycle event: the turn being closed is one
-// the engine planned.
-func (d *callDriver) plannedSinceLastClose() bool {
-	d.mu.Lock()
-	defer d.mu.Unlock()
-	for i := len(d.log) - 1; i >= 0; i-- {
-		if d.log[i].Source == "driver" {
-			return false
-		}
-		if d.log[i].Source == "pipeline" {
-			return true
-		}
-	}
-	return false
 }
 
 func (d *callDriver) last() driverStep {

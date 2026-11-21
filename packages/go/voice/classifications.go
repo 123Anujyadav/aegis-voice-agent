@@ -147,10 +147,13 @@ const (
 	ReasonExitNonZero   = "exit_non_zero"
 
 	// Turn outcomes.
-	ReasonBargeIn           = "barge_in"
-	ReasonGovernanceDeny    = "governance_denied"
-	ReasonTurnTimeout       = "turn_timeout"
-	ReasonEmptyTranscript   = "empty_transcript"
+	ReasonBargeIn         = "barge_in"
+	ReasonGovernanceDeny  = "governance_denied"
+	ReasonTurnTimeout     = "turn_timeout"
+	ReasonEmptyTranscript = "empty_transcript"
+	// ReasonNoResponse is a turn the conversation engine planned something
+	// other than a spoken response for (G10).
+	ReasonNoResponse        = "no_response"
 	ReasonTranscriptTooLong = "transcript_too_long"
 	ReasonResponseTooLong   = "response_too_long"
 
@@ -171,7 +174,7 @@ func allReasonCodes() []string {
 		ReasonInvalidOutput, ReasonCancelled, ReasonRestarted,
 		ReasonStartFailed, ReasonStopFailed, ReasonExitNonZero,
 		ReasonBargeIn, ReasonGovernanceDeny, ReasonTurnTimeout,
-		ReasonEmptyTranscript, ReasonTranscriptTooLong, ReasonResponseTooLong,
+		ReasonEmptyTranscript, ReasonNoResponse, ReasonTranscriptTooLong, ReasonResponseTooLong,
 		ReasonAllowed, ReasonDenied,
 		ReasonQueueFull, ReasonStaleChunk,
 	}

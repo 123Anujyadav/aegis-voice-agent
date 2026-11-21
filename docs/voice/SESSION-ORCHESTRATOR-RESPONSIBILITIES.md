@@ -26,11 +26,11 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 |---|---|---|---|
 | R1 | The call is connected and the agent may speak first | `EventStart` | `respond` (`greeting`); state `greeting` |
 | R2 | The greeting has finished playing | `EventGreetingComplete` | `wait` (`awaiting_caller`); state `listening` |
-| R3 | A turn whose utterance the engine planned has ended, and its answer (if any) finished playing. Not every `OutcomeCompleted` qualifies (G10) | `EventSpeechComplete` | `wait`; state `listening` |
+| R3 | A turn whose `TurnReport.Planned` is true has ended, and its answer (if any) finished playing. An unplanned turn (empty or failed recognition) left the engine listening, and it refuses the event | `EventSpeechComplete` | `wait`; state `listening` |
 | R4 | The caller talked over the agent: the session's **state-change event `speaking -> interrupted`**, NOT the turn outcome (see "Order" below) | `EventInterrupt` with `InterruptionUser` | `ignore` (`interrupted_user`); state `listening` |
 | R5 | A silence window passed with no caller speech | `EventSilence` | `wait` (`silence`); state `waiting`. Later silences are ignored (`silence_ignored`), and a later caller utterance is ignored too (G6) |
 | R6 | A turn exceeded its budget | `EventTimeout` | From `listening`: `end` (`timeout`); state `timeout` (terminal). **From `speaking`: refused (G3).** The pipeline reports `OutcomeTimeout` (`turn_timeout`) since the G7 fix |
-| R7 | A provider failed the turn (`OutcomeFailed`). Recogniser faults never report it: they end the turn as `completed` with no utterance (G10) | `EventFault` | `wait` (`fault`); state `error`, which nothing recovers (G8) |
+| R7 | A provider failed the turn (`OutcomeFailed`; `TurnReport.Stage` says which). A recogniser that reports its failure now ends the turn as `failed` (G10); one that reports nothing is still indistinguishable from silence | `EventFault` | `wait` (`fault`); state `error`, which nothing recovers (G8) |
 | R8 | The caller hung up, or the call was disconnected | `EventHangup` | `end` (`hangup`); state `ended` |
 | R9 | `OutcomeCancelled`, `OutcomeDenied` | No lifecycle event is defined | A product decision |
 
@@ -59,14 +59,15 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 | G7 | `OutcomeTimeout` was declared but never reported. A turn reclaimed by `TurnTimeout` reached observers and metrics as `completed` | `voice` (`pipeline.go`) | **Fixed** (owner-approved): reported as `timeout` (`turn_timeout`), including a voice that gave up opening because the turn ran out of time |
 | G8 | After `EventFault` the engine is in `error` ("recoverable"), but no event recovers it. The next utterance is ignored, and speech-complete is refused (`error -> listening is not declared`) | `conversation` (frozen) | A freeze exception, or an orchestrator policy. The VA-3 tests use the **candidate** policy of closing a failed turn as spoken (R3) and not sending R7 |
 | G9 | Turn outcomes are not ordered across turns: an interrupted turn's outcome can arrive after the next turn's | `voice` (by design of the barge-in path) | Documented. Orchestrators must use the state-change event for R4 |
-| G10 | `OutcomeCompleted` with reason `ok` covers an answered turn and a non-respond plan alike. A recogniser crash, invalid output or empty final is also `completed` (`empty_transcript`), with no utterance sent. The outcome alone cannot tell whether the engine planned, or whether anything was spoken | `voice` (`pipeline.go`, `emptyTurn`) | Owner decision on a richer outcome. The test driver closes a turn (R3) only when an utterance reached the engine since its last lifecycle event |
+| G10 | `completed (ok)` covered an answered turn and a non-respond plan alike; a recogniser or voice that died, a voice that refused or returned no audio, and media that refused the audio were all reported as `completed`. Nothing said whether the engine planned, or whether anything was spoken | `voice` (`pipeline.go`) | **Fixed** (owner-approved): `TurnReport` (optional `TurnReportObserver`) gives outcome, reason, stage, transcribed, planned, action and frames spoken; a non-respond plan is `completed (no_response)`; provider faults and unheard answers are `failed`; a turn the call's end cut short is reported (to the report only) as `cancelled`. A recogniser that reports no error of its own is still indistinguishable from silence |
 
 ## 4. What the tests prove, and what they do not
 
 **Proven** (with deterministic test doubles: scripted audio intelligence, stand-in recogniser and synthesiser, scripted generator and governor, and the real engine with a fixed classifier):
 - the engine's decisions for R1-R4, R6 (from listening), R7 and R8 (driver tests);
 - that serialisation keeps concurrent delivery race-free (`-race`, in a Linux container);
-- that the pipeline passes confidence through (G1).
+- that the pipeline passes confidence through (G1);
+- how each kind of turn is reported (G7, G10: `turn_timeout_test.go`, `turn_report_test.go`).
 
 **Not proven:**
 - real audio, real recognition or synthesis, or a real language model;

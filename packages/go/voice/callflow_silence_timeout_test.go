@@ -128,13 +128,16 @@ func TestCallFlow_ANonRespondPlanEndsTheTurnWithoutEndingTheCall(t *testing.T) {
 			feed = 10
 		}
 		c.feed(t, feed)
-		if out := c.turns.next(t, 15*time.Second); out == OutcomeFailed || out == OutcomeCancelled {
-			t.Fatalf("turn %d ended %s: a clarification is not a failure", turn, out)
+		r := c.turns.nextReport(t, 15*time.Second)
+		// Completed, but not answered, and the report says so (G10).
+		if r.Outcome != OutcomeCompleted || r.Reason != ReasonNoResponse ||
+			!r.Planned || r.Action != conversation.ActionClarify || r.FramesSpoken != 0 {
+			t.Fatalf("turn %d was reported %+v, want completed (no_response), a planned clarify, nothing spoken", turn, r)
 		}
 		if c.fsm.Terminal() {
 			t.Fatalf("turn %d ended the call (state %s)", turn, c.fsm.State())
 		}
-		step, _ := c.driver.AfterTurn(OutcomeCompleted)
+		step, _ := c.driver.AfterReport(r)
 		if step.Err != nil {
 			t.Fatalf("turn %d: closing the planned turn was refused: %v", turn, step.Err)
 		}

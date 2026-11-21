@@ -250,6 +250,57 @@ type PipelineObserver interface {
 	OnTurnComplete(outcome TurnOutcome, reason string)
 }
 
+// TurnReportObserver is a PipelineObserver that also receives the full account
+// of every turn (G10).
+//
+// The pipeline looks for it on the configured Observer. Each turn that opened
+// produces exactly one report, on the turn's own goroutine, straight after
+// OnTurnComplete. Reports are NOT ordered across turns: an interrupted turn can
+// report after the turn that interrupted it (G9).
+//
+// A turn the session's end cut short is reported here as OutcomeCancelled,
+// with the session's reason, and never to OnTurnComplete or the completed-turns
+// metric: it did not complete.
+type TurnReportObserver interface {
+	PipelineObserver
+
+	// OnTurnReport reports how a turn ended and what it did on the way.
+	OnTurnReport(r TurnReport)
+}
+
+// TurnReport is how one turn ended and what it did on the way (G10).
+//
+// Codes and counts only, like every observer callback: never the caller's
+// words or the model's.
+type TurnReport struct {
+	// Turn identifies the turn.
+	Turn TurnID
+
+	// Outcome and Reason are what OnTurnComplete reports for the turn.
+	Outcome TurnOutcome
+	Reason  string
+
+	// Stage is where the turn ended: the stage that failed or timed out, or
+	// otherwise the furthest one it reached.
+	Stage PipelineStage
+
+	// Transcribed reports that recognition produced a usable final transcript.
+	Transcribed bool
+
+	// Planned reports that the conversation engine received the utterance and
+	// returned a plan. The engine then waits for the end of the agent's turn;
+	// a turn that was not planned leaves it listening.
+	Planned bool
+
+	// Action is the engine's plan. Meaningful only when Planned: the zero
+	// Action is respond.
+	Action conversation.Action
+
+	// FramesSpoken is how many audio frames the media sink accepted for the
+	// turn.
+	FramesSpoken uint64
+}
+
 func (c *PipelineConfig) validate() []string {
 	return append(c.validateRequired(), c.validateBounds()...)
 }
@@ -386,6 +437,10 @@ type Pipeline struct {
 	sttOpen  speech.STTStream
 	stale    uint64
 	observer PipelineObserver
+
+	// endReason is why the session is ending, set by stop before ending. A
+	// turn the end cuts short reports it (G10).
+	endReason string
 
 	// The live turn's cancellable parts, so a barge-in can abandon them.
 	// Held here rather than passed around because the interruption arrives on
@@ -574,6 +629,10 @@ func (p *Pipeline) Fail(reason string, cause error) error {
 func (p *Pipeline) stop(end SessionState, reason string) error {
 	var err error
 	p.stopOnce.Do(func() {
+		p.mu.Lock()
+		p.endReason = reason
+		p.mu.Unlock()
+
 		// Before the bump, so a turn goroutine that sees the generation move
 		// knows the call is ending and does not report it as an interruption.
 		p.ending.Store(true)
@@ -895,6 +954,11 @@ func (p *Pipeline) closeRecognition() {
 func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream speech.STTStream) {
 	defer p.wg.Done()
 
+	// Every turn that opened reports exactly once (G10). Deferred after
+	// wg.Done, so it runs first: the report is made before Done can close.
+	tr := newTurnTrack(turn)
+	defer p.finishTurn(tr)
+
 	started := p.clock.Now()
 	var (
 		final       speech.TranscriptSegment
@@ -924,12 +988,22 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 				// nothing. Indistinguishable from silence, and handled as
 				// silence.
 				if !haveFinal || strings.TrimSpace(final.Text) == "" {
-					p.emptyTurn(ReasonEmptyTranscript)
+					// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
+					//
+					// Nothing at all is ambiguous: silence, or a recogniser
+					// that died. A provider that reports its failure settles
+					// it, and a dead recogniser is a fault, not a caller who
+					// said nothing.
+					if err := streamErr(stream); err != nil {
+						p.failRecognition(tr, provider, err)
+						return
+					}
+					p.endEmpty(tr, ReasonEmptyTranscript)
 					return
 				}
 				p.m.STTFinal.Observe(p.clock.Since(started).Seconds(), string(provider))
 				p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
-				p.runTurn(turn, final)
+				p.runTurn(tr, turn, final)
 				return
 			}
 
@@ -969,25 +1043,61 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 	}
 }
 
-// emptyTurn ends a turn that produced nothing to answer.
+// emptyTurn is endEmpty for a turn with no report, as a test drives it.
+func (p *Pipeline) emptyTurn(reason string) { p.endEmpty(nil, reason) }
+
+// endEmpty ends a turn that produced nothing to answer.
 //
 // Silence is not a failure. Routing it through StateFailed would make an
 // ordinary pause look like an outage in every dashboard that counts them.
-func (p *Pipeline) emptyTurn(reason string) {
+func (p *Pipeline) endEmpty(tr *turnTrack, reason string) {
 	p.closeRecognition()
 	// A caller who hangs up mid-utterance did not complete a turn. stop closes
 	// the recognition stream after cancelling the session, so recognize can
 	// arrive here from a hang-up as easily as from silence.
 	if p.sessionEnding() {
+		p.endCancelled(tr)
 		return
 	}
 	if err := p.cfg.FSM.To(p.ctx, StateListening, reason); err != nil {
 		p.noteTransition(err)
 	}
-	p.m.TurnsCompleted.Inc(string(OutcomeCompleted))
-	if p.observer != nil {
-		p.observer.OnTurnComplete(OutcomeCompleted, reason)
+	p.endTurn(tr, OutcomeCompleted, reason, StageRecognise)
+}
+
+// failRecognition ends a turn whose recogniser reported a failure instead of a
+// transcript (G10). The turn is lost; the call is not, as with any other
+// provider fault mid-turn.
+func (p *Pipeline) failRecognition(tr *turnTrack, provider speech.ProviderID, err error) {
+	p.closeRecognition()
+	if p.sessionEnding() {
+		p.endCancelled(tr)
+		return
 	}
+	p.note(fmt.Errorf("%w: recognition: %s", ErrProviderFailed, errText(err)))
+	p.m.ProviderFailures.Inc(string(provider), string(KindSTT), ReasonCrashed)
+	if terr := p.cfg.FSM.To(p.ctx, StateListening, ReasonCrashed); terr != nil {
+		p.noteTransition(terr)
+	}
+	p.endTurn(tr, OutcomeFailed, ReasonCrashed, StageRecognise)
+}
+
+// quietTurn ends a turn the engine chose not to answer (G10).
+//
+// A plan that is not "respond" produces no speech on this path. Ending the turn
+// quietly is right: transfer, escalation and hangup are the layer above's to
+// execute, and this pipeline inventing words for them would be it deciding
+// policy. Reported as completed, with its own reason, so an answered turn and
+// an unanswered one are no longer the same "ok".
+func (p *Pipeline) quietTurn(tr *turnTrack) {
+	if p.sessionEnding() {
+		p.endCancelled(tr)
+		return
+	}
+	if err := p.cfg.FSM.To(p.ctx, StateListening, ReasonNoResponse); err != nil {
+		p.noteTransition(err)
+	}
+	p.endTurn(tr, OutcomeCompleted, ReasonNoResponse, StagePlan)
 }
 
 // ---------------------------------------------------------------------------
@@ -995,8 +1105,9 @@ func (p *Pipeline) emptyTurn(reason string) {
 // ---------------------------------------------------------------------------
 
 // runTurn takes a final transcript through the rest of the loop.
-func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
+func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSegment) {
 	p.closeRecognition()
+	tr.transcribed()
 
 	if err := p.cfg.FSM.To(p.ctx, StateThinking, ReasonOK); err != nil {
 		p.noteTransition(err)
@@ -1023,16 +1134,13 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 	})
 	if err != nil {
 		p.note(fmt.Errorf("%w: conversation: %s", ErrProviderFailed, errText(err)))
-		p.failTurn(ReasonInvalidOutput)
+		p.failTurn(tr, ReasonInvalidOutput, StagePlan)
 		return
 	}
+	tr.planned(plan.Action)
 
 	if plan.Action != conversation.ActionRespond {
-		// A plan that is not "respond" produces no speech on this path. Ending
-		// the turn quietly is right: transfer, escalation and hangup are the
-		// layer above's to execute, and this pipeline inventing words for them
-		// would be it deciding policy.
-		p.emptyTurn(ReasonOK)
+		p.quietTurn(tr)
 		return
 	}
 
@@ -1068,10 +1176,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		if terr := p.cfg.FSM.To(p.ctx, StateListening, ReasonGovernanceDeny); terr != nil {
 			p.noteTransition(terr)
 		}
-		p.m.TurnsCompleted.Inc(string(OutcomeDenied))
-		if p.observer != nil {
-			p.observer.OnTurnComplete(OutcomeDenied, decision.Reason)
-		}
+		p.endTurn(tr, OutcomeDenied, decision.Reason, StagePlan)
 		return
 	}
 
@@ -1083,7 +1188,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 	voice, err := p.cfg.Registry.PickTTS(p.cfg.Language)
 	if err != nil {
 		p.note(fmt.Errorf("%w: synthesis: %s", ErrProviderUnavailable, errText(err)))
-		p.failTurn(ReasonUnavailable)
+		p.failTurn(tr, ReasonUnavailable, StageSynthesise)
 		return
 	}
 
@@ -1111,7 +1216,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		p.m.ProviderFailures.Inc(string(voice.ID()), string(KindTTS), ReasonStartFailed)
 		p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
 		p.note(fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err)))
-		p.failSynthesisIn(ctx, generation, ReasonStartFailed)
+		p.failSynthesisIn(ctx, tr, generation, ReasonStartFailed, StageSynthesise)
 		return
 	}
 
@@ -1119,13 +1224,15 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 	p.activeTTS = ttsStream
 	p.mu.Unlock()
 
-	// The audio pump runs while generation is still going.
+	// The audio pump runs while generation is still going. Its result is read
+	// only after audioDone closes.
 	audioDone := make(chan struct{})
+	var pumped pumpResult
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
 		defer close(audioDone)
-		p.pumpAudio(ctx, turn, ttsStream, generation)
+		pumped = p.pumpAudio(ctx, turn, ttsStream, generation)
 	}()
 
 	// ---- generation, streamed into synthesis ------------------------------
@@ -1134,7 +1241,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		p.note(err)
 		_ = ttsStream.Close() //nolint:errcheck // the failure just noted is the one reported; closing only releases the stream
 		<-audioDone
-		p.failSynthesis(generation, ReasonInvalidOutput)
+		p.endSynthesis(tr, generation, OutcomeFailed, ReasonInvalidOutput, StageChunk)
 		return
 	}
 
@@ -1157,9 +1264,10 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		p.note(fmt.Errorf("%w: generation: %s", ErrProviderFailed, errText(err)))
 		_ = ttsStream.Close() //nolint:errcheck // the failure just noted is the one reported; closing only releases the stream
 		<-audioDone
-		p.failSynthesisIn(ctx, generation, ReasonUnavailable)
+		p.failSynthesisIn(ctx, tr, generation, ReasonUnavailable, StageGenerate)
 		return
 	}
+	tr.reach(StageGenerate)
 
 	p.mu.Lock()
 	p.activeDispatcher = dispatcher
@@ -1178,13 +1286,16 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 	// The sink closes the text side; audio may still be arriving.
 	<-audioDone
 
-	p.completeTurn(ctx, dispatcher, ttsStream, generation)
+	p.completeTurn(ctx, tr, dispatcher, ttsStream, generation, sink, pumped)
 }
 
 // completeTurn releases a finished turn's dispatcher and synthesis stream, then
 // moves the session on — unless the call is ending or a barge-in already ended
 // the turn.
-func (p *Pipeline) completeTurn(turnCtx context.Context, dispatcher *rt.Dispatcher, ttsStream speech.TTSStream, generation uint64) {
+func (p *Pipeline) completeTurn(
+	turnCtx context.Context, tr *turnTrack, dispatcher *rt.Dispatcher, ttsStream speech.TTSStream,
+	generation uint64, sink *synthesisSink, pumped pumpResult,
+) {
 	p.mu.Lock()
 	if p.activeDispatcher == dispatcher {
 		p.activeDispatcher = nil
@@ -1194,7 +1305,10 @@ func (p *Pipeline) completeTurn(turnCtx context.Context, dispatcher *rt.Dispatch
 	}
 	p.mu.Unlock()
 
+	tr.spoke(sink.Submitted(), pumped.delivered)
+
 	if p.sessionEnding() {
+		p.endCancelled(tr)
 		return // the call is ending; stop makes the terminal transition
 	}
 
@@ -1210,25 +1324,82 @@ func (p *Pipeline) completeTurn(turnCtx context.Context, dispatcher *rt.Dispatch
 	// Reported as completed, a wedged provider looked like an answered caller
 	// in every observer and metric. A barge-in also cancels the turn's context,
 	// but with context.Canceled, and yieldFloor reports it first.
-	outcome, reason := OutcomeCompleted, ReasonOK
-	if timedOut(turnCtx) {
-		outcome, reason = OutcomeTimeout, ReasonTurnTimeout
-	}
-	interrupted, err := p.yieldFloor(generation, reason)
+	//
+	// A PROVIDER THAT FAILED THE ANSWER FAILED THE TURN (G10). A voice that
+	// refused the text, died on its own, or media that would not take the
+	// audio all used to end here as an answered turn.
+	end := answerOutcome(turnCtx, ttsStream, sink, pumped)
+	interrupted, err := p.yieldFloor(generation, end.reason)
 	if interrupted {
-		if !p.sessionEnding() {
-			p.endInterrupted()
+		if p.sessionEnding() {
+			p.endCancelled(tr)
+		} else {
+			p.endInterrupted(tr)
 		}
 		return
 	}
+	// Recorded only now: a fault in a turn the caller interrupted is not one.
+	p.note(end.fault)
 	if err != nil {
 		p.noteTransition(err)
 		return
 	}
-	p.m.TurnsCompleted.Inc(string(outcome))
-	if p.observer != nil {
-		p.observer.OnTurnComplete(outcome, reason)
+	p.endTurn(tr, end.outcome, end.reason, end.stage)
+}
+
+// answerEnd is how a turn that reached synthesis ended, short of an
+// interruption.
+type answerEnd struct {
+	outcome TurnOutcome
+	reason  string
+	stage   PipelineStage
+
+	// fault is the provider failure to record, or nil.
+	fault error
+}
+
+// answerOutcome decides how a turn that reached synthesis ended, short of an
+// interruption: its deadline first, then whatever failed. It records nothing;
+// the caller does, once it knows the turn was not interrupted.
+func answerOutcome(
+	turnCtx context.Context, ttsStream speech.TTSStream, sink *synthesisSink, pumped pumpResult,
+) answerEnd {
+	if timedOut(turnCtx) {
+		return answerEnd{outcome: OutcomeTimeout, reason: ReasonTurnTimeout}
 	}
+	if err := sink.failure(); err != nil {
+		return answerEnd{
+			outcome: OutcomeFailed, reason: faultReason(err), stage: StageSynthesise,
+			fault: fmt.Errorf("%w: synthesising: %s", ErrProviderFailed, errText(err)),
+		}
+	}
+	if err := streamErr(ttsStream); err != nil {
+		return answerEnd{
+			outcome: OutcomeFailed, reason: faultReason(err), stage: StageSynthesise,
+			fault: fmt.Errorf("%w: synthesis: %s", ErrProviderFailed, errText(err)),
+		}
+	}
+	if pumped.err != nil {
+		// Already recorded by the pump.
+		return answerEnd{outcome: OutcomeFailed, reason: faultReason(pumped.err), stage: StageAudioOut}
+	}
+	// AN ANSWER NOBODY HEARD WAS NOT AN ANSWER.
+	//
+	// The engine planned a response and nothing reached the caller, with no
+	// provider admitting to a fault: the model produced no text, or the voice
+	// took the text and returned no audio. Reported as completed, it was the
+	// same "ok" as a spoken answer.
+	if pumped.delivered == 0 {
+		stage := StageSynthesise
+		if sink.Submitted() == 0 {
+			stage = StageGenerate
+		}
+		return answerEnd{
+			outcome: OutcomeFailed, reason: ReasonInvalidOutput, stage: stage,
+			fault: fmt.Errorf("%w: the answer produced no audio (%s)", ErrProviderFailed, stage),
+		}
+	}
+	return answerEnd{outcome: OutcomeCompleted, reason: ReasonOK}
 }
 
 // timedOut reports whether a turn's own deadline has passed.
@@ -1265,54 +1436,56 @@ func (p *Pipeline) sessionEnding() bool {
 }
 
 // endInterrupted records a turn that an interruption ended.
-func (p *Pipeline) endInterrupted() {
-	p.m.TurnsCompleted.Inc(string(OutcomeInterrupted))
-	if p.observer != nil {
-		p.observer.OnTurnComplete(OutcomeInterrupted, ReasonBargeIn)
-	}
+func (p *Pipeline) endInterrupted(tr *turnTrack) {
+	p.endTurn(tr, OutcomeInterrupted, ReasonBargeIn, "")
 }
 
-// failSynthesis is failTurn for a turn that already holds the floor: if an
-// interruption has taken it back, the session is not this turn's to move.
+// failSynthesis is endSynthesis for a turn with no report, as a test drives it.
 func (p *Pipeline) failSynthesis(generation uint64, reason string) {
-	p.endSynthesis(generation, OutcomeFailed, reason)
+	p.endSynthesis(nil, generation, OutcomeFailed, reason, StageSynthesise)
 }
 
-// failSynthesisIn is failSynthesis for a fault that may be the turn's deadline.
+// failSynthesisIn is endSynthesis for a fault that may be the turn's deadline.
 // A provider that gave up because the turn ran out of time did not fail: the
 // turn timed out (G7).
-func (p *Pipeline) failSynthesisIn(turnCtx context.Context, generation uint64, reason string) {
+func (p *Pipeline) failSynthesisIn(
+	turnCtx context.Context, tr *turnTrack, generation uint64, reason string, stage PipelineStage,
+) {
 	if timedOut(turnCtx) {
-		p.endSynthesis(generation, OutcomeTimeout, ReasonTurnTimeout)
+		p.endSynthesis(tr, generation, OutcomeTimeout, ReasonTurnTimeout, stage)
 		return
 	}
-	p.endSynthesis(generation, OutcomeFailed, reason)
+	p.endSynthesis(tr, generation, OutcomeFailed, reason, stage)
 }
 
-// endSynthesis ends a turn that holds the floor without an answer.
-func (p *Pipeline) endSynthesis(generation uint64, outcome TurnOutcome, reason string) {
+// endSynthesis is failTurn for a turn that already holds the floor: if an
+// interruption has taken it back, the session is not this turn's to move.
+func (p *Pipeline) endSynthesis(
+	tr *turnTrack, generation uint64, outcome TurnOutcome, reason string, stage PipelineStage,
+) {
 	if p.sessionEnding() {
+		p.endCancelled(tr)
 		return
 	}
 	interrupted, err := p.yieldFloor(generation, reason)
 	if interrupted {
-		if !p.sessionEnding() {
-			p.endInterrupted()
+		if p.sessionEnding() {
+			p.endCancelled(tr)
+		} else {
+			p.endInterrupted(tr)
 		}
 		return
 	}
 	if err != nil {
 		p.noteTransition(err)
 	}
-	p.m.TurnsCompleted.Inc(string(outcome))
-	if p.observer != nil {
-		p.observer.OnTurnComplete(outcome, reason)
-	}
+	p.endTurn(tr, outcome, reason, stage)
 }
 
 // failTurn ends a turn on a fault without ending the session.
-func (p *Pipeline) failTurn(reason string) {
+func (p *Pipeline) failTurn(tr *turnTrack, reason string, stage PipelineStage) {
 	if p.sessionEnding() {
+		p.endCancelled(tr)
 		return
 	}
 	// A failed turn returns the floor rather than killing the call: one
@@ -1320,10 +1493,7 @@ func (p *Pipeline) failTurn(reason string) {
 	if err := p.cfg.FSM.To(p.ctx, StateListening, reason); err != nil {
 		p.noteTransition(err)
 	}
-	p.m.TurnsCompleted.Inc(string(OutcomeFailed))
-	if p.observer != nil {
-		p.observer.OnTurnComplete(OutcomeFailed, reason)
-	}
+	p.endTurn(tr, OutcomeFailed, reason, stage)
 }
 
 // ---------------------------------------------------------------------------
@@ -1353,6 +1523,10 @@ type synthesisSink struct {
 	submitted int
 	closed    bool
 	firstAt   time.Time
+
+	// refused is the first chunk the synthesiser refused for a reason other
+	// than backpressure (G10).
+	refused error
 }
 
 // Compile-time proof that the frozen sink port is satisfied.
@@ -1400,7 +1574,9 @@ func (s *synthesisSink) submit(chunks []speech.Chunk) error {
 				continue
 			}
 			// Detaching this sink does not fail the stream — one slow or broken
-			// consumer must not kill a live call for everything else.
+			// consumer must not kill a live call for everything else. The turn
+			// still reports it.
+			s.noteRefusal(err)
 			return fmt.Errorf("%w: synthesising: %s", ErrProviderFailed, errText(err))
 		}
 
@@ -1418,6 +1594,27 @@ func (s *synthesisSink) submit(chunks []speech.Chunk) error {
 		}
 	}
 	return nil
+}
+
+// noteRefusal keeps the synthesiser's first refusal for the turn's report —
+// unless the stream was closed under the sink: a barge-in, the turn's deadline
+// or the call ending did that, and none of them is the voice failing.
+func (s *synthesisSink) noteRefusal(err error) {
+	if errors.Is(err, speech.ErrSpeechSessionClosed) {
+		return
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.refused == nil {
+		s.refused = err
+	}
+}
+
+// failure returns the first refusal by the synthesiser, or nil.
+func (s *synthesisSink) failure() error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.refused
 }
 
 // Submitted returns how many clauses reached the synthesiser.
@@ -1453,7 +1650,7 @@ func (s *synthesisSink) Submitted() int {
 // blocking the abort behind a slow media write.
 func (p *Pipeline) pumpAudio(
 	turnCtx context.Context, turn TurnID, stream speech.TTSStream, generation uint64,
-) {
+) (result pumpResult) {
 	defer func() { _ = stream.Close() }() //nolint:errcheck // the pump's outcome is decided by the frames it delivered; a close failure has no remedy
 
 	spoke := false
@@ -1462,7 +1659,7 @@ func (p *Pipeline) pumpAudio(
 		select {
 		case <-p.ctx.Done():
 			p.withholdQueued(stream, generation)
-			return
+			return result
 
 		case <-turnCtx.Done():
 			// THE TURN'S OWN DEADLINE, not just the session's.
@@ -1473,11 +1670,11 @@ func (p *Pipeline) pumpAudio(
 			// session context is still live. The turn timeout exists precisely
 			// so one wedged provider costs one answer rather than the call.
 			p.withholdQueued(stream, generation)
-			return
+			return result
 
 		case frame, ok := <-stream.Audio():
 			if !ok {
-				return
+				return result
 			}
 
 			// Both guards, in the order that makes the window smallest: the
@@ -1498,7 +1695,7 @@ func (p *Pipeline) pumpAudio(
 				}
 				if err != nil {
 					p.noteTransition(err)
-					return
+					return result
 				}
 			}
 
@@ -1508,7 +1705,7 @@ func (p *Pipeline) pumpAudio(
 					// failure — the frame was correctly refused.
 					p.withhold(1)
 					p.withholdQueued(stream, generation)
-					return
+					return result
 				}
 				if errors.Is(err, ErrBackpressure) {
 					// The media sink is behind. Counted and dropped rather than
@@ -1519,8 +1716,10 @@ func (p *Pipeline) pumpAudio(
 					continue
 				}
 				p.note(fmt.Errorf("%w: delivering audio: %s", ErrProviderFailed, errText(err)))
-				return
+				result.err = err
+				return result
 			}
+			result.delivered++
 		}
 	}
 }

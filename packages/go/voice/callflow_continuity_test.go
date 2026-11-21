@@ -46,10 +46,11 @@ func TestCallFlow_OneConversationAnswersManyTurns(t *testing.T) {
 			feed = 3
 		}
 		c.feed(t, feed)
-		if out := c.turns.next(t, 15*time.Second); out != OutcomeCompleted {
-			t.Fatalf("turn %d ended %s, want completed", turn, out)
+		r := c.turns.nextReport(t, 15*time.Second)
+		if r.Outcome != OutcomeCompleted {
+			t.Fatalf("turn %d ended %s, want completed", turn, r.Outcome)
 		}
-		c.driver.AfterTurn(OutcomeCompleted)
+		c.driver.AfterReport(r)
 
 		c.driver.mu.Lock()
 		entry, ok := c.driver.conv.Context().Get(conversation.ScopeConversation, "last_intent")
@@ -109,8 +110,9 @@ func TestCallFlow_ClarificationLoopEscalatesAfterItsBudget(t *testing.T) {
 			feed = 3
 		}
 		c.feed(t, feed)
-		if out := c.turns.next(t, 15*time.Second); out == OutcomeFailed || out == OutcomeCancelled {
-			t.Fatalf("turn %d ended %s: a clarification is not a failure", turn, out)
+		r := c.turns.nextReport(t, 15*time.Second)
+		if r.Outcome == OutcomeFailed || r.Outcome == OutcomeCancelled {
+			t.Fatalf("turn %d ended %s: a clarification is not a failure", turn, r.Outcome)
 		}
 		us := c.utterances()
 		got, w := us[len(us)-1].Plan, want[turn-1]
@@ -121,7 +123,7 @@ func TestCallFlow_ClarificationLoopEscalatesAfterItsBudget(t *testing.T) {
 				w.action, w.reason, w.round, w.final)
 		}
 		if turn < len(want) {
-			c.driver.AfterTurn(OutcomeCompleted) // the clarification "was spoken" (R3; G4)
+			c.driver.AfterReport(r) // the clarification "was spoken" (R3; G4)
 		}
 	}
 	if s := c.driver.state(); s != conversation.StateEscalated {
@@ -144,12 +146,12 @@ func TestCallFlow_ClarificationThenAClearRequestIsAnswered(t *testing.T) {
 	c.start(t)
 
 	c.feed(t, 3)
-	c.turns.next(t, 15*time.Second)
+	r := c.turns.nextReport(t, 15*time.Second)
 	us := c.utterances()
 	if len(us) != 1 || us[0].Plan.Action != conversation.ActionClarify {
 		t.Fatalf("the unclear first attempt was planned %+v, want a clarification", us)
 	}
-	c.driver.AfterTurn(OutcomeCompleted) // the clarification "was spoken" (R3; G4)
+	c.driver.AfterReport(r) // the clarification "was spoken" (R3; G4)
 
 	c.feed(t, 10)
 	if out := c.turns.next(t, 15*time.Second); out != OutcomeCompleted {

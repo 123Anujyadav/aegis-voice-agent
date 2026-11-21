@@ -73,16 +73,20 @@ func (s *turnsIntel) analyzed() int {
 	return s.frames
 }
 
-// turnObserver records every turn's outcome, in order.
+// turnObserver records every turn's outcome and report, in arrival order.
 type turnObserver struct {
 	mu       sync.Mutex
 	outcomes []TurnOutcome
 	reasons  []string
+	reports  []TurnReport
 	chunks   int
-	done     chan TurnOutcome
+	done     chan TurnReport
 }
 
-func newTurnObserver() *turnObserver { return &turnObserver{done: make(chan TurnOutcome, 32)} }
+func newTurnObserver() *turnObserver { return &turnObserver{done: make(chan TurnReport, 32)} }
+
+// Compile-time proof that the call flows receive turn reports.
+var _ TurnReportObserver = (*turnObserver)(nil)
 
 func (o *turnObserver) OnTranscript(speech.TranscriptSegment) {}
 
@@ -97,24 +101,49 @@ func (o *turnObserver) OnTurnComplete(outcome TurnOutcome, reason string) {
 	o.outcomes = append(o.outcomes, outcome)
 	o.reasons = append(o.reasons, reason)
 	o.mu.Unlock()
+}
+
+// OnTurnReport arrives after OnTurnComplete, on the same goroutine, so a turn
+// is signalled ended only once both have been recorded. A turn the call's end
+// cut short is recorded and not signalled: nothing waits on it.
+func (o *turnObserver) OnTurnReport(r TurnReport) {
+	o.mu.Lock()
+	o.reports = append(o.reports, r)
+	o.mu.Unlock()
+	if r.Outcome == OutcomeCancelled {
+		return
+	}
 	select { // never block a pipeline goroutine; count() still sees every outcome
-	case o.done <- outcome:
+	case o.done <- r:
 	default:
 	}
 }
 
-// next waits for the next turn to end.
+// next waits for the next turn to end and returns its outcome.
 func (o *turnObserver) next(t *testing.T, d time.Duration) TurnOutcome {
 	t.Helper()
+	return o.nextReport(t, d).Outcome
+}
+
+// nextReport waits for the next turn to end and returns its report.
+func (o *turnObserver) nextReport(t *testing.T, d time.Duration) TurnReport {
+	t.Helper()
 	select {
-	case out := <-o.done:
-		return out
+	case r := <-o.done:
+		return r
 	case <-time.After(d):
 		o.mu.Lock()
 		defer o.mu.Unlock()
 		t.Fatalf("no turn ended within %s (outcomes so far %v)", d, o.outcomes)
-		return ""
+		return TurnReport{}
 	}
+}
+
+// allReports returns every report so far.
+func (o *turnObserver) allReports() []TurnReport {
+	o.mu.Lock()
+	defer o.mu.Unlock()
+	return append([]TurnReport(nil), o.reports...)
 }
 
 func (o *turnObserver) count() int {
@@ -246,10 +275,11 @@ func TestCallFlow_GreetingThenTwoTurnExchange(t *testing.T) {
 			feed = 10
 		}
 		c.feed(t, feed)
-		if out := c.turns.next(t, 15*time.Second); out != OutcomeCompleted {
-			t.Fatalf("turn %d ended %s, want completed", turn, out)
+		r := c.turns.nextReport(t, 15*time.Second)
+		if r.Outcome != OutcomeCompleted || !r.Planned || r.FramesSpoken == 0 {
+			t.Fatalf("turn %d was reported %+v, want completed, planned and spoken", turn, r)
 		}
-		step, sent := c.driver.AfterTurn(OutcomeCompleted)
+		step, sent := c.driver.AfterReport(r)
 		if !sent {
 			t.Fatalf("turn %d: no lifecycle event for a completed turn", turn)
 		}
@@ -361,6 +391,27 @@ func TestCallFlow_BargeInHandsTheFloorBackToTheCaller(t *testing.T) {
 	}
 	if told.Load() != 1 {
 		t.Fatalf("the engine was told of %d barge-ins, want 1", told.Load())
+	}
+
+	// The reports say what each turn did (G10): the interrupted answer had
+	// been planned and partly spoken; the barge-in turn was answered.
+	for len(c.turns.allReports()) < 2 {
+		if time.Now().After(deadline) {
+			t.Fatalf("two turn reports did not arrive: %+v", c.turns.allReports())
+		}
+		time.Sleep(time.Millisecond)
+	}
+	for _, r := range c.turns.allReports() {
+		switch r.Outcome {
+		case OutcomeInterrupted:
+			if !r.Planned || r.FramesSpoken == 0 || r.Stage != StageAudioOut {
+				t.Errorf("the interrupted answer was reported %+v, want planned and partly spoken", r)
+			}
+		case OutcomeCompleted:
+			if !r.Planned || r.FramesSpoken == 0 {
+				t.Errorf("the barge-in turn was reported %+v, want planned and spoken", r)
+			}
+		}
 	}
 
 	// The engine's own order: the first question, the barge-in, then the
