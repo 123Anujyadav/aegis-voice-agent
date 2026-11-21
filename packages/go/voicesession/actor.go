@@ -82,6 +82,7 @@ func (s *Session) speak(p Prompt, kind PromptKind, interruptible bool) bool {
 	}
 	s.prompt = &promptRun{id: p.ID, kind: kind, turn: turn}
 	s.summary.Prompts++
+	s.summary.Spoken = append(s.summary.Spoken, p.ID)
 	s.disarmSilence()
 	return true
 }

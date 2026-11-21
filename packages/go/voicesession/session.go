@@ -38,7 +38,13 @@ const (
 // session owns it.
 type SilencePolicy struct {
 	// Window is how long the caller may be silent, with the floor theirs,
-	// before the session acts.
+	// before the session acts. It applies to EACH silent interval, not to
+	// the whole sequence: the timer starts afresh whenever the floor returns
+	// to the caller, including after every reprompt has been said. With the
+	// defaults (6 s, 2 reprompts) a caller who never speaks hears SIL-1
+	// after 6 s, SIL-2 6 s after SIL-1 ends, and SIL-END 6 s after SIL-2
+	// ends: three intervals of silence, plus the time the prompts take. Any
+	// caller speech resets the count.
 	Window time.Duration
 
 	// Reprompts is how many silent windows get a silence prompt; the window
@@ -81,7 +87,10 @@ type Config struct {
 	// timeout plus a grace period.
 	ClosureTimeout time.Duration
 
-	// FaultBudget is how many failed planned turns a call survives.
+	// FaultBudget is how many failed planned turns a call survives: each is
+	// recovered (EventFault, then Recover()) and apologised for; the next one
+	// beyond the budget ends the call with the fault-end prompt. With the
+	// default of 2, the third failure ends the call.
 	FaultBudget int
 
 	// MailboxSize bounds the session's single event queue.
@@ -113,7 +122,10 @@ type Summary struct {
 	RecognitionFaults int // failed turns before planning
 	LostTurns         int // utterances whose plan never came (plan timeout)
 	Prompts           int // speeches the session started itself
-	ClosureTimeouts   int // planned turns closed by the session's own timeout
+	// Spoken is the ID of every speech the session started, in order: codes
+	// (for example "SIL-1.v1"), never words.
+	Spoken          []string
+	ClosureTimeouts int // planned turns closed by the session's own timeout
 }
 
 // ErrSessionEnded is returned to a caller turn when the call is over.
@@ -358,7 +370,9 @@ func (s *Session) pumpFrames(ctx context.Context) {
 // The mailbox
 // ---------------------------------------------------------------------------
 
-type event interface{ isEvent() }
+// event is anything the actor's mailbox carries: one of the ev* types below.
+// The actor's switch ignores anything else.
+type event = any
 
 type (
 	evAnswered struct{}
@@ -374,16 +388,6 @@ type (
 	evSilence struct{ seq uint64 }
 	evClosure struct{ seq uint64 }
 )
-
-func (evAnswered) isEvent() {}
-func (evHangup) isEvent()   {}
-func (evPlan) isEvent()     {}
-func (evTurn) isEvent()     {}
-func (evSpeak) isEvent()    {}
-func (evState) isEvent()    {}
-func (evChunk) isEvent()    {}
-func (evSilence) isEvent()  {}
-func (evClosure) isEvent()  {}
 
 // send queues an event, waiting for room, unless the session has ended. For
 // goroutines that may wait: the pipeline's turn and speech goroutines, timers

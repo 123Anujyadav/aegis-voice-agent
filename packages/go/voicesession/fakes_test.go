@@ -478,16 +478,19 @@ type callOpts struct {
 	faultBudget int
 	window      WindowLimits
 	sttDown     error
+	carrier     bool // run the call over the fake carrier rather than the simple leg
+	noTTS       bool // register no voice at all
 }
 
 type call struct {
-	s     *Session
-	leg   *fakeLeg
-	intel *fakeIntel
-	stt   *fakeSTT
-	tts   *fakeTTS
-	gen   *fakeGenerator
-	conv  *conversation.Conversation
+	s       *Session
+	leg     *fakeLeg
+	carrier *fakeCarrier
+	intel   *fakeIntel
+	stt     *fakeSTT
+	tts     *fakeTTS
+	gen     *fakeGenerator
+	conv    *conversation.Conversation
 
 	sum    Summary
 	runErr error
@@ -521,8 +524,10 @@ func newCall(t *testing.T, o callOpts) *call {
 		t.Fatalf("RegisterSTT: %v", regErr)
 	}
 	spec.Engine, spec.Model = "piper", voice.ModelIdentity{Model: voice.ModelID("test-voice")}
-	if regErr := reg.RegisterTTS(tts, spec); regErr != nil {
-		t.Fatalf("RegisterTTS: %v", regErr)
+	if !o.noTTS {
+		if regErr := reg.RegisterTTS(tts, spec); regErr != nil {
+			t.Fatalf("RegisterTTS: %v", regErr)
+		}
 	}
 
 	eng, err := conversation.NewEngine(conversation.DefaultConfig(), conversation.WithClassifier(fixedClassifier{}))
@@ -535,9 +540,15 @@ func newCall(t *testing.T, o callOpts) *call {
 	}
 
 	leg, intel := newFakeLeg(), &fakeIntel{}
+	var callLeg CallLeg = leg
+	var carrier *fakeCarrier
+	if o.carrier {
+		carrier = newFakeCarrier()
+		callLeg = carrier
+	}
 	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap}
 	s, err := New(Config{
-		Leg: leg, Conversation: conv, Prompts: o.prompts, Silence: o.silence,
+		Leg: callLeg, Conversation: conv, Prompts: o.prompts, Silence: o.silence,
 		FaultBudget: o.faultBudget, Window: o.window,
 		Pipeline: voice.PipelineConfig{
 			Session: voice.SessionID("ses-test"), Call: voice.CallID("call-test"),
@@ -551,7 +562,10 @@ func newCall(t *testing.T, o callOpts) *call {
 	if err != nil {
 		t.Fatalf("New: %v", err)
 	}
-	return &call{s: s, leg: leg, intel: intel, stt: stt, tts: tts, gen: gen, conv: conv, ran: make(chan struct{})}
+	return &call{
+		s: s, leg: leg, carrier: carrier, intel: intel, stt: stt, tts: tts, gen: gen, conv: conv,
+		ran: make(chan struct{}),
+	}
 }
 
 // run starts the actor; the call ends at the test's end if nothing ended it.
@@ -563,6 +577,9 @@ func (c *call) run(ctx context.Context, t *testing.T) {
 	}()
 	t.Cleanup(func() {
 		c.leg.hangUp()
+		if c.carrier != nil {
+			c.carrier.hangUp()
+		}
 		select {
 		case <-c.ran:
 		case <-time.After(30 * time.Second):

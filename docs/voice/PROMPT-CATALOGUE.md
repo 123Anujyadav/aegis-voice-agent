@@ -1,6 +1,10 @@
 # Lily AI caller-facing prompt catalogue (for owner review)
 
-- **Status:** PROPOSAL, 2026-11-21. **No entry is approved, implemented or active.**
+- **Status (updated 2026-11-21, VA-6):** **eight entries are APPROVED by the owner and implemented**, as `voicesession.ApprovedCatalogue()` (`catalogue.go`, each pinned verbatim by a test): OPEN-1, SIL-1, SIL-2, SIL-END, CL-NOISE, AP-1, AP-END and END-1, all at version `.v1`.
+  - The announcement is **not** approved (ANN-P awaits legal review; ANN-R is barred), so the catalogue holds none and still screens no call.
+  - **Nothing is active on a real call:** no telephony, speech or model service is authorised.
+  - Everything below not in that list remains a proposal.
+- **Original status:** PROPOSAL, 2026-11-21.
   - The orchestrator (`packages/go/voicesession`, VA-5b) speaks only what an approved `PromptLibrary` returns.
   - No such library exists, so today the agent says nothing on its own initiative.
   - With no approved announcement, it does not screen a call at all.
