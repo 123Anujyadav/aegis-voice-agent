@@ -1111,7 +1111,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		p.m.ProviderFailures.Inc(string(voice.ID()), string(KindTTS), ReasonStartFailed)
 		p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
 		p.note(fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err)))
-		p.failSynthesis(generation, ReasonStartFailed)
+		p.failSynthesisIn(ctx, generation, ReasonStartFailed)
 		return
 	}
 
@@ -1157,7 +1157,7 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 		p.note(fmt.Errorf("%w: generation: %s", ErrProviderFailed, errText(err)))
 		_ = ttsStream.Close() //nolint:errcheck // the failure just noted is the one reported; closing only releases the stream
 		<-audioDone
-		p.failSynthesis(generation, ReasonUnavailable)
+		p.failSynthesisIn(ctx, generation, ReasonUnavailable)
 		return
 	}
 
@@ -1178,13 +1178,13 @@ func (p *Pipeline) runTurn(turn TurnID, final speech.TranscriptSegment) {
 	// The sink closes the text side; audio may still be arriving.
 	<-audioDone
 
-	p.completeTurn(dispatcher, ttsStream, generation)
+	p.completeTurn(ctx, dispatcher, ttsStream, generation)
 }
 
 // completeTurn releases a finished turn's dispatcher and synthesis stream, then
 // moves the session on — unless the call is ending or a barge-in already ended
 // the turn.
-func (p *Pipeline) completeTurn(dispatcher *rt.Dispatcher, ttsStream speech.TTSStream, generation uint64) {
+func (p *Pipeline) completeTurn(turnCtx context.Context, dispatcher *rt.Dispatcher, ttsStream speech.TTSStream, generation uint64) {
 	p.mu.Lock()
 	if p.activeDispatcher == dispatcher {
 		p.activeDispatcher = nil
@@ -1205,7 +1205,16 @@ func (p *Pipeline) completeTurn(dispatcher *rt.Dispatcher, ttsStream speech.TTSS
 	// announce itself complete or move a state machine that has already moved
 	// on — listening -> listening is not a declared edge, and attempting it
 	// would record an invalid transition for an interruption that worked.
-	interrupted, err := p.yieldFloor(generation, ReasonOK)
+	// A TURN ITS DEADLINE RECLAIMED TIMED OUT (G7).
+	//
+	// Reported as completed, a wedged provider looked like an answered caller
+	// in every observer and metric. A barge-in also cancels the turn's context,
+	// but with context.Canceled, and yieldFloor reports it first.
+	outcome, reason := OutcomeCompleted, ReasonOK
+	if timedOut(turnCtx) {
+		outcome, reason = OutcomeTimeout, ReasonTurnTimeout
+	}
+	interrupted, err := p.yieldFloor(generation, reason)
 	if interrupted {
 		if !p.sessionEnding() {
 			p.endInterrupted()
@@ -1216,10 +1225,15 @@ func (p *Pipeline) completeTurn(dispatcher *rt.Dispatcher, ttsStream speech.TTSS
 		p.noteTransition(err)
 		return
 	}
-	p.m.TurnsCompleted.Inc(string(OutcomeCompleted))
+	p.m.TurnsCompleted.Inc(string(outcome))
 	if p.observer != nil {
-		p.observer.OnTurnComplete(OutcomeCompleted, ReasonOK)
+		p.observer.OnTurnComplete(outcome, reason)
 	}
+}
+
+// timedOut reports whether a turn's own deadline has passed.
+func timedOut(turnCtx context.Context) bool {
+	return errors.Is(turnCtx.Err(), context.DeadlineExceeded)
 }
 
 // yieldFloor returns the session to listening at the end of a turn that took the
@@ -1261,6 +1275,22 @@ func (p *Pipeline) endInterrupted() {
 // failSynthesis is failTurn for a turn that already holds the floor: if an
 // interruption has taken it back, the session is not this turn's to move.
 func (p *Pipeline) failSynthesis(generation uint64, reason string) {
+	p.endSynthesis(generation, OutcomeFailed, reason)
+}
+
+// failSynthesisIn is failSynthesis for a fault that may be the turn's deadline.
+// A provider that gave up because the turn ran out of time did not fail: the
+// turn timed out (G7).
+func (p *Pipeline) failSynthesisIn(turnCtx context.Context, generation uint64, reason string) {
+	if timedOut(turnCtx) {
+		p.endSynthesis(generation, OutcomeTimeout, ReasonTurnTimeout)
+		return
+	}
+	p.endSynthesis(generation, OutcomeFailed, reason)
+}
+
+// endSynthesis ends a turn that holds the floor without an answer.
+func (p *Pipeline) endSynthesis(generation uint64, outcome TurnOutcome, reason string) {
 	if p.sessionEnding() {
 		return
 	}
@@ -1274,9 +1304,9 @@ func (p *Pipeline) failSynthesis(generation uint64, reason string) {
 	if err != nil {
 		p.noteTransition(err)
 	}
-	p.m.TurnsCompleted.Inc(string(OutcomeFailed))
+	p.m.TurnsCompleted.Inc(string(outcome))
 	if p.observer != nil {
-		p.observer.OnTurnComplete(OutcomeFailed, reason)
+		p.observer.OnTurnComplete(outcome, reason)
 	}
 }
 

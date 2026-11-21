@@ -66,7 +66,8 @@ const (
 	// OutcomeFailed is a turn that ended on a fault.
 	OutcomeFailed TurnOutcome = "failed"
 
-	// OutcomeTimeout is a turn that exceeded TurnTimeout.
+	// OutcomeTimeout is a turn that exceeded TurnTimeout: the timeout reclaimed
+	// it, whatever stage it had reached.
 	OutcomeTimeout TurnOutcome = "timeout"
 )
 

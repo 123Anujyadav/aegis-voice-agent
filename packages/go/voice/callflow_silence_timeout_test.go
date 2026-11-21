@@ -64,13 +64,9 @@ func TestCallFlow_SilenceOpensNoTurn(t *testing.T) {
 // The voice accepts the answer and never produces audio: the turn timeout
 // reclaims the turn, the session survives, nothing stale reaches the caller.
 //
-// Two recorded gaps keep this test to the pipeline's survival:
-//   - G7: the pipeline never reports OutcomeTimeout; a turn reclaimed by
-//     TurnTimeout reaches observers and metrics as completed, so the reported
-//     outcome is deliberately not asserted;
-//   - G3: what the orchestrator should then tell the engine is open: it
-//     planned a response and is in speaking, and the frozen engine refuses
-//     EventTimeout from speaking.
+// The turn is reported as a timeout (G7, fixed). What the orchestrator should
+// then tell the engine is still open (G3): it planned a response and is in
+// speaking, and the frozen engine refuses EventTimeout from speaking.
 func TestCallFlow_TurnTimeoutCostsOneAnswerNotTheCall(t *testing.T) {
 	t.Parallel()
 	c := newCallFlow(t, harnessOpts{ttsFault: "hang", turnTimeout: 500 * time.Millisecond},
@@ -80,8 +76,8 @@ func TestCallFlow_TurnTimeoutCostsOneAnswerNotTheCall(t *testing.T) {
 
 	began := time.Now()
 	c.feed(t, 3)
-	if out := c.turns.next(t, 15*time.Second); out == OutcomeFailed || out == OutcomeCancelled {
-		t.Fatalf("a hung synthesiser ended the turn %s; the turn timeout should reclaim it", out)
+	if out := c.turns.next(t, 15*time.Second); out != OutcomeTimeout {
+		t.Fatalf("a hung synthesiser's turn was reported %s, want %s", out, OutcomeTimeout)
 	}
 	// The hang really happened: text was submitted, no audio came back, and
 	// it took the turn timeout to reclaim the turn.

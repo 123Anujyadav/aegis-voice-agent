@@ -129,8 +129,7 @@ func (d *callDriver) AfterTurn(outcome TurnOutcome) (driverStep, bool) {
 	switch outcome {
 	case OutcomeCompleted:
 		// OutcomeCompleted is reported for an answered turn, a non-respond
-		// plan, a recogniser that produced nothing usable, and a timed-out
-		// synthesis (G7, G10). Only a turn whose utterance the engine planned
+		// plan and a recogniser that produced nothing usable (G10). Only a turn whose utterance the engine planned
 		// left it waiting for speech-complete; for the others the engine is
 		// still listening and would refuse it.
 		if !d.plannedSinceLastClose() {

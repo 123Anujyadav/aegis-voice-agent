@@ -29,7 +29,7 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 | R3 | A turn whose utterance the engine planned has ended, and its answer (if any) finished playing. Not every `OutcomeCompleted` qualifies (G10) | `EventSpeechComplete` | `wait`; state `listening` |
 | R4 | The caller talked over the agent: the session's **state-change event `speaking -> interrupted`**, NOT the turn outcome (see "Order" below) | `EventInterrupt` with `InterruptionUser` | `ignore` (`interrupted_user`); state `listening` |
 | R5 | A silence window passed with no caller speech | `EventSilence` | `wait` (`silence`); state `waiting`. Later silences are ignored (`silence_ignored`), and a later caller utterance is ignored too (G6) |
-| R6 | A turn exceeded its budget | `EventTimeout` | From `listening`: `end` (`timeout`); state `timeout` (terminal). **From `speaking`: refused (G3).** The pipeline never reports `OutcomeTimeout` (G7), so this cannot yet be triggered from the outcome |
+| R6 | A turn exceeded its budget | `EventTimeout` | From `listening`: `end` (`timeout`); state `timeout` (terminal). **From `speaking`: refused (G3).** The pipeline reports `OutcomeTimeout` (`turn_timeout`) since the G7 fix |
 | R7 | A provider failed the turn (`OutcomeFailed`). Recogniser faults never report it: they end the turn as `completed` with no utterance (G10) | `EventFault` | `wait` (`fault`); state `error`, which nothing recovers (G8) |
 | R8 | The caller hung up, or the call was disconnected | `EventHangup` | `end` (`hangup`); state `ended` |
 | R9 | `OutcomeCancelled`, `OutcomeDenied` | No lifecycle event is defined | A product decision |
@@ -56,7 +56,7 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 | G4 | No caller-facing behaviour for failure or silence:<br>• a failed turn ends without a word;<br>• silence moves the engine to `waiting` and later silences are ignored, with no reprompt and no polite end;<br>• a `clarify` plan is not spoken | `voice` (the pipeline speaks `respond` only); the engine's silence policy | **A product decision** on wording and behaviour. None is invented here |
 | G5 | The pipeline cannot speak first. There is no agent-initiated turn, so the engine's greeting plan cannot be spoken | `voice` | A design decision (part of VA-5) |
 | G6 | After `EventSilence` the engine is in `waiting` and ignores the caller's next utterance (`overlap_denied`). Once told of silence, the caller is not heard | `conversation` (frozen) | A freeze exception, or an orchestrator policy (for example not sending R5) |
-| G7 | `OutcomeTimeout` is declared but the pipeline never reports it. A turn reclaimed by `TurnTimeout` reaches observers and metrics as `completed` | `voice` (`pipeline.go`) | Owner approval for a production fix (not made) |
+| G7 | `OutcomeTimeout` was declared but never reported. A turn reclaimed by `TurnTimeout` reached observers and metrics as `completed` | `voice` (`pipeline.go`) | **Fixed** (owner-approved): reported as `timeout` (`turn_timeout`), including a voice that gave up opening because the turn ran out of time |
 | G8 | After `EventFault` the engine is in `error` ("recoverable"), but no event recovers it. The next utterance is ignored, and speech-complete is refused (`error -> listening is not declared`) | `conversation` (frozen) | A freeze exception, or an orchestrator policy. The VA-3 tests use the **candidate** policy of closing a failed turn as spoken (R3) and not sending R7 |
 | G9 | Turn outcomes are not ordered across turns: an interrupted turn's outcome can arrive after the next turn's | `voice` (by design of the barge-in path) | Documented. Orchestrators must use the state-change event for R4 |
 | G10 | `OutcomeCompleted` with reason `ok` covers an answered turn and a non-respond plan alike. A recogniser crash, invalid output or empty final is also `completed` (`empty_transcript`), with no utterance sent. The outcome alone cannot tell whether the engine planned, or whether anything was spoken | `voice` (`pipeline.go`, `emptyTurn`) | Owner decision on a richer outcome. The test driver closes a turn (R3) only when an utterance reached the engine since its last lifecycle event |
@@ -86,6 +86,6 @@ The pipeline sends the engine exactly one kind of event: the caller's utterance 
 
 **Limitations:**
 - Deterministic stand-ins only. No audio, model, latency or telephony.
-- No scenario asserts the absence of a reprompt or of fallback speech (G4), and none asserts G3, G6, G7 or G8 as desired behaviour.
+- No scenario asserts the absence of a reprompt or of fallback speech (G4), and none asserts G3, G6 or G8 as desired behaviour.
 - The engine keeps one context entry (`last_intent`), so context-window trimming and expiry are not reachable through call events.
 - The race runs use a Linux container that mounts only `packages/go`. There, `providers/ollama`'s policy-document test cannot find `docs/` and fails. It passes in the normal run.
