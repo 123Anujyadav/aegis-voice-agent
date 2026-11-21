@@ -90,6 +90,7 @@ env:
     packages/go/voice
     packages/go/intent
     packages/go/voiceintel
+    packages/go/voicesession
     services/go/voice
 
   # Modules that get the REPEATED SHUFFLED race pass only (-count=5
