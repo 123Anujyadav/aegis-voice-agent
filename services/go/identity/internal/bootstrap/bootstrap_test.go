@@ -278,6 +278,9 @@ func TestBuild_InvalidURLs(t *testing.T) {
 			c.RefreshCanonicalURL = "https://identity.example.test:443/v1/token/refresh"
 		},
 		"refresh empty port": func(c *SecurityConfig) { c.RefreshCanonicalURL = "https://identity.example.test:/v1/token/refresh" },
+		"enrolment trailing-dot host": func(c *SecurityConfig) {
+			c.EnrollmentCanonicalURL = "https://identity.example.test./v1/otp/validate"
+		},
 	} {
 		t.Run(name, func(t *testing.T) {
 			c := validConfig(path)

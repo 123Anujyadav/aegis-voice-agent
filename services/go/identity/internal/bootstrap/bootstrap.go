@@ -260,8 +260,11 @@ func checkCanonicalURLs(cfg SecurityConfig) error {
 		// The app builds htu with OkHttp, which lower-cases the host and drops
 		// the default port. A canonical URL with an upper-case host or an
 		// explicit :443 is a valid URL that no app proof can match: it would
-		// start cleanly and then refuse every proof (F1). Refuse it here.
-		if u.Hostname() != strings.ToLower(u.Hostname()) || u.Port() == "443" || strings.HasSuffix(u.Host, ":") {
+		// start cleanly and then refuse every proof (F1). A trailing-dot host
+		// ("example.com.") is the same: OkHttp keeps the client's spelling, and
+		// the app is configured without the dot. Refuse them here.
+		if u.Hostname() != strings.ToLower(u.Hostname()) || u.Port() == "443" || strings.HasSuffix(u.Host, ":") ||
+			strings.HasSuffix(u.Hostname(), ".") {
 			return fmt.Errorf("%w: %s_%s must use a lower-case host and no explicit default port (:443), as the app writes it",
 				ErrInvalidConfig, EnvPrefix, c.name)
 		}

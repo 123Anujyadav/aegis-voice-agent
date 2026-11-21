@@ -7,7 +7,8 @@
 -- same transaction as its rotation; any later refresh replaces or deletes the
 -- row, so once the phone has moved on an old token is plain reuse again.
 --
--- ONE ROW PER SESSION, replaced by each operation.
+-- ONE ROW PER SESSION, replaced by each operation. recovered marks an
+-- operation a retry has recovered: recovery is one-shot.
 --
 -- ONLY KEYED HASHES. operation_hash is HMAC-SHA-256(identity key, id) and
 -- start_token_hash the refresh-token hash (0002) of the token the operation
@@ -30,5 +31,6 @@ CREATE TABLE identity_refresh_operations (
         CONSTRAINT identity_refresh_operations_start_canonical
         CHECK (start_token_hash ~ '^[0-9a-f]{64}$'),
     device_key_thumbprint  TEXT        NOT NULL CHECK (device_key_thumbprint <> ''),
-    started_at             TIMESTAMPTZ NOT NULL
+    started_at             TIMESTAMPTZ NOT NULL,
+    recovered              BOOLEAN     NOT NULL DEFAULT FALSE
 );

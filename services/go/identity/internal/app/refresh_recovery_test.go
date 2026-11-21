@@ -90,9 +90,11 @@ func (r *recoveryRig) wantReuse(t *testing.T, err error) {
 }
 
 // A lost response, then a retry of the same operation: NEW tokens, not the
-// lost ones; audited once; no alarm. A retry whose recovery response is lost
-// too recovers again. Once the phone refreshes with the delivered tokens (a
-// new operation), the old token and old id are plain reuse.
+// lost ones; audited once; no alarm. Recovery is ONE-SHOT (independent review
+// M1): a further retry of the same operation is refused without revoking or
+// alarming, and the session keeps the recovered token. Once the phone
+// refreshes with the delivered tokens (a new operation), the old token and old
+// id are plain reuse.
 func TestRefreshRecovery_LostResponseThenRetryRecovers(t *testing.T) {
 	r := newRecoveryRig(t)
 	t0 := r.sess.RefreshToken
@@ -113,16 +115,18 @@ func TestRefreshRecovery_LostResponseThenRetryRecovers(t *testing.T) {
 	if r.count(EventRefreshRecovered) != 1 || r.count(EventRefreshTokenReused) != 0 {
 		t.Fatalf("events = %+v", r.aud.snapshot())
 	}
-	// The lost token was rotated away by the recovery: never usable.
-	again, err := r.refresh(t, t0, opA, nil)
-	if err != nil || again == got {
-		t.Fatalf("second recovery: %v", err)
+	// A second retry of the same operation: refused, nothing changed.
+	if _, err = r.refresh(t, t0, opA, nil); !errors.Is(err, ErrInvalidToken) || errors.Is(err, ErrTokenReused) {
+		t.Fatalf("second recovery: err = %v, want ErrInvalidToken (one-shot)", err)
 	}
-	if r.count(EventRefreshRecovered) != 2 {
-		t.Fatalf("recoveries = %d, want 2", r.count(EventRefreshRecovered))
+	if s := r.stored(t); s.IsRevoked || s.RefreshTokenHash != rth(got) {
+		t.Fatal("a refused duplicate revoked or rotated the session")
+	}
+	if r.count(EventRefreshRecovered) != 1 || r.count(EventRefreshTokenReused) != 0 {
+		t.Fatalf("events after the duplicate = %+v", r.aud.snapshot())
 	}
 	// The phone moves on with a new operation.
-	if _, nerr := r.refresh(t, again, opB, nil); nerr != nil {
+	if _, nerr := r.refresh(t, got, opB, nil); nerr != nil {
 		t.Fatalf("next refresh: %v", nerr)
 	}
 	_, err = r.refresh(t, t0, opA, nil)
@@ -234,8 +238,9 @@ func TestRefreshRecovery_AnotherKeyIsRefusedWithoutRevocation(t *testing.T) {
 	}
 }
 
-// Concurrent retries of one lost operation: exactly one rotates; the others
-// lose the swap (ErrInvalidToken), and nothing is revoked.
+// Concurrent retries of one lost operation: exactly one recovers (one-shot);
+// the others lose the swap or find the operation recovered (ErrInvalidToken),
+// and nothing is revoked.
 func TestRefreshRecovery_ConcurrentRetriesRotateOnce(t *testing.T) {
 	r := newRecoveryRig(t)
 	t0 := r.sess.RefreshToken
@@ -270,13 +275,10 @@ func TestRefreshRecovery_ConcurrentRetriesRotateOnce(t *testing.T) {
 	}
 	close(start)
 	wg.Wait()
-	// Each success rotates the current token; a retry that read the session
-	// before another's swap loses its own swap. At least one wins, and none
-	// revokes: every retry is the recorded operation.
-	if ok.Load() < 1 || ok.Load()+lost.Load() != n {
+	if ok.Load() != 1 || ok.Load()+lost.Load() != n {
 		t.Fatalf("ok=%d lost=%d of %d", ok.Load(), lost.Load(), n)
 	}
-	if r.stored(t).IsRevoked || r.count(EventRefreshTokenReused) != 0 || r.count(EventRefreshRecovered) != int(ok.Load()) {
+	if r.stored(t).IsRevoked || r.count(EventRefreshTokenReused) != 0 || r.count(EventRefreshRecovered) != 1 {
 		t.Fatalf("revoked=%v events=%+v", r.stored(t).IsRevoked, r.aud.snapshot())
 	}
 }
@@ -412,5 +414,40 @@ func TestRefreshRecovery_RecordGoesWithTheSession(t *testing.T) {
 	r.repo.mu.Unlock()
 	if rec, err := r.repo.RefreshOperation(context.Background(), r.sess.SessionID); err != nil || rec != nil {
 		t.Fatalf("after erasure: (%+v, %v)", rec, err)
+	}
+}
+
+// sessionFaultRepo cannot read sessions after it is armed.
+type sessionFaultRepo struct {
+	*MemoryIdentityRepository
+	fail error
+}
+
+func (f *sessionFaultRepo) GetSession(ctx context.Context, id string) (*UserSession, error) {
+	if f.fail != nil {
+		return nil, f.fail
+	}
+	return f.MemoryIdentityRepository.GetSession(ctx, id)
+}
+
+// Independent review M2: a session store that cannot answer is
+// ErrIdentityStoreUnavailable (503), never ErrInvalidToken (401, which signs
+// the phone out); an unknown session is still ErrInvalidToken.
+func TestRefresh_StoreFaultIsUnavailableNotADeadSession(t *testing.T) {
+	mem := NewMemoryIdentityRepository()
+	f := &sessionFaultRepo{MemoryIdentityRepository: mem}
+	r := newFaultRig(t, f, mem)
+	f.fail = errors.New("connection reset")
+	_, err := r.refresh(t, r.sess.RefreshToken, "", nil)
+	if !errors.Is(err, ErrIdentityStoreUnavailable) || errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("store fault: err = %v, want ErrIdentityStoreUnavailable only", err)
+	}
+	f.fail = ErrInvalidToken
+	if _, err := r.refresh(t, r.sess.RefreshToken, "", nil); !errors.Is(err, ErrInvalidToken) {
+		t.Fatalf("unknown session: err = %v, want ErrInvalidToken", err)
+	}
+	f.fail = nil
+	if _, err := r.refresh(t, r.sess.RefreshToken, "", nil); err != nil {
+		t.Fatalf("after the fault: %v", err)
 	}
 }

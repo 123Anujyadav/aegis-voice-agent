@@ -336,7 +336,7 @@ func TestMigrations_ChainIsContiguousAndScoped(t *testing.T) {
 	for _, want := range []string{
 		"REFERENCES identity_sessions (session_id) ON DELETE CASCADE",
 		"CHECK (operation_hash ~ '^[0-9a-f]{64}$')", "CHECK (start_token_hash ~ '^[0-9a-f]{64}$')",
-		"CHECK (device_key_thumbprint <> '')",
+		"CHECK (device_key_thumbprint <> '')", "NOT NULL DEFAULT FALSE",
 	} {
 		if !strings.Contains(v13, want) {
 			t.Errorf("0013 lacks %q", want)

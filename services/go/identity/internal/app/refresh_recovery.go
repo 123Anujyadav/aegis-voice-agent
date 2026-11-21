@@ -47,6 +47,10 @@ var (
 	// treated as reuse (no false revocation from a store fault), never
 	// recovered without the record.
 	ErrRefreshRecoveryUnavailable = errors.New("identity: refresh operations cannot be recorded or read")
+	// ErrIdentityStoreUnavailable is a store that could not answer during a
+	// refresh. It is answered 503: never as a dead session (401), which would
+	// sign the phone out, and never as reuse.
+	ErrIdentityStoreUnavailable = errors.New("identity: the session store could not answer")
 	// ErrInvalidRefreshRecoveryWindow is a window outside
 	// [MinRefreshRecoveryWindow, MaxRefreshRecoveryWindow].
 	ErrInvalidRefreshRecoveryWindow = errors.New("identity: the refresh recovery window must be between 1 minute and 24 hours")
@@ -65,6 +69,10 @@ type RefreshOperation struct {
 	DeviceKeyThumbprint string
 	// StartedAt is when the operation first rotated.
 	StartedAt time.Time
+	// Recovered is true once a retry of the operation has recovered. Recovery
+	// is one-shot (ADR-0039 "recovers once"): a further retry of the same
+	// operation is refused without revocation (refreshOperation).
+	Recovered bool
 }
 
 // RefreshOperationRepository stores each session's latest refresh operation:
@@ -192,8 +200,10 @@ func (s *IdentityService) recordingSwap(ctx context.Context, session *UserSessio
 		return ErrInvalidToken
 	case hasID:
 		return fmt.Errorf("%w: %w", ErrRefreshRecoveryUnavailable, err)
+	case errors.Is(err, ErrRefreshTokenNotHashed), errors.Is(err, ErrInvalidIntegrityTier), errors.Is(err, ErrDeviceKeyAlreadyEnrolled):
+		return err
 	}
-	return err
+	return fmt.Errorf("%w: %w", ErrIdentityStoreUnavailable, err)
 }
 
 // refreshOperation decides what a proof-verified refresh is (ADR-0039) and
@@ -202,11 +212,16 @@ func (s *IdentityService) recordingSwap(ctx context.Context, session *UserSessio
 //   - The current token with an id: a new operation, recorded.
 //   - The current token without one: nothing (the swap deletes any record).
 //   - Another token without an id: refreshMismatch, as before ADR-0039.
-//   - Another token with an id: a recovery of the recorded operation, kept
-//     unchanged, if it matches (recovers); otherwise refreshMismatch.
+//   - Another token with an id: a recovery of the recorded operation if it
+//     matches (recovers) and has not recovered before; the record is kept,
+//     marked Recovered. A matching retry of an operation that already
+//     recovered is ErrInvalidToken WITHOUT revocation or alarm: it proved the
+//     session's key, the operation and its starting token, so it is the
+//     phone's own duplicate, not theft evidence, but recovery is one-shot
+//     (ADR-0039; independent review M1). Anything else is refreshMismatch.
 //
 // The result is recovering for a recovery, and the error is refreshMismatch's
-// answer or ErrRefreshRecoveryUnavailable.
+// answer, ErrInvalidToken, or ErrRefreshRecoveryUnavailable.
 func (s *IdentityService) refreshOperation(ctx context.Context, session *UserSession, operationID, presentedHash, jkt string) (op *RefreshOperation, recovering bool, err error) {
 	current := equalHash(session.RefreshTokenHash, presentedHash)
 	switch {
@@ -227,7 +242,12 @@ func (s *IdentityService) refreshOperation(ctx context.Context, session *UserSes
 	if rec == nil {
 		return nil, false, s.refreshMismatch(ctx, session.SessionID, presentedHash)
 	}
-	return rec, true, nil
+	if rec.Recovered {
+		return nil, false, ErrInvalidToken
+	}
+	used := *rec
+	used.Recovered = true
+	return &used, true, nil
 }
 
 // refreshRecovery answers a refresh whose (proof-verified) token is not the

@@ -250,18 +250,17 @@ func TestToken_EnrolledRefreshWithoutProofFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("reuse still revokes", func(t *testing.T) {
+	// R1 (independent review L3): without a proof, a superseded token on an
+	// enrolled session is refused, and revokes nothing.
+	t.Run("a stale token without a proof revokes nothing", func(t *testing.T) {
 		r := newMemEnrollRig(t)
 		sess, _, _ := r.enrolOK(ctx, t, "req_a", "j1")
 		markSuperseded(r.repo, sess.SessionID, "rt_stolen")
-		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, "rt_stolen"); !errors.Is(err, ErrTokenReused) {
-			t.Fatalf("stale token on an enrolled session: err = %v, want ErrTokenReused", err)
+		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, "rt_stolen"); !errors.Is(err, ErrDeviceProofRequired) {
+			t.Fatalf("stale token on an enrolled session: err = %v, want ErrDeviceProofRequired", err)
 		}
-		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
-			t.Error("reuse did not revoke the enrolled session")
-		}
-		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, sess.RefreshToken); !errors.Is(err, ErrInvalidToken) {
-			t.Errorf("after revocation: err = %v, want ErrInvalidToken", err)
+		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); stored.IsRevoked {
+			t.Error("a stale token without a proof revoked the enrolled session")
 		}
 	})
 

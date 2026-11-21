@@ -654,7 +654,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 		errors.Is(err, app.ErrDeviceRefreshUnavailable), errors.Is(err, app.ErrTokenIssuanceUnavailable),
 		errors.Is(err, app.ErrAccountDeletionUnavailable),
 		errors.Is(err, app.ErrSignOutUnavailable), errors.Is(err, app.ErrSignOutContended),
-		errors.Is(err, app.ErrRefreshRecoveryUnavailable),
+		errors.Is(err, app.ErrRefreshRecoveryUnavailable), errors.Is(err, app.ErrIdentityStoreUnavailable),
 		errors.Is(err, context.DeadlineExceeded):
 		h.problem(w, r, http.StatusServiceUnavailable, "ERR_TEMPORARILY_UNAVAILABLE")
 	default:

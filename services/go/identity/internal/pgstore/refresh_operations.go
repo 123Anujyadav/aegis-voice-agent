@@ -35,12 +35,12 @@ func (r *Repository) ReplaceSessionRecordingOperation(ctx context.Context, s *ap
 			return nil
 		}
 		if _, err := tx.Exec(ctx, `
-			INSERT INTO identity_refresh_operations (session_id, operation_hash, start_token_hash, device_key_thumbprint, started_at)
-			VALUES ($1, $2, $3, $4, $5)
+			INSERT INTO identity_refresh_operations (session_id, operation_hash, start_token_hash, device_key_thumbprint, started_at, recovered)
+			VALUES ($1, $2, $3, $4, $5, $6)
 			ON CONFLICT (session_id) DO UPDATE SET operation_hash = EXCLUDED.operation_hash,
 				start_token_hash = EXCLUDED.start_token_hash, device_key_thumbprint = EXCLUDED.device_key_thumbprint,
-				started_at = EXCLUDED.started_at`,
-			op.SessionID, op.OperationHash, op.StartTokenHash, op.DeviceKeyThumbprint, us(op.StartedAt)); err != nil {
+				started_at = EXCLUDED.started_at, recovered = EXCLUDED.recovered`,
+			op.SessionID, op.OperationHash, op.StartTokenHash, op.DeviceKeyThumbprint, us(op.StartedAt), op.Recovered); err != nil {
 			return fmt.Errorf("pgstore: recording the refresh operation: %w", Redact(err))
 		}
 		return nil
@@ -52,9 +52,9 @@ func (r *Repository) ReplaceSessionRecordingOperation(ctx context.Context, s *ap
 func (r *Repository) RefreshOperation(ctx context.Context, sessionID string) (*app.RefreshOperation, error) {
 	op := app.RefreshOperation{SessionID: sessionID}
 	err := r.pool.QueryRow(ctx, `
-		SELECT operation_hash, start_token_hash, device_key_thumbprint, started_at
+		SELECT operation_hash, start_token_hash, device_key_thumbprint, started_at, recovered
 		FROM identity_refresh_operations WHERE session_id = $1`, sessionID).
-		Scan(&op.OperationHash, &op.StartTokenHash, &op.DeviceKeyThumbprint, &op.StartedAt)
+		Scan(&op.OperationHash, &op.StartTokenHash, &op.DeviceKeyThumbprint, &op.StartedAt, &op.Recovered)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}

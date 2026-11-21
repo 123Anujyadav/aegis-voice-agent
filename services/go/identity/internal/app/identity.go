@@ -1591,7 +1591,7 @@ func (s *IdentityService) ValidateOtpWithDeviceProofAndIntegrity(ctx context.Con
 func (s *IdentityService) refreshMismatch(ctx context.Context, sessionID, presentedHash string) error {
 	superseded, err := s.repo.SupersededRefreshToken(ctx, sessionID, presentedHash)
 	if err != nil {
-		return fmt.Errorf("checking the presented refresh token: %w", err)
+		return fmt.Errorf("%w: checking the presented refresh token: %w", ErrIdentityStoreUnavailable, err)
 	}
 	if !superseded {
 		return ErrInvalidToken
@@ -1953,21 +1953,21 @@ func (s *IdentityService) RefreshToken(ctx context.Context, sessionID, oldRefres
 		return "", "", ErrInvalidToken
 	}
 
+	// A DEVICE-BOUND SESSION IS NOT REFRESHED ON THE REFRESH TOKEN ALONE. Its
+	// access tokens carry cnf.jkt, and ADR-0010 binds refresh to the device
+	// key, so a refresh must prove possession of the enrolled key — through
+	// RefreshTokenWithDeviceProof, never this method. It runs BEFORE the reuse
+	// check (R1; independent review L3): without a proof, a superseded token
+	// is not evidence of theft and must not revoke the session.
+	if session.DeviceKeyThumbprint != "" {
+		return "", "", ErrDeviceProofRequired
+	}
+
 	// Compared as keyed hashes, in constant time: the store holds no raw
 	// token to compare against.
 	presentedHash := s.refreshTokenHash(oldRefreshToken)
 	if !equalHash(session.RefreshTokenHash, presentedHash) {
 		return "", "", s.refreshMismatch(ctx, sessionID, presentedHash)
-	}
-
-	// A DEVICE-BOUND SESSION IS NOT REFRESHED ON THE REFRESH TOKEN ALONE. Its
-	// access tokens carry cnf.jkt, and ADR-0010 binds refresh to the device
-	// key, so a refresh must prove possession of the enrolled key — through
-	// RefreshTokenWithDeviceProof, never this method. It runs AFTER the reuse
-	// check, so a stale token still revokes, and BEFORE rotation, so the token
-	// presented stays valid for the proof-bound refresh.
-	if session.DeviceKeyThumbprint != "" {
-		return "", "", ErrDeviceProofRequired
 	}
 
 	newRefreshToken := s.generateSecureToken()
@@ -2073,10 +2073,12 @@ func (s *IdentityService) RefreshTokenWithDeviceProofAndIntegrity(ctx context.Co
 // the same transaction as the rotation. A retry of that operation after a lost
 // response presents the token it started with, now superseded: it recovers,
 // rotating the session's CURRENT token to a new one (no earlier token is ever
-// returned), and is audited as EventRefreshRecovered. The record is left as it
-// was, so a retry whose recovery response is lost too can recover again; the
+// returned), and is audited as EventRefreshRecovered. The
 // next refresh with the delivered tokens replaces it, and from then on the old
 // token is plain reuse. Without an id, a refresh deletes the session's record.
+//
+// Recovery is ONE-SHOT: the record is kept, marked Recovered, and a further
+// retry of the same operation is refused (ErrInvalidToken) without revoking.
 //
 // A store that cannot record or read the operation answers
 // ErrRefreshRecoveryUnavailable and changes nothing; it is never reuse.
@@ -2113,7 +2115,8 @@ func (s *IdentityService) RefreshDevice(ctx context.Context, req DeviceRefresh) 
 	}
 
 	// The swap compares against the session's CURRENT token: the presented
-	// one, or for a recovery the token the lost response carried. Losing it
+	// one, or for a recovery the token the lost response carried (and the
+	// record is kept, marked Recovered, so recovery happens once). Losing it
 	// (a concurrent refresh or recovery) is ErrInvalidToken with no
 	// revocation.
 	expected := session.RefreshTokenHash
@@ -2142,7 +2145,14 @@ func (s *IdentityService) refreshableSession(ctx context.Context, req DeviceRefr
 		return nil, ErrTokenIssuanceUnavailable
 	}
 	session, err := s.repo.GetSession(ctx, req.SessionID)
-	if err != nil || session.IsRevoked || time.Now().After(session.ExpiresAt) {
+	switch {
+	case errors.Is(err, ErrInvalidToken):
+		return nil, ErrInvalidToken
+	case err != nil:
+		// A store that cannot answer is not a dead session (independent
+		// review M2): 503, so the phone keeps its session and retries.
+		return nil, fmt.Errorf("%w: reading the session: %w", ErrIdentityStoreUnavailable, err)
+	case session.IsRevoked || time.Now().After(session.ExpiresAt):
 		return nil, ErrInvalidToken
 	}
 	if session.DeviceKeyThumbprint == "" {

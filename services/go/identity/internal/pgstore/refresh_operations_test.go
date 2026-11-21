@@ -93,6 +93,14 @@ func TestRefreshRecovery_Postgres_LostResponseRecoversOnAnotherReplica(t *testin
 	if got == lost || got == t0 {
 		t.Fatal("recovery returned an earlier token")
 	}
+	var recovered bool
+	if qerr := env.poolB.QueryRow(ctx, `SELECT recovered FROM identity_refresh_operations WHERE session_id = $1`,
+		r.sess.SessionID).Scan(&recovered); qerr != nil || !recovered {
+		t.Fatalf("recovered flag = (%v, %v), want true", recovered, qerr)
+	}
+	if _, derr := r.refresh(t, r.a, t0, recoveryOp); !errors.Is(derr, app.ErrInvalidToken) || errors.Is(derr, app.ErrTokenReused) {
+		t.Fatalf("a second recovery: err = %v, want ErrInvalidToken without reuse", derr)
+	}
 	next, err := r.refresh(t, r.a, got, "")
 	if err != nil {
 		t.Fatalf("refresh with the recovered token: %v", err)
@@ -108,8 +116,8 @@ func TestRefreshRecovery_Postgres_LostResponseRecoversOnAnotherReplica(t *testin
 	}
 }
 
-// Concurrent retries of one lost operation on two replicas: none revokes;
-// each either recovers or loses the swap.
+// Concurrent retries of one lost operation on two replicas: exactly one
+// recovers (one-shot); the others are refused; none revokes.
 func TestRefreshRecovery_Postgres_ConcurrentRetriesNeverRevoke(t *testing.T) {
 	env := requirePostgres(t)
 	r := newRecoveryReplicas(t, env)
@@ -146,7 +154,7 @@ func TestRefreshRecovery_Postgres_ConcurrentRetriesNeverRevoke(t *testing.T) {
 			t.Errorf("retry %d: %v", i, err)
 		}
 	}
-	if ok.Load() < 1 || ok.Load()+lostSwap.Load() != n {
+	if ok.Load() != 1 || ok.Load()+lostSwap.Load() != n {
 		t.Fatalf("ok=%d lost=%d of %d", ok.Load(), lostSwap.Load(), n)
 	}
 	var revoked bool
