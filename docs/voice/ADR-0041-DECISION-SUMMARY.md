@@ -51,3 +51,37 @@ The owner accepts only after the review in §1:
    - X4 for transfer;
    - mTLS and workload identity on the call-control stream (no service mesh has been chosen);
    - real providers (OD-17, OD-5, the LLM category).
+
+## 5. Human review handoff (VA-8)
+
+The packet for the independent reviewer is [`docs/adr/reviews/0041-human-review-handoff.md`](../adr/reviews/0041-human-review-handoff.md). It covers:
+- what to review, and at which commit;
+- the pre-reading;
+- the questions for each of R1–R4;
+- cross-cutting checks: privacy, residency and reversibility;
+- the verdict record.
+
+It answers none of the questions on the reviewer's behalf. Giving a reviewer access to the unpushed branch needs the owner's approval.
+
+## 6. Owner decision record (to complete after the review)
+
+Each choice and what follows from it:
+
+| # | Choice | What follows |
+|---|---|---|
+| **O1** | Accept ADR-0041, accept with conditions, or reject. Each of R1–R4 may be decided separately | **Accept:** the ADR becomes Accepted, and amendment records for C4, ADR-0004 and ADR-0005 are written. **Conditions:** recorded in the ADR before acceptance. **Reject R*n*:** that part is redrafted, and nothing is built on it |
+| **O2a** | Authorise the `session-orchestrator` Go 1.23 → 1.25 upgrade and a `Runner` hosting one session per call | A service change under the ≥ 90% coverage gate; local only until deployment is separately approved |
+| **O2b** | Authorise the call-control contract in `contracts/proto`, with generated code | A contract change; consumers (`media-relay`) are unaffected until wired |
+| **O2c** | Authorise the amendment records (C4, ADR-0004, ADR-0005) | Documentation only; follows O1 |
+| **O3** | Accept, for screening calls, that a crashed process ends its calls | Revisit when a pod failure must be survived mid-call, or when restarts drop more than 5% of calls over 7 days |
+
+```
+Owner:                 Date:            ADR commit:
+Review record:         docs/adr/reviews/0041-review-<date>.md
+O1:  R1 ___  R2 ___  R3 ___  R4 ___      (accept / conditions / reject)
+     Conditions:
+O2:  a ___   b ___   c ___               (authorise / not now)
+O3:  ___                                 (accept / reject)
+```
+
+Until this record is complete, ADR-0041 stays Proposed, and nothing is hosted, wired or deployed on the strength of it.

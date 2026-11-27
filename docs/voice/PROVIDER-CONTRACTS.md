@@ -35,6 +35,7 @@
 | STT-P2 | `Write` after `Close` returns `ErrSpeechSessionClosed` (or `ErrSTTCancelled`), and does not block | The pipeline drops a frame that reaches a stream closed during turn teardown; **any other error fails the whole call** (`pipeline.go`, `onFrame`) |
 | STT-P3 | If the stream has an `Err() error` method, it returns nil after a normal end | The pipeline reports a non-nil `Err` after an empty result as a recogniser fault (G10) |
 | STT-P4 | A provider that knows its confidence reports it; one that does not reports `ConfidenceUnknown`, never 0 | 0 tells the engine the words are noise (G1); unknown is mapped deliberately (`voice/confidence.go`). **Documentation only:** no stand-in can show whether a provider *knows* its confidence, so this is checked at adapter review, not by the suite |
+| STT-P5 | Every segment is stamped with the `Session` and `Turn` of the `STTConfig` its stream was opened with | A provider that reuses one connection can deliver a timed-out turn's late result on the next turn's stream. The pipeline drops a segment stamped for another session or turn, so it can never become the next caller's words (VA-8; found by a race test) |
 
 **What the pipeline does with recognition (tested in `voice`):**
 - **Final transcript:** only the last final is used.
@@ -44,7 +45,8 @@
   - control characters and the line and paragraph separators U+2028/U+2029 become spaces;
   - every invisible format character (Unicode category Cf) is removed: the bidirectional controls that could spoof a later display (including U+061C), zero-width spaces, the byte-order mark, the soft hyphen, and the tag characters U+E0000–U+E007F that can smuggle hidden text into a model's input;
   - the zero-width non-joiner and joiner (U+200C/U+200D) are **kept**, because Indic scripts need them.
-- **Bounds count bytes:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count UTF-8 bytes. For English that is characters; a Devanagari or other Indic character is about 3 bytes, so 1,000 allows about 330 characters. The session counts each cut transcript (`Summary.TranscriptCuts`).
+- **Bounds count bytes:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count UTF-8 bytes. For English that is characters. A visible Hindi character averages about 4.4 bytes, so 1,000 allows about 230 (measured; `TEXT-SIZE-POLICY.md` §2). The session counts each cut transcript (`Summary.TranscriptCuts`).
+- **Cuts keep characters whole** (`voice.ClipText`, VA-8). A cut never splits a Devanagari syllable or any other user-perceived character: never before a vowel sign or other mark, joiner or emoji modifier, and never after a virama or ZWJ. The unit (bytes, code points or characters) awaits owner decisions D5–D7 in `TEXT-SIZE-POLICY.md`.
 - **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
 - **A recogniser that reports a failure:** a failed turn, not silence (G10).
 - **Provider health:** a successful recognition is reported to the router's circuit breaker. Recovery on the next turn comes from the router.
@@ -80,7 +82,11 @@
 
 **Timeout, cancellation and retry:**
 - **Turn timeout:** the whole turn is bounded by `TurnTimeout` (G7). A barge-in aborts generation through the runtime dispatcher (20 ms budget).
-- **A stalled model** ends in whichever comes first: the dispatcher's `MaxChunkGap` (default 2 s) makes it a model failure, counted as a fault; `TurnTimeout` (default 60 s) makes it a timeout. With the defaults it is a fault. The end-to-end "model stalls" case disables the gap check and so tests the timeout path.
+- **A stalled model** ends in whichever comes first: the dispatcher's `MaxChunkGap` (default 2 s) makes it a model failure, counted as a fault; `TurnTimeout` (default 60 s) makes it a timeout. With the defaults it is a fault.
+  - Both paths are tested end to end. `voicesession/stall_e2e_test.go` keeps the **default** gap on a fake clock (VA-8): nothing at 1.999 s, then at 2 s the model's stream is closed. The turn is a fault charged to the budget. The completed sentence is heard and the fragment never is, and the half answer is neither kept as context nor counted answered. AP-1 and recovery follow within the budget; AP-END and the end of the call follow beyond it. The VA-7 case with the gap disabled tests the timeout path.
+  - **Where behaviour and contract differ (for the owner):**
+    - The caller hears the first sentence of an answer, then AP-1: "Sorry, I had a problem there. Could you say that again?" That asks the caller to repeat the question even though the agent stopped mid-answer. It is accurate but not ideal; better wording would need approval.
+    - The gap also bounds the time to the **first** token. A model slower than 2 s to start (a cold local model loading) is a fault, not a slow answer. ADR-0011's LLM budget is 250/550 ms, so 2 s is generous for a warm model; first-load latency must be measured when a model is chosen.
 - **Retry:** `GenerateRetries` (default 0 in `voice`; 1 in `voicesession`).
   - Only a generation that **failed to start because the model was unavailable** (`runtime.ErrProviderUnavailable`) is retried, after `GenerateRetryBackoff`, while the turn is live. The runtime has already applied its own classified retry, failover and breaker; this is one more attempt at the call level.
   - Nothing else is retried: a credential failure (`KindAuth`, which the runtime also counts as unavailable), an invariant violation, a shedding or closed runtime, an unknown error, or a cancelled turn would fail the same way again.
@@ -160,10 +166,15 @@
 
 ### Known gaps, not fixed here
 
-- **No recognition timeout.** `TurnTimeout` starts at the plan; a recogniser that accepts audio but never produces a final holds the turn open until the caller hangs up (found by the review; not reproduced by a test). A recognition deadline needs a design decision (how long a caller may speak) and is proposed for the next milestone.
-- **A barge-in during the retry backoff** is handled by the turn context (the backoff waits on it) but has no dedicated test.
-- **A recogniser that cannot open because the call has just ended** is no longer charged as a failure, but the race (a hang-up exactly while recognition opens) has no deterministic test.
-- **`voice.Config.MaxTranscriptChars`** (the provider configuration, which refuses) is distinct from `PipelineConfig.MaxTranscriptChars` (which cuts) and is not yet wired; the two must be reconciled when the service builds pipelines from configuration.
+- **No recognition timeout.** `TurnTimeout` starts at the plan; a recogniser that accepts audio but never produces a final holds the turn open until the caller hangs up. **Designed, awaiting owner decisions D1–D4:** `RECOGNITION-DEADLINE-DESIGN.md`.
+- **`voice.Config.MaxTranscriptChars`** (the provider configuration, which refuses) is distinct from `PipelineConfig.MaxTranscriptChars` (which cuts) and is not yet wired. **Recommendation, awaiting D5–D7:** `TEXT-SIZE-POLICY.md` §4.
+
+### Closed by VA-8 (deterministic tests, `voice/races_va8_test.go`)
+
+- **A barge-in during the retry wait** ends the turn as interrupted and the model is not asked again for it (the wait is an hour; only the barge-in can end it).
+- **A hang-up while recognition opens,** in both orders (the open abandoned, or completing just after), reports only the cancellation. *Defect fixed:* the failed open used to be recorded as the pipeline's fault (`Err`: "provider unavailable").
+- **Recognition completing as the call is cancelled,** in both orders, reaches neither the model nor the voice, and reports only the cancellation.
+- **A late result after a timeout,** delivered on the next turn's stream, is not the next caller's words. *Defect fixed:* it used to be (STT-P5).
 
 ## 6. What remains provider-specific (and blocked)
 
