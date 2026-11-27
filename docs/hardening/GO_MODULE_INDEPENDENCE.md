@@ -1,0 +1,190 @@
+# Go Module Independence
+
+**VA-10.3 (2026-11-27).** Every Go module must resolve, and be tidy, on its own `go.mod`, with the workspace off. This page records how that is checked, in CI and locally, and the state of every module when the check was introduced.
+
+## 1. Why the workspace hides this
+
+`go.work` stitches the repository's Go modules together so that a change in one is seen at once by every module that uses it. Inside the workspace, Go resolves first-party modules from `go.work` itself. So a module still builds when its `go.mod`:
+- is missing a requirement or a `replace`;
+- carries a requirement it no longer uses;
+- marks a direct dependency as indirect, or the reverse.
+
+pr-go's build, vet, test and lint jobs all run in the workspace, so none of that showed there. `go.work`'s header has long said that CI uses `GOWORK=off` to prove each `go.mod` is self-sufficient. Before VA-10.3 no workflow did that, except `speech-google.yml` for its one module.
+
+It mattered in practice:
+- **VA-10.2:** `voice` gained a test-only requirement on `providerconformance`. Two modules that depend on `voice`, `voiceintel` and `services/go/voice`, then stopped resolving on their own, because a dependency's `replace` lines are ignored. Their builds still passed (lazy loading) and so did the workspace. Only `go mod tidy` showed it. Fixed in `6b56dcc`.
+- **VA-10.3:** the first full check found five more modules out of step with their imports. Each had been that way since the repository was first committed (see §6).
+
+## 2. What is checked
+
+`tools/ci/check_go_modules.py` (standard library only) runs these checks, and reports every failure with the module it belongs to:
+
+1. **Discovery.** It finds every `go.mod` under the repository, not just those named in `go.work`, so a new module nobody listed is still checked. It skips hidden directories (`.git`, `.github`, `.claude`), `testdata`, `vendor` and `node_modules`.
+2. **Accounting.** Each module is either in `go.work` or in the script's `OUTSIDE_WORKSPACE` table with its reason. The check also fails on:
+   - a `go.work` entry with no `go.mod`;
+   - an exception for a module that no longer exists;
+   - an exception for a module that is also in `go.work`.
+3. **The go.mod parses** (`go mod edit -json`). A malformed one is reported against its module, and the module's path must be the repository path plus its directory.
+4. **First-party requirements are replaced.**
+   - Every requirement on a `github.com/callscreen/callscreen-platform/...` module has a `replace` to a relative directory.
+   - Every such `replace` points at a directory whose `go.mod` declares that module.
+5. **`go mod tidy -diff` with `GOWORK=off`.** The module resolves without the workspace, and its `go.mod` and `go.sum` are exactly what `go mod tidy` would write. `-diff` never writes either file. On failure, the diff or the resolution error is printed under the module's name.
+
+**No first-party path is ever fetched.** For every module, the check marks the first-party path private (`GOPRIVATE`) and turns off version-control fetches for it (`GOVCS=<path>:off`). A missing `replace` therefore fails at once with `GOVCS disallows using git...`, even with the default module proxy enabled. It can never be satisfied from the network if someone publishes something at that path. Any `GOWORK` the caller set is overridden.
+
+**Exit status:**
+- `0`: every module passes;
+- `1`: any module fails;
+- `2`: the check cannot run at all: no `go`, a Go older than 1.23 (`tidy -diff` arrived in 1.23), or no readable `go.work`.
+
+It never reports a pass for a module it did not check.
+
+## 3. In CI
+
+pr-go has a job, `module-independence` ("Go modules resolve standalone"). It is one job, not a matrix, so all modules share one module cache and the run gives one list of failures.
+- **Toolchain:** setup-go installs the pinned `GO_VERSION` (`GOTOOLCHAIN=local`, `GOFLAGS=-mod=readonly`), with the cache keyed on every `go.sum`.
+- **The check's own tests run first,** with `GO_MODULE_CHECK_REQUIRE_GO=1`, so the tests that need Go fail there rather than skip.
+- **Then the check:** `python3 -I tools/ci/check_go_modules.py .`
+- **Triggers:** it runs whenever pr-go runs: any change under `packages/go/**` or `services/go/**`, to `go.work` or `go.work.sum`, to the check or its tests, or to `pr-go.yml`.
+- **Annotations:** in GitHub Actions each failure is also written as an `::error` annotation on the module's `go.mod`.
+
+ci-gate already waits for and judges every job of every workflow a pull request triggers, so the new job needs no registration. ci-gate also runs every `tools/ci/*_test.py`, so the check's tests run there as well. They skip there if the runner has no Go 1.23 or later, and pr-go covers them.
+
+Branch protection and repository settings are unchanged. **As of VA-10.3, this job has been validated locally only. It has not run on GitHub Actions yet** (§8).
+
+## 4. Running it locally
+
+```sh
+task go:mod:check
+# or, from the repository root:
+python3 -I tools/ci/check_go_modules.py .           # Windows: python -I ...
+python3 -I tools/ci/check_go_modules.py . --jobs 8   # parallelism; default min(4, CPUs)
+```
+
+Offline, set `GOPROXY=off`, and modules whose external dependencies are already in the module cache are checked without the network. To fix a failing module, run `GOWORK=off go mod tidy` in its directory, then review the diff. Do not take tidy's output blindly; see §5.
+
+The check's tests:
+
+```sh
+GO_MODULE_CHECK_REQUIRE_GO=1 python3 -I -m unittest discover -s tools/ci -p 'check_go_modules_test.py' -v
+```
+
+## 5. Rules for go.mod changes
+
+- **A new module** goes in `go.work`. A module that must stay out goes in `OUTSIDE_WORKSPACE` instead, with its reason, reviewed like any `tools/ci` change. It is still checked standalone.
+- **A first-party requirement** always comes with a relative `replace`, in the module itself. Also add a `replace` for any first-party module its dependencies require, including test-only ones, because a dependency's own `replace` lines are ignored. Tidy and this check tell you which.
+- **Workspace-only dependencies are not supported.** There is no intended case where a module should resolve only through `go.work`. If one ever arises, the smallest safe solution is still a relative `replace`. Changing the check to allow it would need an explicit, reasoned exception, reviewed as a CI change.
+- **Do not edit a go.mod by hand just to make the check pass.** Find out why tidy disagrees. A requirement tidy wants to drop may hint at an import that was meant to exist. A module's tests can make a requirement direct.
+- **Never invent versions or publish packages.** First-party modules stay at `v0.0.0` behind relative replaces until the repository is published (see `go.work`).
+
+## 6. State when introduced (VA-10.3)
+
+53 modules: 52 in `go.work`, and `packages/go/speechproviders/google` outside it on purpose.
+- **Before:** 48 passed. Five failed tidy, all unchanged since the repository was first committed (`acaceae`, 2026-08-16):
+  - `redis`, `integrations` and `outbox` required `packages/go/platform`, which none of them imports;
+  - `persistence` required `platform` and `repository`, which it does not import, and listed `eventbus` as direct although only `outbox` imports it;
+  - `audiobridge` listed `runtime` as indirect although `bridge_test.go` imports it.
+- **The fix (`3fb4415`):** tidy's correction for each, checked first:
+  - each import was confirmed by grep;
+  - the five modules and their dependents build and vet both in the workspace and standalone;
+  - no code or import changed, and the `replace` lines were kept.
+- **After:** all 53 pass.
+
+Every module resolves standalone (`go list -m all`). Every first-party requirement is replaced, every module path matches its directory, and every `go.work` entry has a `go.mod`.
+
+### Exceptions
+
+| Module | Outside go.work because | Checked standalone |
+|---|---|---|
+| `packages/go/speechproviders/google` | ADR-0034 containment: in the workspace its dependencies would raise shared versions in other binaries (DEPENDENCY_AUDIT.md §15) | Yes. Here, and built and tested by `speech-google.yml` |
+
+### Inventory
+
+Counts are of `require` lines in each `go.mod` (direct and indirect). Every first-party requirement has a relative `replace`. Some modules also replace first-party modules they reach only through a dependency; `voice`, for example, also replaces `telephony`.
+
+| Module (directory) | go | First-party requirements (all replaced) | External requirements | In go.work |
+|---|---|---|---|---|
+| `packages/go/accesstoken` | 1.25.0 | 0 | 0 | yes |
+| `packages/go/aiproviders` | 1.25.0 | 6 | 0 | yes |
+| `packages/go/audiobridge` | 1.25.0 | 5 | 0 | yes |
+| `packages/go/audiointel` | 1.25.0 | 3 | 0 | yes |
+| `packages/go/contracts-go` | 1.23.0 | 0 | 1 | yes |
+| `packages/go/conversation` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/correlation` | 1.25.0 | 6 | 0 | yes |
+| `packages/go/dpop` | 1.25.0 | 1 | 0 | yes |
+| `packages/go/evalstore` | 1.25.0 | 3 | 6 | yes |
+| `packages/go/evalsubjects` | 1.25.0 | 7 | 0 | yes |
+| `packages/go/evaluation` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/eventbus` | 1.23.0 | 0 | 0 | yes |
+| `packages/go/governance` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/integrations` | 1.23.0 | 1 | 0 | yes |
+| `packages/go/intent` | 1.25.0 | 3 | 0 | yes |
+| `packages/go/media` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/memory` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/metrics` | 1.25.0 | 0 | 0 | yes |
+| `packages/go/metricsexport` | 1.25.0 | 1 | 0 | yes |
+| `packages/go/middleware` | 1.25.0 | 5 | 0 | yes |
+| `packages/go/outbox` | 1.23.0 | 1 | 0 | yes |
+| `packages/go/persistence` | 1.23.0 | 2 | 0 | yes |
+| `packages/go/pgshared` | 1.25.0 | 2 | 6 | yes |
+| `packages/go/platform` | 1.23.0 | 0 | 0 | yes |
+| `packages/go/providerconformance` | 1.25.0 | 5 | 0 | yes |
+| `packages/go/redis` | 1.23.0 | 0 | 0 | yes |
+| `packages/go/repository` | 1.23.0 | 0 | 0 | yes |
+| `packages/go/runtime` | 1.25.0 | 1 | 0 | yes |
+| `packages/go/speech` | 1.25.0 | 3 | 0 | yes |
+| `packages/go/speechproviders/deepgram` | 1.25.0 | 6 | 1 | yes |
+| `packages/go/speechproviders/google` | 1.26.0 | 6 | 33 | **no** (exception) |
+| `packages/go/telemetry` | 1.25.0 | 3 | 0 | yes |
+| `packages/go/telephony` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/toolruntime` | 1.25.0 | 2 | 0 | yes |
+| `packages/go/voice` | 1.25.0 | 9 | 0 | yes |
+| `packages/go/voiceintel` | 1.25.0 | 10 | 0 | yes |
+| `packages/go/voicesession` | 1.25.0 | 10 | 0 | yes |
+| `services/go/analytics` | 1.23.0 | 1 | 0 | yes |
+| `services/go/billing` | 1.23.0 | 1 | 0 | yes |
+| `services/go/cognitive-reasoning` | 1.23.0 | 1 | 0 | yes |
+| `services/go/compliance` | 1.23.0 | 1 | 0 | yes |
+| `services/go/consumer` | 1.23.0 | 1 | 0 | yes |
+| `services/go/contacts-sync` | 1.23.0 | 1 | 0 | yes |
+| `services/go/edge-api` | 1.25.0 | 10 | 6 | yes |
+| `services/go/family` | 1.23.0 | 1 | 0 | yes |
+| `services/go/fraud-detection` | 1.23.0 | 1 | 0 | yes |
+| `services/go/identity` | 1.25.0 | 10 | 10 | yes |
+| `services/go/media-relay` | 1.23.0 | 1 | 0 | yes |
+| `services/go/notification-fanout` | 1.23.0 | 1 | 0 | yes |
+| `services/go/session-orchestrator` | 1.23.0 | 1 | 0 | yes |
+| `services/go/speech-streaming` | 1.23.0 | 1 | 0 | yes |
+| `services/go/telephony-gateway` | 1.25.0 | 3 | 16 | yes |
+| `services/go/voice` | 1.25.0 | 12 | 0 | yes |
+
+## 7. Tests (regression coverage)
+
+`tools/ci/check_go_modules_test.py` has 20 tests, standard library only, and makes no network calls. The tests that need Go build throwaway module trees with `GOPROXY=off` and `GOTOOLCHAIN=local`. They cover:
+- **Discovery:** nested modules are found; hidden, `testdata`, `vendor` and `node_modules` directories are skipped.
+- **Accounting:** a new module missing from `go.work`; a `go.work` entry without a `go.mod`; stale and contradictory exceptions; every exception has a reason.
+- **Environment:** the caller's `GOWORK` is overridden, and their `GOPRIVATE` and `GOVCS` are kept, ours first. Annotations cannot spill past one line.
+- **With Go:**
+  - a clean tree passes;
+  - a stale requirement and a missing requirement each fail tidy;
+  - **workspace-only resolution:** the test first proves the module builds in the workspace, then that the check fails it, even when the caller's `GOWORK` names the workspace;
+  - a `replace` pointing at the wrong module, and a module path that doesn't match its directory, are reported;
+  - a malformed `go.mod` is reported against its module;
+  - a module missing from `go.work`, and a `go.work` entry without a `go.mod`, are reported;
+  - no `go.work` is an error, not a pass;
+  - the check never writes a `go.mod`;
+  - the command line exits 1 and names the module, and in GitHub Actions also writes a one-line annotation on that module's `go.mod`.
+
+There was also a live mutation check, not committed. Dropping `voiceintel`'s `providerconformance` replace, the VA-10.2 defect, failed the real repository's check: `voiceintel` only, exit 1, with the GOVCS message. Restoring the file made it pass again.
+
+## 8. Limits
+
+- **Validated locally, not on GitHub Actions.** The script and its tests ran:
+  - on Windows with Go 1.26.5;
+  - on a clean Linux checkout of the committed tree (`git archive`, in the `golang:1.26.10-bookworm` container), offline, against a read-only module cache. All 53 modules passed and the checkout was unchanged afterwards apart from Python's `__pycache__`.
+
+  The workflow was checked for structure (YAML, pinned actions), but actionlint was not available offline. The job's first real run will be the first time it downloads dependencies from the proxy on a clean runner.
+- **Tidy proves the module metadata, not the build.** pr-go's other jobs build, vet and test in the workspace. Only `speech-google.yml` builds a module standalone.
+- **Other build tags and platforms.** `go mod tidy` considers every build tag except `ignore` and every platform, so a dependency used by only one platform is still covered.
+- **`Taskfile.yml`'s `GO_MODULES` lists 11 of the 53 modules.** `task go:build`, `go:test`, `go:tidy` and the other Go tasks therefore cover only those 11 locally. `go:mod:check` walks the tree instead. Bringing `GO_MODULES` into line is a separate change.
+- **A module nested under a skipped directory name** (for example `testdata`) is not discovered. Go does not treat such a directory as part of the parent module either.

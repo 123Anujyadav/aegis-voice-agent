@@ -148,13 +148,18 @@ class GoCheckTest(unittest.TestCase):
         write(self.root / "packages/go/a/go.mod", "module\n")
         out = subprocess.run(  # noqa: S603 - this repository's own script
             [sys.executable, "-I", str(Path(cgm.__file__)), str(self.root)],
-            env=self.env,
+            env=dict(self.env, GITHUB_ACTIONS="true"),
             capture_output=True,
             text=True,
             check=False,
         )
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
         self.assertIn("FAIL packages/go/a: go.mod does not parse", out.stdout)
+        # In GitHub Actions, also an annotation on that module's go.mod, on one line.
+        self.assertIn(
+            "::error file=packages/go/a/go.mod,title=Go module independence::go.mod does not parse",
+            out.stdout,
+        )
 
     def test_a_stale_requirement_fails_tidy(self) -> None:
         # b gains a requirement on a, which it never imports.
