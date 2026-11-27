@@ -14,7 +14,7 @@
   - `voicesession`'s labels are its own declared codes (`TestMetrics_EveryLabelIsADeclaredCode`).
 - **Bounded cardinality.** Every label value is either a declared code or a configured provider id. The vocabulary is capped by test: at most 96 values in `voice`, and at most 20 in `voicesession`.
 
-## 2. The ten signals
+## 2. The signals (ten from VA-10, two from VA-10.1)
 
 | Signal | Metric | Type, unit | Labels (values) | Recorded when |
 |---|---|---|---|---|
@@ -29,10 +29,40 @@
 | TTS first-frame latency | `voice_tts_first_audio_seconds` | histogram, seconds | `provider` (configured voice id) | An answer's first audio frame is accepted by the media sink, measured from the first clause handed to the voice. **Answers only:** the session's own speech (announcement, prompts) is not measured yet |
 | Barge-in stop latency | `voice_barge_in_cancel_seconds` | histogram, seconds; buckets include **0.02** (ADR-0004) | — | An interruption is carried out: from the detection reaching the pipeline to the floor back with the caller, the generation invalidated (stale audio blocked from that instant) and the model's and the voice's aborts **requested** (not awaited) |
 | Call termination reason | `voicesession_calls_ended_total` | counter | `reason`: `call_ended`, `cancelled`, `crashed`, `no_approved_announcement`, `announcement_failed`, `inactivity`, `conversation_ended`, `escalated`, `transferred`, `fault_budget`, `pipeline_stopped` | A call ends, once |
+| Session speech first frame (VA-10.1) | `voice_speech_first_audio_seconds` | histogram, seconds; buckets 0.05–60 | `provider` (configured voice id), `outcome` (`completed`, `interrupted`, `failed`, `timeout`, `cancelled`) | Once per session speech (the announcement, prompts) that delivered a frame, at its end; see §2a |
+| Caller-perceived response latency (VA-10.1) | `voice_response_latency_seconds` | histogram, seconds; buckets 0.25, 0.5, **0.9**, **1.5**, **2.5**, 5, 10, 30 (ADR-0011's end-to-end p50/p95/p99) | `kind`: `answer`, `prompt` | The first frame of the response to a caller turn; see §2b |
 
 Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_seconds`, `voice_stt_final_seconds`, `voice_turns_completed_total{outcome}`, `voice_sessions_closed_total{reason}` (the pipeline's view of the end), and the flow-control counters.
 
 **Measured from where.** The recognition and TTS timings use the pipeline's clock: real time in a service, a fake clock in tests (where the recognition values are exact). First-token latency is the runtime dispatcher's own measurement.
+
+## 2a. Session speech's first frame: exact boundaries
+
+- **Start:** the speech takes the floor (`Pipeline.SpeakTurn`, on the pipeline clock), before its voice is opened.
+- **End:** the first frame of that speech the media sink **accepted**: actual delivery, not the synthesis request and not the end of synthesis.
+- **Recorded:** once, when the speech ends, labelled with how it ended. Only `outcome="completed"` is a speech heard in full. A speech interrupted, failed or cancelled **after** its first frame still records that frame, under its outcome.
+- **Not recorded:** a speech that delivered no frame at all, whether the voice could not open, produced nothing, or the call ended first. Tested in `voice/latency_test.go`.
+- **Answers** are not session speech: their first frame is `voice_tts_first_audio_seconds`, which runs from the first clause handed to the voice.
+
+## 2b. Caller-perceived response latency: exact boundaries
+
+- **Start:** the caller turn's end of speech. This is the first of:
+  - Phase 11D confirming the endpoint (`onFrame`);
+  - the recognition deadline ending the audio of a caller still talking.
+
+  A turn whose recogniser finished before either has **no start**, and nothing is recorded for it, rather than a guess.
+- **End:** the first frame the media sink accepted of the response to that turn, either:
+  - `kind="answer"`: the model's answer for that turn; or
+  - `kind="prompt"`: session speech marked as a response (`SpeakRequest.Response`). The session marks only the apology (AP-1), the noise clarification (CL-NOISE) and the fault-end (AP-END). The announcement, the opening, silence prompts and goodbyes are its own initiative and never end it.
+- **What it covers:** finalising recognition, the engine's plan, the model, synthesis and the first frame reaching the media sink, in this process.
+- **One start, at most one measurement.**
+  - The response that uses a start consumes it, so a later response is never measured from the same start.
+  - A new caller turn clears it, so a stale start never measures a later turn.
+  - A response that delivers no frame (failed, cancelled, hung up, empty) records nothing and leaves the start for the response that does follow, such as the apology after a failed answer, which is what the caller actually waited for.
+  - Durations below zero are discarded.
+- **Limitations:**
+  - It is measured **inside this process**: from the end-of-speech decision to the frame handed to the media sink. It does **not** include the carrier and network on either side, the jitter buffers, or the caller's device (ADR-0011 hops 2, 3, 9, 10, 11), nor the endpointing delay before the endpoint is confirmed (hop 1).
+  - With stand-in providers, as now, its values measure the stand-ins and the machine, never a provider or a real call.
 
 ## 3. Aggregation
 
@@ -48,11 +78,16 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
 | Model first token (hop 6) | 250 / 550 ms | `voice_model_first_token_seconds` | **None** |
 | TTS first audio (hop 8) | 90 / 180 ms | `voice_tts_first_audio_seconds` | **None** |
 | Barge-in stop | 20 ms | `voice_barge_in_cancel_seconds` | Stand-ins only, in tests; not a provider measurement |
+| Caller-perceived response (in process) | End to end p50 900 ms, p95 1,500 ms, p99 2,500 ms (ADR-0011; those include the carrier, network and device, which this does not) | `voice_response_latency_seconds` | Stand-ins only, in tests (exact durations on a fake clock); **no real measurement** |
+| Session speech first frame | No budget defined | `voice_speech_first_audio_seconds` | Stand-ins only, in tests |
 | Recognition deadline | 30 s + 2 s grace (configured, D1/D4) | `voice_recognition_seconds` | Configuration, not a budget |
 
 `voice_stt_final_seconds` runs from the recogniser opening, so it measures the caller's speaking time plus recognition. ADR-0011's hop 4 is the recognition after the end of speech. Comparing the two needs an end-of-speech timestamp, a refinement for when a real recogniser runs.
 
 ## 5. Alert recommendations for staging (starting thresholds; revisit after measurement)
+
+Two rows were added in VA-10.1. **Caller wait:** `voice_response_latency_seconds` p95 above 1.5 s for 15 min warns (ADR-0011's end-to-end p95, before network and device, so the real wait is longer). **Opening speech slow:** `voice_speech_first_audio_seconds{outcome="completed"}` p95 above 1 s for 15 min warns, because the caller hears nothing until it plays.
+
 
 | Alert | Condition | Severity | Likely cause |
 |---|---|---|---|
@@ -69,5 +104,5 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
 
 ## 6. Not measured, by decision
 
-- **Caller-perceived end-to-end latency** (end of speech to first audio). It needs the endpoint timestamp carried to the audio pump; this is a follow-up once a real recogniser makes it meaningful.
+- **The network and device parts of the caller's wait** (ADR-0011 hops 1–3 and 9–11). They are outside this process; `voice_response_latency_seconds` covers what is inside it (§2b).
 - **Per-call or per-caller series.** These are never measured: identity is not a label.
