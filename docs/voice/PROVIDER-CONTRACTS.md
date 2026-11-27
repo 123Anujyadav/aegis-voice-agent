@@ -34,13 +34,17 @@
 | STT-P1 | `OpenSTT` returns promptly when its context is already cancelled | The session's end reaches an opening recogniser only through the context. The pipeline closes open streams itself, so it does not rely on a provider closing `Results` on cancellation |
 | STT-P2 | `Write` after `Close` returns `ErrSpeechSessionClosed` (or `ErrSTTCancelled`), and does not block | The pipeline drops a frame that reaches a stream closed during turn teardown; **any other error fails the whole call** (`pipeline.go`, `onFrame`) |
 | STT-P3 | If the stream has an `Err() error` method, it returns nil after a normal end | The pipeline reports a non-nil `Err` after an empty result as a recogniser fault (G10) |
-| STT-P4 | A provider that knows its confidence reports it; one that does not reports `ConfidenceUnknown`, never 0 | 0 tells the engine the words are noise (G1); unknown is mapped deliberately (`voice/confidence.go`) |
+| STT-P4 | A provider that knows its confidence reports it; one that does not reports `ConfidenceUnknown`, never 0 | 0 tells the engine the words are noise (G1); unknown is mapped deliberately (`voice/confidence.go`). **Documentation only:** no stand-in can show whether a provider *knows* its confidence, so this is checked at adapter review, not by the suite |
 
 **What the pipeline does with recognition (tested in `voice`):**
 - **Final transcript:** only the last final is used.
 - **Bounds:** the transcript is bounded to `MaxTranscriptChars`. A longer one is cut on a character boundary and recorded on the turn report (`TranscriptCut`).
   - It is **not** marked `Truncated` to the engine. That flag means the caller was cut off mid-thought, and the engine answers it by asking them to repeat (found by the VA-7 end-to-end test).
-- **Control characters:** removed before the engine or the model sees the text.
+- **Untrusted characters** (`voice/safety.go`, `cleanText`), before the engine or the model sees the text:
+  - control characters and the line and paragraph separators U+2028/U+2029 become spaces;
+  - invisible characters that could spoof a later display are removed: the bidirectional controls (U+200E/F, U+202A–U+202E, U+2066–U+2069), the zero-width space U+200B and the byte-order mark U+FEFF;
+  - the zero-width joiner and non-joiner (U+200C/U+200D) are **kept**, because Indic scripts need them.
+- **Bounds count bytes:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count UTF-8 bytes. For English that is characters; a Devanagari or other Indic character is about 3 bytes, so 1,000 allows about 330 characters. The session counts each cut transcript (`Summary.TranscriptCuts`).
 - **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
 - **A recogniser that reports a failure:** a failed turn, not silence (G10).
 - **Provider health:** a successful recognition is reported to the router's circuit breaker. Recovery on the next turn comes from the router.
@@ -70,16 +74,17 @@
 |---|---|
 | LLM-G1 | Only text chunks are spoken; reasoning ("thinking") chunks never reach the caller (the speech sink refuses them, INV-AI-10) |
 | LLM-G2 | Control characters are removed before synthesis |
-| LLM-G3 | The answer is bounded to `MaxResponseChars`. Beyond it nothing more is spoken, and the turn is reported `completed (response_too_long)` |
+| LLM-G3 | The answer is bounded to `MaxResponseChars`. At the bound the caller hears every terminated sentence, including one ending exactly at the bound, and **never a fragment** of the next; the model is stopped and the turn is reported `completed (response_too_long)`. An answer that fits exactly is `completed (ok)` |
 | LLM-G4 | **Model output never steers the call.** It is only ever spoken. It is never parsed for commands and never sent to the engine as an event. The engine's plan is made before generation starts and is not revisited. Text such as "END CALL" or "transfer me" in an answer changes nothing (tested end to end) |
 | LLM-G5 | An empty answer is a failed turn (`invalid_output`); a model failing mid-answer is a failed turn at `generate` (G10) |
 
 **Timeout, cancellation and retry:**
 - **Turn timeout:** the whole turn is bounded by `TurnTimeout`; a stalled model is a timeout (G7). A barge-in aborts generation through the runtime dispatcher (20 ms budget).
 - **Retry:** `GenerateRetries` (default 0 in `voice`; 1 in `voicesession`).
-  - A generation that **fails to start** is retried after `GenerateRetryBackoff`, while the turn has time left.
-  - It is never retried once any text has been produced: a retry then would repeat words the caller already heard.
-  - A failure mid-answer is not retried.
+  - Only a generation that **failed to start because the model was unavailable** (`runtime.ErrProviderUnavailable`) is retried, after `GenerateRetryBackoff`, while the turn is live. The runtime has already applied its own classified retry, failover and breaker; this is one more attempt at the call level.
+  - Nothing else is retried: an invariant violation, a shedding or closed runtime, an unknown error, or a cancelled turn would fail the same way again.
+  - It is never retried once any text has been produced: a retry then would repeat words the caller already heard. A failure mid-answer is not retried.
+  - **Generator contract:** a `Generate` that returns an error must not have written to or closed the sinks it was given, because the retry reuses them. The runtime's kernel behaves so; a new `Generator` must too.
 
 ## 3. Text to speech (`speech.TTSProvider`, `speech.TTSStream`)
 
@@ -117,7 +122,9 @@
 | 4 STT | 120 / 250 | Provider behind the STT port |
 | 5 Orchestration | 20 / 60 | Orchestrator (engine plan, gate), largely overlapped |
 | 6 LLM | 250 / 550 | Provider behind the runtime port |
+| 7 Sentence segmentation (first speakable clause) | 15 / 40 | Orchestrator (the `speech` chunker) |
 | 8 TTS | 90 / 180 | Provider behind the TTS port |
+| 11 Playback jitter buffer | 60 / 100 | The caller's carrier and device (not ours; budgeted, not optimisable) |
 
 - **End to end:** p50 ≤ 900 ms, p95 ≤ 1,500 ms, p99 ≤ 2,500 ms.
 - **Barge-in:** 20 ms from detection to the output stopping.
@@ -131,6 +138,23 @@
   - With the real local recogniser, a frame reaching a stream closed during turn teardown (a known race) would have ended the whole call.
   - **Fixed:** each `ErrClosed` now also matches `ErrSpeechSessionClosed`, and still matches itself. The pipeline also accepts the port's own `ErrSTTCancelled` and `ErrTTSCancelled`.
 - **The speech module's own fakes** (frozen) do not close `Results` or `Audio` when their context ends. The pipeline does not rely on that: it closes streams itself, which is why STT-P1 and TTS-P4 require only a prompt open.
+- **Every integration check bites:** each is run against a provider built to break it (`providerconformance_test.go`), except STT-P4 (documentation only).
+- **The local adapters cannot run the suites here:** `whispercpp`, `whispercli` and `piper` need their binaries and models, which this work may not download. Their closed-stream sentinels are checked by unit tests in each adapter package; the full profile runs when OD-17 provides a model.
+
+### Independent review (VA-7) and what changed
+
+- **Retry** only an unavailable model, never a refused request or a cancelled turn (was: any error).
+- **At the bound,** drop the unterminated tail instead of speaking it (was: "...sentence one. P").
+- **An answer exactly at the bound** is complete (was: reported `response_too_long`).
+- **Invisible and bidirectional characters** are removed (was: control characters only).
+- **A recogniser that cannot open because the call has ended** is not charged as a provider failure.
+- **The cut transcript** is counted on the session summary, and every fault case in the end-to-end test asserts its fault and timeout counts. A model that stalls mid-answer is now a tested case (a timeout, then recovery).
+
+### Known gaps, not fixed here
+
+- **No recognition timeout.** `TurnTimeout` starts at the plan; a recogniser that accepts audio but never produces a final holds the turn open until the caller hangs up (found by the review; not reproduced by a test). A recognition deadline needs a design decision (how long a caller may speak) and is proposed for the next milestone.
+- **A barge-in during the retry backoff** is handled by the turn context (the backoff waits on it) but has no dedicated test.
+- **`voice.Config.MaxTranscriptChars`** (the provider configuration, which refuses) is distinct from `PipelineConfig.MaxTranscriptChars` (which cuts) and is not yet wired; the two must be reconciled when the service builds pipelines from configuration.
 
 ## 6. What remains provider-specific (and blocked)
 
