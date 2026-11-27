@@ -255,9 +255,14 @@ def replace_problems(root: Path, module: str, mod: dict, graph: set[str] | None)
 
 
 def build_problems(where: Path, env: dict[str, str]) -> list[str]:
-    """Standalone go build and go vet; vet is not run when the build fails."""
+    """Standalone go build and go vet; vet is not run when the build fails.
+
+    The build's output goes to the null device: where ./... is a single main
+    package, go build would otherwise write its binary into the module.
+    """
     for verb in ("build", "vet"):
-        out = go([verb, "-mod=readonly", "./..."], where, env)
+        output = ["-o", os.devnull] if verb == "build" else []
+        out = go([verb, "-mod=readonly", *output, "./..."], where, env)
         if out.returncode != 0:
             detail = "\n".join(s for s in (out.stdout.strip(), out.stderr.strip()) if s)
             problem = f"GOWORK=off go {verb} ./... failed:\n{detail}"

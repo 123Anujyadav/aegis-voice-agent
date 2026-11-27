@@ -71,6 +71,8 @@ class TaskfileTest(unittest.TestCase):
         for task in ("go:build", "go:test", "go:test:short", "go:vet", "go:tidy", "go:vuln"):
             self.assertIn("task: go:foreach", block(TASKFILE, f"  {task}:"), task)
         self.assertIn("--list", block(TASKFILE, "  go:modules:"))
+        # No binary is written into a module directory.
+        self.assertIn("build -o {{if eq OS", block(TASKFILE, "  go:build:"))
         self.assertIn("--build", block(TASKFILE, "  go:mod:check:"))
         # No Go task iterates a variable any more (Terraform's TF_ENVS is not ours).
         loops = re.findall(r"for: \{ var: (\w+)", TASKFILE)

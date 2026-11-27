@@ -178,11 +178,13 @@ tasks:
     cmds:
       - go work sync
 
+  # To the null device: where ./... is a single main package (most services),
+  # `go build ./...` would write its binary into the module directory.
   go:build:
     desc: 'Compile every Go module'
     cmds:
       - task: go:foreach
-        vars: { GOCMD: 'build ./...' }
+        vars: { GOCMD: 'build -o {{if eq OS "windows"}}NUL{{else}}/dev/null{{end}} ./...' }
 
   go:test:
     desc: 'Run Go unit tests with race detection'

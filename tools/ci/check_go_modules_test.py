@@ -340,6 +340,15 @@ class GoCheckTest(unittest.TestCase):
     def test_a_clean_tree_builds_and_vets(self) -> None:
         self.assertEqual(self.run_check(build=True), {})
 
+    def test_the_build_leaves_no_binary_behind(self) -> None:
+        # ./... is one main package: a plain go build would write its binary here.
+        self.module("services/go/svc", "", "package main\n\nfunc main() {}\n")
+        self.work(["packages/go/a", "packages/go/b", "services/go/svc"])
+        before = sorted(p.name for p in (self.root / "services/go/svc").iterdir())
+        self.assertEqual(self.run_check(build=True), {})
+        after = sorted(p.name for p in (self.root / "services/go/svc").iterdir())
+        self.assertEqual(after, before)
+
     def test_a_build_failure_names_its_module(self) -> None:
         # Tidy cannot see it: tidy does not type-check.
         write(self.root / "packages/go/b/broken.go", "package b\n\nvar _ = undefined\n")
