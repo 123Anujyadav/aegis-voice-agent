@@ -15,6 +15,7 @@ import (
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
 
@@ -477,9 +478,7 @@ func findWhisper(t *testing.T) string {
 // It also exercises the whole plumbing against a real process: temporary WAV,
 // argv construction, spawn, stdout capture, cleanup.
 func TestAdapter_RealToolProducesNoFabricatedTranscript(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real inference is slow; skipped under -short")
-	}
+	realprovider.Require(t, "the real local whisper tool and its model")
 
 	whisper := findWhisper(t)
 
@@ -558,9 +557,7 @@ func TestAdapter_RealToolProducesNoFabricatedTranscript(t *testing.T) {
 //
 // Skipped, never faked, where SAPI is unavailable.
 func TestAdapter_RealToolTranscribesRealSpeech(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real inference is slow; skipped under -short")
-	}
+	realprovider.Require(t, "the real local whisper tool and its model")
 	if runtime.GOOS != "windows" {
 		t.Skip("speech is generated with Windows SAPI; no generator on this platform")
 	}
@@ -792,9 +789,7 @@ func TestAdapter_ChildEnvironmentIsNotEmptied(t *testing.T) {
 // moment stdout closed, which races the reaper and lost — so a child that
 // exited 2 reported no error at all.
 func TestAdapter_FailedChildIsReportedNotSilent(t *testing.T) {
-	if testing.Short() {
-		t.Skip("spawns a real process; skipped under -short")
-	}
+	realprovider.Require(t, "the real local whisper tool")
 
 	whisper := findWhisper(t)
 

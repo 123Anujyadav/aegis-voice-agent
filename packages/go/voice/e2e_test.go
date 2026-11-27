@@ -20,6 +20,7 @@ import (
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/whispercli"
 )
@@ -209,9 +210,7 @@ func probePiper() (path, reason string) {
 // and the whole point of this one is to report exactly which boundaries were
 // proven and which could not be.
 func TestE2E_LocalIntegration(t *testing.T) {
-	if testing.Short() {
-		t.Skip("real inference is slow; skipped under -short")
-	}
+	realprovider.Require(t, "the real local whisper, Ollama and piper runtimes")
 
 	tr := &e2eTrace{}
 	format := media.PCM16Mono16k()
@@ -629,14 +628,12 @@ func runRealSTT(
 // TestE2E_MissingProviderFailsCleanly proves the Task 14 guarantees hold on the
 // REAL assembly rather than only against stand-ins.
 //
-// The synthesiser genuinely is unavailable on this machine, so this is not a
-// simulated fault: it is the deployment a developer here actually has.
+// No synthesiser is registered, so the absence is the registry's, whatever is
+// installed on the machine. It used to look for a real piper binary and skip
+// where one was found; it no longer touches the machine's runtimes at all, so
+// it runs in every ordinary test run (VA-10.1).
 func TestE2E_MissingProviderFailsCleanly(t *testing.T) {
 	t.Parallel()
-
-	if _, why := probePiper(); why == "" {
-		t.Skip("piper is installed on this machine, so its absence cannot be tested")
-	}
 
 	format := media.PCM16Mono16k()
 

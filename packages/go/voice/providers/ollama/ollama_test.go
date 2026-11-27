@@ -17,6 +17,7 @@ import (
 	"time"
 
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
 )
 
 // ---------------------------------------------------------------------------
@@ -1235,6 +1236,9 @@ func TestProvider_ConcurrentGenerationsAreIndependent(t *testing.T) {
 // against a real HTTP server above. What it forbids is SILENCE about the
 // difference between "measured against a model" and "measured against a stand-in".
 func TestProvider_RealDaemonAvailability(t *testing.T) {
+	// It used to run in every ordinary test run, -short included, and query a
+	// local Ollama daemon (VA-10.1).
+	realprovider.Require(t, "a local Ollama daemon")
 	t.Parallel()
 
 	cfg := DefaultConfig()

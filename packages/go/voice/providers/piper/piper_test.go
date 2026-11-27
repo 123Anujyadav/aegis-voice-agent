@@ -16,6 +16,7 @@ import (
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
 
@@ -483,6 +484,9 @@ func TestAdapter_MissingVoiceConfigurationIsCaughtAtStartup(t *testing.T) {
 // runtime is missing, the reason and the remedy appear in the test log rather
 // than being discovered in an end-to-end run.
 func TestAdapter_RealRuntimeAvailability(t *testing.T) {
+	// It only looks for the binary and never starts it, but a real runtime is
+	// a real runtime: gated with the rest (VA-10.1).
+	realprovider.Require(t, "a lookup of the real piper runtime on this machine")
 	t.Parallel()
 
 	binary, err := exec.LookPath("piper")
