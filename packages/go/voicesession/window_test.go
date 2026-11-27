@@ -3,6 +3,7 @@ package voicesession
 import (
 	"strings"
 	"testing"
+	"unicode/utf8"
 
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 )
@@ -75,16 +76,20 @@ func TestWindow_TruncatesALongSide(t *testing.T) {
 // Truncation never splits a multi-byte character.
 func TestWindow_TruncatesOnACharacterBoundary(t *testing.T) {
 	t.Parallel()
-	if got := clip("aé", 2); got != "a" {
-		t.Errorf("clip(\"aé\", 2) = %q, want \"a\"", got)
+	// The unit is the code point (D5): "aé" is two, whatever its bytes.
+	if got := clip("aé", 2); got != "aé" {
+		t.Errorf("clip(\"aé\", 2) = %q, want it whole", got)
 	}
-	if got := clip("नमस्ते", 4); got != "न" {
-		t.Errorf("clip of Devanagari to 4 bytes = %q, want the first character", got)
+	if got := clip("aé", 1); got != "a" {
+		t.Errorf("clip(\"aé\", 1) = %q, want \"a\"", got)
 	}
 	// Nor a Devanagari syllable (VA-8): स्ते is one character, kept or dropped
 	// whole, never left as a half-consonant.
-	if got := clip("नमस्ते", 12); got != "नम" {
-		t.Errorf("clip of Devanagari to 12 bytes = %q, want %q", got, "नम")
+	if got := clip("नमस्ते", 4); got != "नम" {
+		t.Errorf("clip of Devanagari to 4 code points = %q, want %q", got, "नम")
+	}
+	if got := clip("नमस्ते", 6); got != "नमस्ते" {
+		t.Errorf("clip of Devanagari to its own 6 code points = %q, want it whole", got)
 	}
 }
 
@@ -100,8 +105,8 @@ func TestWindow_KeepsHindiWhole(t *testing.T) {
 	if len(got) != 2 || got[0].Content != short {
 		t.Fatalf("messages %+v, want the short side kept exactly", got)
 	}
-	if kept := got[1].Content; len(kept) > 40 || !strings.HasPrefix(long, kept) || strings.HasSuffix(kept, "स्") {
-		t.Errorf("the long side was kept as %q (%d bytes)", kept, len(kept))
+	if kept := got[1].Content; utf8.RuneCountInString(kept) > 40 || !strings.HasPrefix(long, kept) || strings.HasSuffix(kept, "स्") {
+		t.Errorf("the long side was kept as %q (%d code points)", kept, utf8.RuneCountInString(kept))
 	}
 }
 

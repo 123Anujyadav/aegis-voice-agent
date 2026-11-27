@@ -80,7 +80,7 @@ const (
 
 // boundTranscript applies MaxTranscriptChars, reporting whether it cut.
 func (p *Pipeline) boundTranscript(text string) (string, bool) {
-	if p.cfg.MaxTranscriptChars <= 0 || len(text) <= p.cfg.MaxTranscriptChars {
+	if p.cfg.MaxTranscriptChars <= 0 || utf8.RuneCountInString(text) <= p.cfg.MaxTranscriptChars {
 		return text, false
 	}
 	return ClipText(text, p.cfg.MaxTranscriptChars), true
@@ -134,8 +134,7 @@ func retryableGeneration(ctx context.Context, err error) bool {
 // past the bound (it is never spoken), so the chunker still sees the space
 // that ends a sentence.
 //
-// The limit counts bytes of UTF-8, like the context window: equal to
-// characters for English, fewer characters for Indic scripts.
+// The limit counts Unicode code points, like the context window (D5).
 func (s *synthesisSink) admit(text string) (string, bool, rune) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -146,17 +145,18 @@ func (s *synthesisSink) admit(text string) (string, bool, rune) {
 		return text, false, 0
 	}
 	remaining := max(s.limit-s.chars, 0)
-	if len(text) <= remaining {
-		s.chars += len(text)
+	n := utf8.RuneCountInString(text)
+	if n <= remaining {
+		s.chars += n
 		return text, false, 0
 	}
 	kept := ClipText(text, remaining)
 	cut := text[len(kept):]
 	if strings.TrimSpace(cut) == "" {
-		s.chars += len(text)
+		s.chars += n
 		return text, false, 0
 	}
-	s.chars += len(kept)
+	s.chars += utf8.RuneCountInString(kept)
 	s.bounded = true
 	next, _ := utf8.DecodeRuneInString(cut)
 	return kept, true, next

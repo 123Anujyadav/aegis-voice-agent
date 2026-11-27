@@ -1,6 +1,8 @@
 package voicesession
 
 import (
+	"unicode/utf8"
+
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	voice "github.com/callscreen/callscreen-platform/packages/go/voice"
 )
@@ -15,6 +17,9 @@ type WindowLimits struct {
 	MaxChars int
 
 	// MaxCharsPerSide truncates each side of an exchange.
+	//
+	// Every limit here counts Unicode code points (owner decision D5, VA-9):
+	// never bytes, which gave Hindi about a quarter of English's room.
 	MaxCharsPerSide int
 }
 
@@ -29,7 +34,9 @@ type exchange struct {
 	caller, agent string
 }
 
-func (e exchange) size() int { return len(e.caller) + len(e.agent) }
+func (e exchange) size() int {
+	return utf8.RuneCountInString(e.caller) + utf8.RuneCountInString(e.agent)
+}
 
 // window is the call's bounded, in-memory context.
 //
@@ -89,7 +96,8 @@ func (w *window) clear() {
 	w.exchanges = nil
 }
 
-// clip truncates to at most n bytes, never inside a user-perceived character.
+// clip truncates to at most n code points, never inside a user-perceived
+// character.
 func clip(s string, n int) string {
 	if n <= 0 {
 		return s

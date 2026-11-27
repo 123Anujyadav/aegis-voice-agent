@@ -10,8 +10,10 @@ import (
 // ---------------------------------------------------------------------------
 //
 // Every text bound in the voice path (the transcript, the answer, the session's
-// context window) counts bytes of UTF-8 and cuts text that exceeds it. Cutting
-// on a code-point boundary is not enough for the languages this serves: a
+// context window) counts Unicode code points (owner decision D5, VA-9) — never
+// bytes, which gave a Hindi caller about a quarter of an English caller's room
+// — and cuts text that exceeds it. Cutting on a code-point boundary is not
+// enough for the languages this serves: a
 // Devanagari syllable is several code points, and a cut inside it changes the
 // word the engine and the model read.
 //
@@ -37,20 +39,25 @@ import (
 // Not handled: a pair of regional indicators (a flag) can be split, leaving
 // one unpaired indicator; flags are not expected in speech.
 
-// ClipText returns the longest prefix of s that is at most maxBytes bytes long
-// and ends on a character boundary that splits no user-perceived character.
-// It returns s unchanged when it fits, and "" when maxBytes is not positive or
-// the first character alone is longer.
-func ClipText(s string, maxBytes int) string {
-	if len(s) <= maxBytes {
-		return s
-	}
-	if maxBytes <= 0 {
+// ClipText returns the longest prefix of s that is at most maxChars Unicode
+// code points long and ends on a boundary that splits no user-perceived
+// character. It returns s unchanged when it fits, and "" when maxChars is not
+// positive or the first character alone is longer.
+func ClipText(s string, maxChars int) string {
+	if maxChars <= 0 {
+		if s == "" {
+			return s
+		}
 		return ""
 	}
-	cut := maxBytes
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
+	cut, n := 0, 0
+	for cut < len(s) && n < maxChars {
+		_, size := utf8.DecodeRuneInString(s[cut:])
+		cut += size
+		n++
+	}
+	if cut == len(s) {
+		return s
 	}
 	for cut > 0 && !clusterBoundary(s, cut) {
 		_, size := utf8.DecodeLastRuneInString(s[:cut])

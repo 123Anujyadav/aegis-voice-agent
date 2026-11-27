@@ -572,20 +572,44 @@ type Config struct {
 	TTS   TTSProviderConfig
 	Model ModelProviderConfig
 
-	// MaxTranscriptChars bounds a single transcript before it is refused.
-	//
-	// The provider configuration's bound, not yet wired to a pipeline. The
-	// bounds a pipeline enforces are PipelineConfig.MaxTranscriptChars and
-	// MaxResponseChars (VA-7), which cut rather than refuse; reconcile the two
-	// when the service builds pipelines from this configuration.
+	// MaxTranscriptChars is the outer ceiling on a single transcript, in
+	// Unicode code points (owner decisions D5, D6; VA-9). It does not refuse:
+	// ApplyTextCeiling lowers a pipeline's MaxTranscriptChars to it, and the
+	// pipeline cuts longer text at a boundary that splits no user-perceived
+	// character. The field, its default (4,096) and its validation (positive)
+	// are unchanged; only the documented "refused" became "cut".
 	//
 	// A recogniser that malfunctions can emit unbounded text, and that text
 	// becomes a prompt. Bounding it here is cheaper than discovering the bound
 	// in a token bill.
 	MaxTranscriptChars int
 
-	// MaxResponseChars bounds a generated response.
+	// MaxResponseChars is the outer ceiling on what is spoken of one
+	// generated response, in code points, applied as MaxTranscriptChars is.
 	MaxResponseChars int
+}
+
+// ApplyTextCeiling returns pc with this configuration's text limits applied
+// as an outer ceiling (D6): each of the pipeline's limits becomes the smaller
+// of its own and the configuration's, and a pipeline limit left at zero
+// (unbounded) takes the configuration's. A non-positive configuration limit
+// (which Validate refuses) leaves the pipeline's as it is.
+func (c Config) ApplyTextCeiling(pc PipelineConfig) PipelineConfig {
+	pc.MaxTranscriptChars = ceiling(pc.MaxTranscriptChars, c.MaxTranscriptChars)
+	pc.MaxResponseChars = ceiling(pc.MaxResponseChars, c.MaxResponseChars)
+	return pc
+}
+
+// ceiling is the smaller of limit and v, where a non-positive v is
+// unbounded.
+func ceiling(v, limit int) int {
+	if limit <= 0 {
+		return v
+	}
+	if v <= 0 || v > limit {
+		return limit
+	}
+	return v
 }
 
 // Validate checks the whole configuration, reporting every problem.

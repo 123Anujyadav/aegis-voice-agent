@@ -242,13 +242,15 @@ type PipelineConfig struct {
 	History func() []rt.Message
 
 	// MaxTranscriptChars bounds the caller's words given to the engine and
-	// the model; longer is cut on a character boundary. The cut is recorded on
+	// the model, in Unicode code points (D5); longer is cut at a boundary that
+	// splits no user-perceived character (ClipText). The cut is recorded on
 	// the TurnReport (TranscriptCut), NOT as the utterance's Truncated flag,
 	// which tells the engine the caller was cut off mid-thought and makes it
 	// ask them to repeat. Zero means unbounded.
 	MaxTranscriptChars int
 
-	// MaxResponseChars bounds what is spoken of one answer; at the bound the
+	// MaxResponseChars bounds what is spoken of one answer, in Unicode code
+	// points (D5); at the bound the
 	// model is stopped and the turn reports response_too_long. Zero means
 	// unbounded (MaxOutputTokens still bounds the model).
 	MaxResponseChars int
