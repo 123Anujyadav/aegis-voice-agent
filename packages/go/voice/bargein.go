@@ -103,9 +103,14 @@ var _ audiointel.SpeechController = (*audiobridge.Adapter)(nil)
 func (c *interruptController) Interrupt(ctx context.Context, reason string) error {
 	p := c.p
 
+	// The barge-in's stop latency (VA-10c): from the detection reaching this
+	// layer to the generation invalidated, the model aborted, the voice closed
+	// and the floor the caller's. Measured, against ADR-0004's 20 ms budget.
+	started := p.clock.Now()
 	if err := c.take(ctx, reason); err != nil {
 		return err
 	}
+	p.m.BargeInCancel.Observe(p.clock.Since(started).Seconds())
 
 	c.delivered.Add(1)
 	p.m.StaleChunksBlocked.Add(0) // registers the series even at zero

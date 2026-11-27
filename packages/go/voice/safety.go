@@ -83,6 +83,7 @@ func (p *Pipeline) boundTranscript(text string) (string, bool) {
 	if p.cfg.MaxTranscriptChars <= 0 || utf8.RuneCountInString(text) <= p.cfg.MaxTranscriptChars {
 		return text, false
 	}
+	p.m.TranscriptsCut.Inc()
 	return ClipText(text, p.cfg.MaxTranscriptChars), true
 }
 

@@ -2,6 +2,7 @@ package voice
 
 import (
 	"errors"
+	"time"
 
 	"github.com/callscreen/callscreen-platform/packages/go/conversation"
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
@@ -188,6 +189,9 @@ func faultReason(err error) string {
 type pumpResult struct {
 	// delivered is how many frames the media sink accepted.
 	delivered uint64
+
+	// firstFrameAt is when the media sink accepted the first of them.
+	firstFrameAt time.Time
 
 	// dropped is how many frames the media sink was too far behind to take.
 	dropped uint64

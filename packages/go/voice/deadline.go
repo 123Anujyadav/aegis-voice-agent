@@ -33,12 +33,16 @@ type recognitionDeadline struct {
 
 	limitTimer, graceTimer rt.Timer
 
+	// opened is when the recogniser opened: where the turn's recognition, and
+	// its deadline, are measured from.
+	opened time.Time
+
 	// cut is set when the deadline ended the caller's audio.
 	cut bool
 }
 
 func newRecognitionDeadline(p *Pipeline, stream speech.STTStream) *recognitionDeadline {
-	d := &recognitionDeadline{p: p, stream: stream}
+	d := &recognitionDeadline{p: p, stream: stream, opened: p.clock.Now()}
 	if p.cfg.MaxUtteranceDuration > 0 {
 		d.limitTimer = p.clock.NewTimer(p.cfg.MaxUtteranceDuration)
 	}
@@ -103,11 +107,13 @@ func (d *recognitionDeadline) stop() {
 // segments was working and is not a failure; one that produced nothing at all
 // in the whole turn is, and its health pays for it so the router can move to
 // another. A hang-up meanwhile is only the hang-up.
-func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID, heard bool) {
+//
+// It returns the reason the turn ended with, or "" for a hang-up.
+func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID, heard bool) string {
 	p.closeRecognition()
 	if p.sessionEnding() {
 		p.endCancelled(tr)
-		return
+		return ""
 	}
 	reason := ReasonRecognitionTimeout
 	if !heard {
@@ -121,4 +127,5 @@ func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID,
 		p.noteTransition(err)
 	}
 	p.endTurn(tr, OutcomeTimeout, reason, StageRecognise)
+	return reason
 }

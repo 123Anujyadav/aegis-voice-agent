@@ -72,7 +72,17 @@ type VoiceMetrics struct {
 	// RecognitionDeadlines counts turns the recognition deadline reached, by
 	// how they ended: cut, timeout or no result (VA-9). Codes, never words.
 	RecognitionDeadlines *Counter // reason
-	StaleChunksBlocked   *Counter // the barge-in correctness counter
+
+	// RecognitionSeconds is how long each caller turn's recognition took, from
+	// its recogniser opening to its end, by how it ended (VA-10c).
+	RecognitionSeconds *Histogram // reason
+	// RecognitionGraceExpiries counts recognisers abandoned at the end of
+	// their grace, still not finished (VA-10c).
+	RecognitionGraceExpiries *Counter
+	// TranscriptsCut counts caller transcripts cut to MaxTranscriptChars
+	// (VA-10c). Cuts by the recognition deadline are RecognitionDeadlines.
+	TranscriptsCut     *Counter
+	StaleChunksBlocked *Counter // the barge-in correctness counter
 
 	// Governance.
 	GovernanceDecisions *Counter // outcome
@@ -117,8 +127,10 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.STTFirstPartial = m.reg.Histogram("voice_stt_first_partial_seconds",
 		providerSecs, "provider")
 	m.STTFinal = m.reg.Histogram("voice_stt_final_seconds", providerSecs, "provider")
+	// By tier, not provider: the runtime picks the provider within a tier and
+	// does not report it on the stream.
 	m.ModelFirstToken = m.reg.Histogram("voice_model_first_token_seconds",
-		firstTokenSecs, "provider")
+		firstTokenSecs, "tier")
 	m.TTSFirstAudio = m.reg.Histogram("voice_tts_first_audio_seconds",
 		providerSecs, "provider")
 	m.TurnLatency = m.reg.Histogram("voice_turn_seconds", turnSecs)
@@ -138,6 +150,12 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.Backpressure = m.reg.Counter("voice_backpressure_total", "stage")
 	m.DroppedChunks = m.reg.Counter("voice_dropped_chunks_total", "stage", "reason")
 	m.RecognitionDeadlines = m.reg.Counter("voice_recognition_deadlines_total", "reason")
+	// Up to the 30 s deadline and its 2 s grace, and beyond for an unbounded
+	// configuration. The 30 and 32 edges are the approved deadline and grace.
+	recognitionSecs := []float64{0.5, 1, 2, 5, 10, 15, 20, 30, 32, 45, 60, 120}
+	m.RecognitionSeconds = m.reg.Histogram("voice_recognition_seconds", recognitionSecs, "reason")
+	m.RecognitionGraceExpiries = m.reg.Counter("voice_recognition_grace_expiries_total")
+	m.TranscriptsCut = m.reg.Counter("voice_transcripts_cut_total")
 	m.StaleChunksBlocked = m.reg.Counter("voice_stale_chunks_blocked_total")
 
 	m.GovernanceDecisions = m.reg.Counter("voice_governance_decisions_total", "outcome")

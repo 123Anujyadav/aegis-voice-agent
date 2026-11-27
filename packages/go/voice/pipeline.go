@@ -1099,7 +1099,9 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 	tr := newTurnTrack(turn)
 	defer p.finishTurn(tr)
 
-	started := p.clock.Now()
+	// Measured from the recogniser opening, with the deadline, not from
+	// whenever this goroutine was scheduled.
+	started := dl.opened
 	var (
 		final       speech.TranscriptSegment
 		haveFinal   bool
@@ -1133,6 +1135,7 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			// said, and the turn goes on with it (D2); with none, the turn has
 			// timed out (D3).
 			_ = stream.Close() //nolint:errcheck // the recogniser is abandoned; a close failure has no remedy
+			p.m.RecognitionGraceExpiries.Inc()
 			p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
 				final: final, haveFinal: haveFinal, heard: heard, started: started,
 			})
@@ -1226,22 +1229,42 @@ func (p *Pipeline) recognitionEnded(
 	// silence.
 	r.final.Text = cleanText(r.final.Text) // untrusted: no control characters reach the engine or the model
 	if !r.haveFinal || strings.TrimSpace(r.final.Text) == "" {
-		p.noFinal(tr, provider, stream, dl, r.heard)
+		p.noFinal(tr, provider, stream, dl, r)
 		return
 	}
+	reason := ReasonOK
 	if dl.cut {
 		tr.recognitionCut()
 		p.m.RecognitionDeadlines.Inc(ReasonRecognitionCut)
+		reason = ReasonRecognitionCut
 	}
+	p.m.RecognitionSeconds.Observe(p.clock.Since(r.started).Seconds(), reason)
 	p.m.STTFinal.Observe(p.clock.Since(r.started).Seconds(), string(provider))
 	p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
 	p.runTurn(tr, turn, r.final)
 }
 
+// observeAnswerLatency records an answer's two latencies (VA-10c), measured,
+// never budgets: the model's first token, by tier, and the voice's first frame
+// — from the first clause handed to it to the first frame the media sink took
+// — by provider. Nothing is recorded for a stage that never happened.
+func (p *Pipeline) observeAnswerLatency(run answerRun) {
+	if ttft := run.result.TimeToFirstToken; ttft > 0 {
+		p.m.ModelFirstToken.Observe(ttft.Seconds(), p.cfg.Tier.String())
+	}
+	run.sink.mu.Lock()
+	firstClause := run.sink.firstAt
+	run.sink.mu.Unlock()
+	if first := run.pumped.firstFrameAt; !firstClause.IsZero() && !first.IsZero() && !first.Before(firstClause) {
+		p.m.TTSFirstAudio.Observe(first.Sub(firstClause).Seconds(), string(run.voice))
+	}
+}
+
 // noFinal ends a turn whose recogniser finished without a usable final.
 func (p *Pipeline) noFinal(
-	tr *turnTrack, provider speech.ProviderID, stream speech.STTStream, dl *recognitionDeadline, heard bool,
+	tr *turnTrack, provider speech.ProviderID, stream speech.STTStream, dl *recognitionDeadline, r recognised,
 ) {
+	took := p.clock.Since(r.started).Seconds()
 	err := streamErr(stream)
 	if dl.cut {
 		// The caller was talking at the deadline and the recogniser finished
@@ -1251,7 +1274,9 @@ func (p *Pipeline) noFinal(
 		if err != nil {
 			p.note(fmt.Errorf("%w: recognition after the deadline: %s", ErrProviderFailed, errText(err)))
 		}
-		p.recognitionExpired(tr, provider, heard)
+		if reason := p.recognitionExpired(tr, provider, r.heard); reason != "" {
+			p.m.RecognitionSeconds.Observe(took, reason)
+		}
 		return
 	}
 	// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
@@ -1260,9 +1285,11 @@ func (p *Pipeline) noFinal(
 	// provider that reports its failure settles it, and a dead recogniser is a
 	// fault, not a caller who said nothing.
 	if err != nil {
+		p.m.RecognitionSeconds.Observe(took, ReasonCrashed)
 		p.failRecognition(tr, provider, err)
 		return
 	}
+	p.m.RecognitionSeconds.Observe(took, ReasonEmptyTranscript)
 	p.endEmpty(tr, ReasonEmptyTranscript)
 }
 
@@ -1529,7 +1556,7 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	<-audioDone
 
 	p.completeTurn(ctx, tr, dispatcher, ttsStream, generation, answerRun{
-		sink: sink, pumped: pumped, cut: cut, result: dispatcher.Result(),
+		sink: sink, pumped: pumped, cut: cut, result: dispatcher.Result(), voice: voice.ID(),
 	})
 }
 
@@ -1572,6 +1599,9 @@ type answerRun struct {
 	// finished.
 	cut bool
 
+	// voice is the synthesiser that spoke the answer, for its latency.
+	voice speech.ProviderID
+
 	// result is the model stream's own account of how it ended.
 	result rt.StreamResult
 }
@@ -1593,6 +1623,7 @@ func (p *Pipeline) completeTurn(
 	p.mu.Unlock()
 
 	tr.spoke(run.sink.Submitted(), run.pumped.delivered)
+	p.observeAnswerLatency(run)
 
 	if p.sessionEnding() {
 		p.endCancelled(tr)
@@ -1926,9 +1957,9 @@ func (s *synthesisSink) submit(chunks []speech.Chunk) error {
 
 		s.mu.Lock()
 		if s.submitted == 0 {
+			// The first clause handed to the voice: the start of its
+			// first-frame latency (observeAnswerLatency).
 			s.firstAt = s.pipeline.clock.Now()
-			s.pipeline.m.TTSFirstAudio.Observe(
-				s.firstAt.Sub(s.started).Seconds(), "chunk_submitted")
 		}
 		s.submitted++
 		s.mu.Unlock()
@@ -2065,6 +2096,9 @@ func (p *Pipeline) pumpAudio(
 				p.note(fmt.Errorf("%w: delivering audio: %s", ErrProviderFailed, errText(err)))
 				result.err = err
 				return result
+			}
+			if result.delivered == 0 {
+				result.firstFrameAt = p.clock.Now()
 			}
 			result.delivered++
 		}
