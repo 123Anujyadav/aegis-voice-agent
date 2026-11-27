@@ -143,6 +143,9 @@ class GoCheckTest(unittest.TestCase):
             GOTOOLCHAIN="local",
             GOFLAGS="-mod=readonly",
             GOCACHE=str(self.root / ".cache" / "build"),
+            # Its own module cache: the trees need no external module, and the
+            # results must not depend on the state of the shared one.
+            GOMODCACHE=str(self.root / ".cache" / "mod"),
         )
         self.env.pop("GOWORK", None)
         # Two modules: b, and a which imports it.
