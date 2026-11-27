@@ -99,6 +99,30 @@ func (p *Pipeline) firstResponseFrame(pumpTurn TurnID, at time.Time) {
 	}
 }
 
+// ---------------------------------------------------------------------------
+// Recognition latency (VA-10.2)
+// ---------------------------------------------------------------------------
+//
+// From the same end of speech to the arrival of the final transcript the turn
+// uses: the recogniser's share of the caller's wait, where the response
+// latency above is all of it. Recorded once per turn that recognised a final
+// (reason ok, or recognition_cut for a caller the deadline cut off), when the
+// turn takes its final; read without consuming the end of speech, which the
+// response still needs. Nothing is recorded with no end of speech, with no
+// final (a timeout, a failure, a hang-up), or for a final that arrived before
+// the end of speech (no positive duration exists).
+
+// observeRecognitionLatency records turn's recognition latency, if it has one.
+func (p *Pipeline) observeRecognitionLatency(turn TurnID, finalAt time.Time, reason string) {
+	p.mu.Lock()
+	eos := p.eos
+	p.mu.Unlock()
+	if !eos.set || eos.turn != turn || finalAt.IsZero() || finalAt.Before(eos.at) {
+		return
+	}
+	p.m.RecognitionLatency.Observe(finalAt.Sub(eos.at).Seconds(), reason)
+}
+
 // allResponseKinds is every response_latency label value, for the vocabulary
 // test.
 func allResponseKinds() []string { return []string{ResponseAnswer, ResponsePrompt} }

@@ -92,6 +92,10 @@ type VoiceMetrics struct {
 	// caller's speech to the first frame of the response that answers it, by
 	// kind: answer or prompt (VA-10.1, latency.go).
 	ResponseLatency *Histogram // kind
+	// RecognitionLatency is the recogniser's share of that wait: from the end
+	// of the caller's speech to the final transcript the turn uses, by reason:
+	// ok or recognition_cut (VA-10.2, latency.go).
+	RecognitionLatency *Histogram // reason
 
 	// Governance.
 	GovernanceDecisions *Counter // outcome
@@ -170,6 +174,10 @@ func NewVoiceMetrics() *VoiceMetrics {
 	// BUDGETS, there to compare against, not results.
 	responseSecs := []float64{0.25, 0.5, 0.9, 1.5, 2.5, 5, 10, 30}
 	m.ResponseLatency = m.reg.Histogram("voice_response_latency_seconds", responseSecs, "kind")
+	// THE 0.12 AND 0.25 EDGES ARE ADR-0011 hop 4's p50 AND p95 (STT), budgets
+	// to compare against, not results.
+	recognitionLatencySecs := []float64{0.05, 0.12, 0.25, 0.5, 1, 2, 5, 10}
+	m.RecognitionLatency = m.reg.Histogram("voice_recognition_latency_seconds", recognitionLatencySecs, "reason")
 	m.StaleChunksBlocked = m.reg.Counter("voice_stale_chunks_blocked_total")
 
 	m.GovernanceDecisions = m.reg.Counter("voice_governance_decisions_total", "outcome")

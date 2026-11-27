@@ -1123,6 +1123,7 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 	var (
 		final       speech.TranscriptSegment
 		haveFinal   bool
+		finalAt     time.Time
 		firstAt     time.Time
 		partials    int
 		firstIsSeen bool
@@ -1156,14 +1157,14 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			_ = stream.Close() //nolint:errcheck // the recogniser is abandoned; a close failure has no remedy
 			p.m.RecognitionGraceExpiries.Inc()
 			p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
-				final: final, haveFinal: haveFinal, heard: heard, started: started,
+				final: final, haveFinal: haveFinal, finalAt: finalAt, heard: heard, started: started,
 			})
 			return
 
 		case seg, ok := <-stream.Results():
 			if !ok {
 				p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
-					final: final, haveFinal: haveFinal, heard: heard, started: started,
+					final: final, haveFinal: haveFinal, finalAt: finalAt, heard: heard, started: started,
 				})
 				return
 			}
@@ -1209,7 +1210,9 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			})
 
 			if seg.IsFinal {
-				final, haveFinal = seg, true
+				// The turn uses the last final: its arrival ends the
+				// recognition latency (latency.go).
+				final, haveFinal, finalAt = seg, true, p.clock.Now()
 			} else {
 				partials++
 			}
@@ -1221,7 +1224,8 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 type recognised struct {
 	final     speech.TranscriptSegment
 	haveFinal bool
-	heard     bool // any words of this turn's arrived
+	finalAt   time.Time // when the final the turn uses arrived
+	heard     bool      // any words of this turn's arrived
 	started   time.Time
 }
 
@@ -1258,6 +1262,7 @@ func (p *Pipeline) recognitionEnded(
 		reason = ReasonRecognitionCut
 	}
 	p.m.RecognitionSeconds.Observe(p.clock.Since(r.started).Seconds(), reason)
+	p.observeRecognitionLatency(turn, r.finalAt, reason)
 	p.m.STTFinal.Observe(p.clock.Since(r.started).Seconds(), string(provider))
 	p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
 	p.runTurn(tr, turn, r.final)

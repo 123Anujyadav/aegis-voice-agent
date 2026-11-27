@@ -57,6 +57,7 @@ func labelNamesOf(t *testing.T, name string) []string {
 		"voice_recognition_seconds":              {"reason"},
 		"voice_speech_first_audio_seconds":       {"provider", "outcome"},
 		"voice_response_latency_seconds":         {"kind"},
+		"voice_recognition_latency_seconds":      {"reason"},
 		"voice_tts_first_audio_seconds":          {"provider"},
 		"voice_turn_seconds":                     nil,
 		"voice_barge_in_cancel_seconds":          nil,
