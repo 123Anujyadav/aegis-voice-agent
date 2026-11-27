@@ -66,10 +66,13 @@ type VoiceMetrics struct {
 	ProviderUp       *Gauge
 
 	// Flow control.
-	QueueDepth         *Gauge   // the deepest queue currently held
-	Backpressure       *Counter // stage
-	DroppedChunks      *Counter // stage, reason
-	StaleChunksBlocked *Counter // the barge-in correctness counter
+	QueueDepth    *Gauge   // the deepest queue currently held
+	Backpressure  *Counter // stage
+	DroppedChunks *Counter // stage, reason
+	// RecognitionDeadlines counts turns the recognition deadline reached, by
+	// how they ended: cut, timeout or no result (VA-9). Codes, never words.
+	RecognitionDeadlines *Counter // reason
+	StaleChunksBlocked   *Counter // the barge-in correctness counter
 
 	// Governance.
 	GovernanceDecisions *Counter // outcome
@@ -134,6 +137,7 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.QueueDepth = m.reg.Gauge("voice_queue_depth")
 	m.Backpressure = m.reg.Counter("voice_backpressure_total", "stage")
 	m.DroppedChunks = m.reg.Counter("voice_dropped_chunks_total", "stage", "reason")
+	m.RecognitionDeadlines = m.reg.Counter("voice_recognition_deadlines_total", "reason")
 	m.StaleChunksBlocked = m.reg.Counter("voice_stale_chunks_blocked_total")
 
 	m.GovernanceDecisions = m.reg.Counter("voice_governance_decisions_total", "outcome")

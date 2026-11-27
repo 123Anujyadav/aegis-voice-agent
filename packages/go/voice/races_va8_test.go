@@ -80,6 +80,9 @@ type controlStream struct {
 	closed   atomic.Bool
 	finished sync.Once
 	seq      atomic.Uint64
+
+	// writes counts the frames the stream accepted; ended counts CloseSend.
+	writes, ended atomic.Int64
 }
 
 // say delivers a segment stamped with this stream's own session and turn.
@@ -103,15 +106,19 @@ func (s *controlStream) Write(media.Frame) error {
 	if s.closed.Load() {
 		return speech.ErrSpeechSessionClosed
 	}
+	s.writes.Add(1)
 	return nil
 }
 func (s *controlStream) Results() <-chan speech.TranscriptSegment { return s.results }
-func (s *controlStream) CloseSend() error                         { return nil }
+func (s *controlStream) CloseSend() error                         { s.ended.Add(1); return nil }
 func (s *controlStream) Close() error                             { s.closed.Store(true); return nil }
 
 // onsetIntel confirms a speech onset on the next frame after onset() is called,
 // so a test opens each caller turn exactly when it chooses.
-type onsetIntel struct{ next atomic.Bool }
+type onsetIntel struct {
+	next atomic.Bool
+	seen atomic.Uint64 // frames analysed
+}
 
 func (o *onsetIntel) onset() { o.next.Store(true) }
 
@@ -121,6 +128,7 @@ func (o *onsetIntel) Analyze(
 ) (audiointel.Analysis, error) {
 	var a audiointel.Analysis
 	a.VAD.OnsetConfirmed = o.next.CompareAndSwap(true, false)
+	o.seen.Add(1)
 	return a, nil
 }
 
@@ -167,6 +175,12 @@ func (r *raceRig) frame(t *testing.T) {
 	if err := r.pipeline.WriteFrame(testFrame(r.frames)); err != nil {
 		t.Fatalf("WriteFrame: %v", err)
 	}
+}
+
+// drained waits until every frame written so far has been analysed.
+func (r *raceRig) drained(t *testing.T) {
+	t.Helper()
+	waitFor(t, "every frame to be analysed", func() bool { return r.intel.seen.Load() == r.frames })
 }
 
 // report waits for the n-th turn report (1-based).

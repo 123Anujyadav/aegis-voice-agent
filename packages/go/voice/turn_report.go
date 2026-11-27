@@ -52,6 +52,13 @@ func (tr *turnTrack) transcriptCut(cut bool) {
 	}
 }
 
+// recognitionCut records that the recognition deadline cut the caller off.
+func (tr *turnTrack) recognitionCut() {
+	if tr != nil {
+		tr.report.RecognitionCut = true
+	}
+}
+
 // planned records the engine's plan.
 func (tr *turnTrack) planned(action conversation.Action) {
 	if tr != nil {

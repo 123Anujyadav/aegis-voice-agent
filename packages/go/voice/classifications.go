@@ -157,6 +157,16 @@ const (
 	ReasonTranscriptTooLong = "transcript_too_long"
 	ReasonResponseTooLong   = "response_too_long"
 
+	// The recognition deadline (VA-9). A caller still talking at
+	// MaxUtteranceDuration is cut (recognition_cut) and the turn goes on with
+	// what was heard. No final within the grace is a timeout: the recogniser
+	// heard something but did not finish (recognition_timeout), or produced
+	// nothing at all (recognition_no_result), which is the recogniser's
+	// failure.
+	ReasonRecognitionCut      = "recognition_cut"
+	ReasonRecognitionTimeout  = "recognition_timeout"
+	ReasonRecognitionNoResult = "recognition_no_result"
+
 	// Governance outcomes.
 	ReasonAllowed = "allowed"
 	ReasonDenied  = "denied"
@@ -175,6 +185,7 @@ func allReasonCodes() []string {
 		ReasonStartFailed, ReasonStopFailed, ReasonExitNonZero,
 		ReasonBargeIn, ReasonGovernanceDeny, ReasonTurnTimeout,
 		ReasonEmptyTranscript, ReasonNoResponse, ReasonTranscriptTooLong, ReasonResponseTooLong,
+		ReasonRecognitionCut, ReasonRecognitionTimeout, ReasonRecognitionNoResult,
 		ReasonAllowed, ReasonDenied,
 		ReasonQueueFull, ReasonStaleChunk,
 	}

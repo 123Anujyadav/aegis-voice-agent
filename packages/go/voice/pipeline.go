@@ -259,6 +259,27 @@ type PipelineConfig struct {
 
 	// GenerateRetryBackoff is the wait before a retry. Zero uses the default.
 	GenerateRetryBackoff time.Duration
+
+	// MaxUtteranceDuration bounds one caller turn's recognition, measured on
+	// Clock from the moment the turn's recogniser is open (straight after the
+	// speech onset that opened the turn) to its final — the caller's whole
+	// turn, pauses included (VA-9, D1). At the
+	// deadline the caller's audio is ended (no further frame reaches the
+	// recogniser) and the recogniser has RecognitionFinalGrace to finalise:
+	//
+	//   - a final within the grace runs the turn on what was heard, passed to
+	//     the engine as COMPLETE (D2) and reported as RecognitionCut;
+	//   - no final within it closes the stream and ends the turn as a
+	//     timeout at the recognise stage: recognition_timeout if the
+	//     recogniser produced anything, recognition_no_result (its failure,
+	//     reported to the router) if it produced nothing (D3).
+	//
+	// Zero means no deadline. Otherwise it must lie within 5 s to 120 s.
+	MaxUtteranceDuration time.Duration
+
+	// RecognitionFinalGrace is how long the recogniser has to finalise after
+	// the deadline ended its audio (D4). Zero means 2 s; at most 10 s.
+	RecognitionFinalGrace time.Duration
 }
 
 // PipelineObserver watches the pipeline without being able to steer it.
@@ -337,10 +358,29 @@ type TurnReport struct {
 	// MaxTranscriptChars and were cut before the engine and the model saw
 	// them (VA-7).
 	TranscriptCut bool
+
+	// RecognitionCut reports that the caller was still talking at
+	// MaxUtteranceDuration: the turn ran on what the recogniser had heard,
+	// passed to the engine as complete (VA-9, D2). The caller's intent may
+	// be incomplete; nothing was added to the words.
+	RecognitionCut bool
 }
 
 func (c *PipelineConfig) validate() []string {
-	return append(c.validateRequired(), c.validateBounds()...)
+	return append(append(c.validateRequired(), c.validateBounds()...), c.validateDeadline()...)
+}
+
+// validateDeadline reports a recognition deadline or grace out of range (VA-9).
+func (c *PipelineConfig) validateDeadline() []string {
+	var problems []string
+	if d := c.MaxUtteranceDuration; d != 0 && (d < minUtteranceDuration || d > maxUtteranceDuration) {
+		problems = append(problems, fmt.Sprintf("MaxUtteranceDuration must be zero (no deadline) or within %s to %s",
+			minUtteranceDuration, maxUtteranceDuration))
+	}
+	if g := c.RecognitionFinalGrace; g < 0 || g > maxRecognitionFinalGrace {
+		problems = append(problems, fmt.Sprintf("RecognitionFinalGrace must lie within 0 to %s", maxRecognitionFinalGrace))
+	}
+	return problems
 }
 
 // validateRequired reports a missing or invalid identity, format or
@@ -1060,43 +1100,34 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 		firstIsSeen bool
 	)
 
+	// The recognition deadline (VA-9). Both timers run on the pipeline clock
+	// and are stopped on every exit.
+	dl := newRecognitionDeadline(p, stream)
+	defer dl.stop()
+
 	for {
 		select {
 		case <-p.ctx.Done():
 			_ = stream.Close() //nolint:errcheck // the session is ending; a close failure has no remedy
 			return
 
+		case <-dl.deadline():
+			// The caller's turn has lasted MaxUtteranceDuration. Their
+			// audio ends here; the recogniser finalises what it heard.
+			dl.endAudio()
+
+		case <-dl.grace():
+			// No final in the grace. The stream is closed and never read
+			// again: anything it still delivers belongs to an expired turn.
+			_ = stream.Close() //nolint:errcheck // the recogniser is abandoned; a close failure has no remedy
+			p.recognitionExpired(tr, provider, firstIsSeen)
+			return
+
 		case seg, ok := <-stream.Results():
 			if !ok {
-				// The recogniser finished. Whether it produced anything is what
-				// decides the rest of the turn.
-				// A FINAL THAT SAYS NOTHING IS NOT A TRANSCRIPT.
-				//
-				// A recogniser can end a stream with a final segment whose text
-				// is blank — it believes it succeeded, which is why nothing
-				// upstream reports an error. Treating that as a caller
-				// utterance sends an empty question to the model, which answers
-				// it, and the agent speaks unprompted at somebody who said
-				// nothing. Indistinguishable from silence, and handled as
-				// silence.
-				final.Text = cleanText(final.Text) // untrusted: no control characters reach the engine or the model
-				if !haveFinal || strings.TrimSpace(final.Text) == "" {
-					// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
-					//
-					// Nothing at all is ambiguous: silence, or a recogniser
-					// that died. A provider that reports its failure settles
-					// it, and a dead recogniser is a fault, not a caller who
-					// said nothing.
-					if err := streamErr(stream); err != nil {
-						p.failRecognition(tr, provider, err)
-						return
-					}
-					p.endEmpty(tr, ReasonEmptyTranscript)
-					return
-				}
-				p.m.STTFinal.Observe(p.clock.Since(started).Seconds(), string(provider))
-				p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
-				p.runTurn(tr, turn, final)
+				p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
+					final: final, haveFinal: haveFinal, heard: firstIsSeen, started: started,
+				})
 				return
 			}
 
@@ -1143,6 +1174,65 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			}
 		}
 	}
+}
+
+// recognised is what a turn's recogniser produced, as its results ended.
+type recognised struct {
+	final     speech.TranscriptSegment
+	haveFinal bool
+	heard     bool // any segment of this turn's arrived
+	started   time.Time
+}
+
+// recognitionEnded decides the rest of a turn whose recogniser has finished.
+func (p *Pipeline) recognitionEnded(
+	tr *turnTrack, turn TurnID, provider speech.ProviderID, stream speech.STTStream,
+	dl *recognitionDeadline, r recognised,
+) {
+	if dl.cut {
+		// After the deadline the stream is no longer the
+		// pipeline's open recogniser; it is closed here.
+		_ = stream.Close() //nolint:errcheck // the recogniser has finished; a close failure has no remedy
+	}
+	// The recogniser finished. Whether it produced anything is what
+	// decides the rest of the turn.
+	// A FINAL THAT SAYS NOTHING IS NOT A TRANSCRIPT.
+	//
+	// A recogniser can end a stream with a final segment whose text
+	// is blank — it believes it succeeded, which is why nothing
+	// upstream reports an error. Treating that as a caller
+	// utterance sends an empty question to the model, which answers
+	// it, and the agent speaks unprompted at somebody who said
+	// nothing. Indistinguishable from silence, and handled as
+	// silence.
+	r.final.Text = cleanText(r.final.Text) // untrusted: no control characters reach the engine or the model
+	if !r.haveFinal || strings.TrimSpace(r.final.Text) == "" {
+		// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
+		//
+		// Nothing at all is ambiguous: silence, or a recogniser
+		// that died. A provider that reports its failure settles
+		// it, and a dead recogniser is a fault, not a caller who
+		// said nothing.
+		if err := streamErr(stream); err != nil {
+			p.failRecognition(tr, provider, err)
+			return
+		}
+		if dl.cut {
+			// The caller was talking at the deadline and the
+			// recogniser finished without a final: not silence.
+			p.recognitionExpired(tr, provider, r.heard)
+			return
+		}
+		p.endEmpty(tr, ReasonEmptyTranscript)
+		return
+	}
+	if dl.cut {
+		tr.recognitionCut()
+		p.m.RecognitionDeadlines.Inc(ReasonRecognitionCut)
+	}
+	p.m.STTFinal.Observe(p.clock.Since(r.started).Seconds(), string(provider))
+	p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
+	p.runTurn(tr, turn, r.final)
 }
 
 // foreignSegment reports a segment stamped with another session or turn. An
