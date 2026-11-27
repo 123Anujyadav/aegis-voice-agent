@@ -1286,11 +1286,7 @@ func (p *Pipeline) noFinal(
 		if err != nil {
 			p.note(fmt.Errorf("%w: recognition after the deadline: %s", ErrProviderFailed, errText(err)))
 		}
-		reason := p.recognitionExpired(tr, provider, r.heard)
-		if reason == "" {
-			reason = ReasonCancelled // the call ended in the grace
-		}
-		p.m.RecognitionSeconds.Observe(took, reason)
+		p.recognitionExpired(tr, provider, r.heard, took)
 		return
 	}
 	// UNLESS THE RECOGNISER SAYS IT FAILED (G10).

@@ -112,12 +112,15 @@ func (d *recognitionDeadline) stop() {
 // in the whole turn is, and its health pays for it so the router can move to
 // another. A hang-up meanwhile is only the hang-up.
 //
-// It returns the reason the turn ended with, or "" for a hang-up.
-func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID, heard bool) string {
+// The took argument is how long the recognition lasted. It is recorded before
+// the turn is reported, as on every other path, so a reader of the report
+// finds it there.
+func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID, heard bool, took float64) {
 	p.closeRecognition()
 	if p.sessionEnding() {
+		p.m.RecognitionSeconds.Observe(took, ReasonCancelled) // the call ended in the grace
 		p.endCancelled(tr)
-		return ""
+		return
 	}
 	reason := ReasonRecognitionTimeout
 	if !heard {
@@ -127,9 +130,9 @@ func (p *Pipeline) recognitionExpired(tr *turnTrack, provider speech.ProviderID,
 		p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeFailure)
 	}
 	p.m.RecognitionDeadlines.Inc(reason)
+	p.m.RecognitionSeconds.Observe(took, reason)
 	if err := p.cfg.FSM.To(p.ctx, StateListening, reason); err != nil {
 		p.noteTransition(err)
 	}
 	p.endTurn(tr, OutcomeTimeout, reason, StageRecognise)
-	return reason
 }
