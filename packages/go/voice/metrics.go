@@ -84,6 +84,15 @@ type VoiceMetrics struct {
 	TranscriptsCut     *Counter
 	StaleChunksBlocked *Counter // the barge-in correctness counter
 
+	// SpeechFirstAudio is session speech's first-frame latency: from the
+	// speech taking the floor to its first frame the media sink accepted, by
+	// voice and by how the speech ended (VA-10.1).
+	SpeechFirstAudio *Histogram // provider, outcome
+	// ResponseLatency is the caller-perceived latency: from the end of the
+	// caller's speech to the first frame of the response that answers it, by
+	// kind: answer or prompt (VA-10.1, latency.go).
+	ResponseLatency *Histogram // kind
+
 	// Governance.
 	GovernanceDecisions *Counter // outcome
 
@@ -156,6 +165,11 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.RecognitionSeconds = m.reg.Histogram("voice_recognition_seconds", recognitionSecs, "reason")
 	m.RecognitionGraceExpiries = m.reg.Counter("voice_recognition_grace_expiries_total")
 	m.TranscriptsCut = m.reg.Counter("voice_transcripts_cut_total")
+	m.SpeechFirstAudio = m.reg.Histogram("voice_speech_first_audio_seconds", providerSecs, "provider", "outcome")
+	// THE 0.9, 1.5 AND 2.5 EDGES ARE ADR-0011's END-TO-END p50, p95 AND p99
+	// BUDGETS, there to compare against, not results.
+	responseSecs := []float64{0.25, 0.5, 0.9, 1.5, 2.5, 5, 10, 30}
+	m.ResponseLatency = m.reg.Histogram("voice_response_latency_seconds", responseSecs, "kind")
 	m.StaleChunksBlocked = m.reg.Counter("voice_stale_chunks_blocked_total")
 
 	m.GovernanceDecisions = m.reg.Counter("voice_governance_decisions_total", "outcome")

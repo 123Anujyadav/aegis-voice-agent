@@ -56,6 +56,13 @@ type SpeakRequest struct {
 	// it. A caller whose onset was refused is not offered it again: speech
 	// that runs on past the end of the announcement may go unrecognised.
 	Interruptible bool
+
+	// Response reports that the speech answers the caller's last utterance
+	// (an apology, a clarification, the fault-end): its first frame ends that
+	// turn's caller-perceived latency, as an answer's would (VA-10.1). Speech
+	// the session starts on its own (the announcement, the opening, silence
+	// prompts, a goodbye) is not a response.
+	Response bool
 }
 
 // SpeakReport is how a speech ended.
@@ -166,7 +173,10 @@ func (p *Pipeline) SpeakTurn(req SpeakRequest) (TurnID, error) {
 	}
 
 	started = true
-	go p.speak(ctx, cancel, speechRun{req: req, seq: seq, turn: turn, chunks: chunks, generation: generation}, voice)
+	go p.speak(ctx, cancel, speechRun{
+		req: req, seq: seq, turn: turn, chunks: chunks, generation: generation,
+		started: p.clock.Now(), voice: voice.ID(),
+	}, voice)
 	return turn, nil
 }
 
@@ -268,6 +278,11 @@ type speechRun struct {
 	turn       TurnID
 	chunks     []speech.Chunk
 	generation uint64
+
+	// started is when the speech took the floor, and voice the synthesiser
+	// that speaks it: its first-frame latency (VA-10.1).
+	started time.Time
+	voice   speech.ProviderID
 }
 
 // speak runs one speech to its end, on its own goroutine.
@@ -293,7 +308,7 @@ func (p *Pipeline) speak(ctx context.Context, cancel context.CancelFunc, run spe
 			p.cfg.Registry.Report(ProviderID(voice.ID()), speech.OutcomeFailure)
 			end.fault = fmt.Errorf("%w: opening synthesis: %s", ErrProviderUnavailable, errText(err))
 		}
-		p.endSpeech(run, end, 0)
+		p.endSpeech(run, end, pumpResult{})
 		return
 	}
 
@@ -302,10 +317,13 @@ func (p *Pipeline) speak(ctx context.Context, cancel context.CancelFunc, run spe
 	// would close a newer turn's.
 	if !p.registerSpeechStream(ttsStream, run.generation) {
 		_ = ttsStream.Close() //nolint:errcheck // superseded before it spoke; closing only releases it
-		p.endSpeech(run, answerEnd{outcome: OutcomeInterrupted, reason: ReasonBargeIn}, 0)
+		p.endSpeech(run, answerEnd{outcome: OutcomeInterrupted, reason: ReasonBargeIn}, pumpResult{})
 		return
 	}
 
+	if run.req.Response {
+		p.expectResponse(run.turn, ResponsePrompt, "")
+	}
 	audioDone := make(chan struct{})
 	var pumped pumpResult
 	p.wg.Add(1)
@@ -325,7 +343,7 @@ func (p *Pipeline) speak(ctx context.Context, cancel context.CancelFunc, run spe
 	}
 	p.mu.Unlock()
 
-	p.endSpeech(run, speechOutcome(ctx, ttsStream, refused, pumped), pumped.delivered)
+	p.endSpeech(run, speechOutcome(ctx, ttsStream, refused, pumped), pumped)
 }
 
 // registerSpeechStream makes the speech's synthesis stream the one a barge-in
@@ -409,8 +427,8 @@ func speechOutcome(ctx context.Context, stream speech.TTSStream, refused error, 
 }
 
 // endSpeech hands the floor back and reports, once.
-func (p *Pipeline) endSpeech(run speechRun, end answerEnd, frames uint64) {
-	r := SpeakReport{ID: run.req.ID, FramesSpoken: frames}
+func (p *Pipeline) endSpeech(run speechRun, end answerEnd, pumped pumpResult) {
+	r := SpeakReport{ID: run.req.ID, FramesSpoken: pumped.delivered}
 	switch interrupted, err := p.yieldSpeech(run, end.reason); {
 	case p.sessionEnding():
 		r.Outcome, r.Reason = OutcomeCancelled, p.sessionEndReason()
@@ -424,6 +442,13 @@ func (p *Pipeline) endSpeech(run speechRun, end answerEnd, frames uint64) {
 			p.noteTransition(err)
 		}
 		r.Outcome, r.Reason = end.outcome, end.reason
+	}
+	// The speech's first-frame latency, from taking the floor to the first
+	// frame the media sink accepted, by how the speech ended (VA-10.1). A
+	// speech that delivered no frame records nothing; only "completed" is a
+	// speech heard in full.
+	if first := pumped.firstFrameAt; !first.IsZero() && !first.Before(run.started) {
+		p.m.SpeechFirstAudio.Observe(first.Sub(run.started).Seconds(), string(run.voice), string(r.Outcome))
 	}
 	if reporter, ok := p.observer.(SpeakReportObserver); ok {
 		reporter.OnSpeakReport(r)

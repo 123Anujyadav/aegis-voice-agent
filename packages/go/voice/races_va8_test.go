@@ -122,10 +122,14 @@ func (s *controlStream) Close() error                             { s.closed.Sto
 // so a test opens each caller turn exactly when it chooses.
 type onsetIntel struct {
 	next atomic.Bool
+	end  atomic.Bool   // the endpoint, on the next frame
 	seen atomic.Uint64 // frames analysed
 }
 
 func (o *onsetIntel) onset() { o.next.Store(true) }
+
+// endpoint confirms the caller's end of speech on the next frame.
+func (o *onsetIntel) endpoint() { o.end.Store(true) }
 
 func (o *onsetIntel) Analyze(
 	context.Context, media.Frame, audiointel.ConversationState,
@@ -133,6 +137,7 @@ func (o *onsetIntel) Analyze(
 ) (audiointel.Analysis, error) {
 	var a audiointel.Analysis
 	a.VAD.OnsetConfirmed = o.next.CompareAndSwap(true, false)
+	a.Endpoint.Confirmed = o.end.CompareAndSwap(true, false)
 	o.seen.Add(1)
 	return a, nil
 }

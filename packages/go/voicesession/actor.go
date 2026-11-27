@@ -81,7 +81,11 @@ func (s *Session) onAnswered() {
 
 // speak starts speech on the session's own initiative.
 func (s *Session) speak(p Prompt, kind PromptKind, interruptible bool) bool {
-	turn, err := s.pipe.SpeakTurn(voice.SpeakRequest{ID: p.ID, Text: p.Text, Interruptible: interruptible})
+	// The apology, the noise clarification and the fault-end answer the
+	// caller's last utterance: their first frame ends its caller-perceived
+	// latency (VA-10.1). The session's other speech is its own initiative.
+	response := kind == PromptApology || kind == PromptClarifyNoise || kind == PromptFaultEnd
+	turn, err := s.pipe.SpeakTurn(voice.SpeakRequest{ID: p.ID, Text: p.Text, Interruptible: interruptible, Response: response})
 	if err != nil {
 		return false
 	}

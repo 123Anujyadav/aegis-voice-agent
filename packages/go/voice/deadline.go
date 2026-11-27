@@ -30,6 +30,7 @@ import (
 type recognitionDeadline struct {
 	p      *Pipeline
 	stream speech.STTStream
+	turn   TurnID
 
 	limitTimer, graceTimer rt.Timer
 
@@ -41,8 +42,8 @@ type recognitionDeadline struct {
 	cut bool
 }
 
-func newRecognitionDeadline(p *Pipeline, stream speech.STTStream) *recognitionDeadline {
-	d := &recognitionDeadline{p: p, stream: stream, opened: p.clock.Now()}
+func newRecognitionDeadline(p *Pipeline, stream speech.STTStream, turn TurnID) *recognitionDeadline {
+	d := &recognitionDeadline{p: p, stream: stream, turn: turn, opened: p.clock.Now()}
 	if p.cfg.MaxUtteranceDuration > 0 {
 		d.limitTimer = p.clock.NewTimer(p.cfg.MaxUtteranceDuration)
 	}
@@ -72,6 +73,9 @@ func (d *recognitionDeadline) grace() <-chan time.Time {
 func (d *recognitionDeadline) endAudio() {
 	d.cut = true
 	p := d.p
+	// The caller's speech ends here, for what they wait through, unless the
+	// endpoint ended it first (latency.go).
+	p.markEndOfSpeech(d.turn)
 
 	// Audio input stops before anything else: from here onFrame finds no open
 	// recogniser and sends this one nothing more. The turn stays transcribing,

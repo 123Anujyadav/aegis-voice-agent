@@ -548,6 +548,11 @@ type Pipeline struct {
 	activeDispatcher *rt.Dispatcher
 	activeTTS        speech.TTSStream
 	activeTurnCancel context.CancelFunc
+
+	// The caller-perceived latency's state (latency.go), under mu: the last
+	// turn's end of speech, and the pumps that may answer it.
+	eos        endOfSpeech
+	responders map[TurnID]responder
 }
 
 // NewPipeline builds a pipeline. Nothing runs until Start.
@@ -939,6 +944,9 @@ func (p *Pipeline) onFrame(f media.Frame) error {
 
 	// The end of the caller's turn is Phase 11D's call too.
 	if analysis.Endpoint.Confirmed && stream != nil {
+		// The caller stopped speaking: the start of what they wait through
+		// (latency.go).
+		p.markEndOfSpeech(p.cfg.FSM.Turn())
 		_ = stream.CloseSend() //nolint:errcheck // an end-of-audio signal; recognition's outcome is read from its results
 	}
 	return nil
@@ -989,7 +997,7 @@ func (p *Pipeline) beginTurn() error {
 	// The deadline starts with the recogniser, before the session is seen
 	// transcribing: whoever observes the turn transcribing knows its deadline
 	// is running (VA-9).
-	dl := newRecognitionDeadline(p, stream)
+	dl := newRecognitionDeadline(p, stream, turn)
 
 	if err := p.cfg.FSM.To(p.ctx, StateTranscribing, ReasonOK); err != nil {
 		dl.stop()
@@ -1020,6 +1028,9 @@ func (p *Pipeline) openTurn() (TurnID, error) {
 	p.mu.Lock()
 	p.turnSeq++
 	turn := TurnID(fmt.Sprintf("%s-t%d", p.cfg.Session, p.turnSeq))
+	// A new turn: the last one's end of speech can no longer start a
+	// measurement (latency.go).
+	p.eos = endOfSpeech{}
 	p.mu.Unlock()
 
 	p.cfg.FSM.SetTurn(turn)
@@ -1482,6 +1493,9 @@ func (p *Pipeline) runTurn(tr *turnTrack, turn TurnID, final speech.TranscriptSe
 	p.mu.Lock()
 	p.activeTTS = ttsStream
 	p.mu.Unlock()
+
+	// The answer's first frame ends this turn's caller-perceived latency.
+	p.expectResponse(turn, ResponseAnswer, turn)
 
 	// The audio pump runs while generation is still going. Its result is read
 	// only after audioDone closes.
@@ -2030,6 +2044,7 @@ func (p *Pipeline) pumpAudio(
 	turnCtx context.Context, turn TurnID, stream speech.TTSStream, generation uint64,
 ) (result pumpResult) {
 	defer func() { _ = stream.Close() }() //nolint:errcheck // the pump's outcome is decided by the frames it delivered; a close failure has no remedy
+	defer p.forgetResponder(turn)
 
 	spoke := false
 
@@ -2102,6 +2117,7 @@ func (p *Pipeline) pumpAudio(
 			}
 			if result.delivered == 0 {
 				result.firstFrameAt = p.clock.Now()
+				p.firstResponseFrame(turn, result.firstFrameAt)
 			}
 			result.delivered++
 		}

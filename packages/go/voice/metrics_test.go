@@ -55,6 +55,8 @@ func labelNamesOf(t *testing.T, name string) []string {
 		"voice_stt_final_seconds":                {"provider"},
 		"voice_model_first_token_seconds":        {"tier"},
 		"voice_recognition_seconds":              {"reason"},
+		"voice_speech_first_audio_seconds":       {"provider", "outcome"},
+		"voice_response_latency_seconds":         {"kind"},
 		"voice_tts_first_audio_seconds":          {"provider"},
 		"voice_turn_seconds":                     nil,
 		"voice_barge_in_cancel_seconds":          nil,
@@ -158,6 +160,7 @@ func TestMetrics_LabelVocabularyIsBounded(t *testing.T) {
 		vocabulary = append(vocabulary, string(v))
 	}
 	vocabulary = append(vocabulary, allReasonCodes()...)
+	vocabulary = append(vocabulary, allResponseKinds()...)
 
 	if len(vocabulary) > 96 {
 		t.Errorf("the label vocabulary has grown to %d values; at this size it is "+
