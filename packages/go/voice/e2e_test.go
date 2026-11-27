@@ -18,9 +18,9 @@ import (
 	conversation "github.com/callscreen/callscreen-platform/packages/go/conversation"
 	governance "github.com/callscreen/callscreen-platform/packages/go/governance"
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
-	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/whispercli"
 )

@@ -2,7 +2,10 @@
 // packages/go/voice — Local Voice AI Provider Integration and the end-to-end
 // voice loop.
 //
-// EIGHT FIRST-PARTY DEPENDENCIES, NO THIRD-PARTY ONES.
+// NINE FIRST-PARTY DEPENDENCIES, NO THIRD-PARTY ONES.
+//
+// providerconformance is for tests only: its realprovider package is the gate
+// and guard for tests that could reach a real provider (VA-10.2).
 //
 // This module orchestrates the layers below it into a working voice turn:
 // media frames in, audio intelligence signals, recognition, a conversation

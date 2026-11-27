@@ -27,7 +27,9 @@ import (
 //     client, where every legitimate test uses an httptest server's;
 //   - a function that calls such a function, or passes it on as a value, is
 //     tainted too, transitively, within the package;
-//   - every tainted Test must begin with realprovider.Require.
+//   - every tainted Test, Benchmark or Fuzz function must begin with
+//     realprovider.Require; an Example has no testing.TB to gate, so a tainted
+//     Example always fails.
 //
 // Its limits are docs/voice/TEST-SAFETY.md's: an executable named through a
 // constant or variable, a helper outside a _test.go file or in another
@@ -44,7 +46,7 @@ var providerExecutables = map[string]bool{
 
 // Scan is what the guard found in a tree of test files.
 type Scan struct {
-	Tests   int      // Test functions parsed
+	Tests   int      // Test, Benchmark, Fuzz and Example functions parsed
 	Gated   []string // tests that reach a real provider and begin with Require
 	Ungated []string // tests that reach one and do not: each is a failure
 }
@@ -98,7 +100,7 @@ func scanPackage(dir string, files []*ast.File, s *Scan) {
 	tainted := taint(funcs)
 	for name, fds := range funcs {
 		for _, fd := range fds {
-			if fd.Recv != nil || !strings.HasPrefix(name, "Test") {
+			if fd.Recv != nil || !entryPoint(name) {
 				continue
 			}
 			s.Tests++
@@ -113,6 +115,20 @@ func scanPackage(dir string, files []*ast.File, s *Scan) {
 			}
 		}
 	}
+}
+
+// entryPoint reports a function go test runs: Test, Benchmark, Fuzz or
+// Example, followed by nothing or by a character that is not a lower-case
+// letter (go test's own rule).
+func entryPoint(name string) bool {
+	for _, prefix := range []string{"Test", "Benchmark", "Fuzz", "Example"} {
+		if rest, ok := strings.CutPrefix(name, prefix); ok {
+			if rest == "" || rest[0] < 'a' || rest[0] > 'z' {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // taint names every function in a package that reaches a real provider,

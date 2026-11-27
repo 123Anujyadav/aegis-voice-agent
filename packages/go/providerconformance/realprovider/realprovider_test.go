@@ -40,7 +40,10 @@ func TestRequire_OpensOnlyWithTheOptIn(t *testing.T) {
 // of them a failure (testdata/gated, testdata/ungated). The five routes: a
 // direct lookup, a helper chain, a helper passed as a value, the default HTTP
 // client, and a process started by name.
-var fixtureTests = []string{"TestCommand", "TestDirect", "TestHTTP", "TestIndirect", "TestValue"}
+var fixtureTests = []string{
+	"BenchmarkDirect", "FuzzDirect",
+	"TestCommand", "TestDirect", "TestHTTP", "TestIndirect", "TestValue",
+}
 
 func names(ids []string) []string {
 	out := make([]string, 0, len(ids))
@@ -61,14 +64,28 @@ func TestGuard_RemovingAGateIsDetected(t *testing.T) {
 		t.Fatal(err)
 	}
 	if got := strings.Join(names(gated.Gated), ","); got != strings.Join(fixtureTests, ",") || len(gated.Ungated) != 0 {
-		t.Errorf("gated fixtures: gated %v, ungated %v; want all five gated", gated.Gated, gated.Ungated)
+		t.Errorf("gated fixtures: gated %v, ungated %v; want all %d gated", gated.Gated, gated.Ungated, len(fixtureTests))
 	}
 	if got := strings.Join(names(ungated.Ungated), ","); got != strings.Join(fixtureTests, ",") || len(ungated.Gated) != 0 {
-		t.Errorf("ungated fixtures: ungated %v, gated %v; want all five caught", ungated.Ungated, ungated.Gated)
+		t.Errorf("ungated fixtures: ungated %v, gated %v; want all %d caught", ungated.Ungated, ungated.Gated, len(fixtureTests))
 	}
 	// A test that reaches nothing real needs no gate.
-	if gated.Tests != 6 || ungated.Tests != 6 {
-		t.Errorf("parsed %d and %d tests, want 6 each (five routes and one harmless)", gated.Tests, ungated.Tests)
+	if gated.Tests != 8 || ungated.Tests != 8 {
+		t.Errorf("parsed %d and %d tests, want 8 each (seven routes and one harmless)", gated.Tests, ungated.Tests)
+	}
+}
+
+// An Example cannot begin with Require: one that reaches a real provider is
+// always reported. A function that only looks like an entry point is not one.
+func TestGuard_AnExampleThatReachesAProviderIsReported(t *testing.T) {
+	t.Parallel()
+	s, err := ScanTests("testdata/example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := strings.Join(names(s.Ungated), ","); got != "ExampleDirect" || len(s.Gated) != 0 || s.Tests != 2 {
+		t.Errorf("examples: ungated %v, gated %v, %d parsed; want only ExampleDirect caught, 2 parsed",
+			s.Ungated, s.Gated, s.Tests)
 	}
 }
 

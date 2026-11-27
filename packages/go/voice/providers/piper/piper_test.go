@@ -15,8 +15,8 @@ import (
 	"time"
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
-	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
+	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
 
@@ -1069,7 +1069,8 @@ func TestStream_CloseIsIdempotent(t *testing.T) {
 	// not reached its first line in any of 1,080 diagnostic runs, and under
 	// load (48 CPU burners, -cpu=1) the stop timed out once in 300. A clean
 	// exit is what this asserts; closing during start-up is its own test,
-	// below.
+	// below. What remains: a running child's own exit could still pass 500 ms
+	// under extreme load (none in 1,000 loaded runs after this change).
 	engineUp(t, s)
 
 	if err := s.Close(); err != nil {

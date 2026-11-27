@@ -14,8 +14,8 @@ import (
 // ---------------------------------------------------------------------------
 
 // sayFinal delivers a final and waits until the pipeline has taken it: its
-// arrival time is stamped as the pipeline reads it, so the clock must not move
-// in between.
+// arrival time is stamped as the pipeline reads it, before the observer sees
+// it, so once the observer has it the clock may move.
 func (r *deadlineRig) sayFinal(t *testing.T, s *controlStream, text string) {
 	t.Helper()
 	before := r.finalsSeen()
@@ -195,16 +195,24 @@ func TestRecognitionLatency_ConsecutiveTurnsDoNotContaminate(t *testing.T) {
 	wantRecognitionLatency(t, r, ReasonOK, 2, 1.0)
 }
 
-// A final that arrived before the end of speech has no positive duration:
-// nothing is recorded rather than a negative or a zero.
+// A final that arrived before, or exactly at, the end of speech has no
+// positive duration: nothing is recorded rather than a negative or a zero.
 func TestRecognitionLatency_AFinalBeforeTheEndOfSpeechIsNotMeasured(t *testing.T) {
 	t.Parallel()
-	r := newDeadlineRig(t, nil)
-	s := r.open(t)
-	r.sayFinal(t, s, "test placeholder question")
-	r.clock.Advance(500 * time.Millisecond)
-	r.endSpeaking(t, s)
-	s.finish()
-	r.report(t, 1)
-	noRecognitionLatency(t, r)
+	for name, gap := range map[string]time.Duration{
+		"before":     500 * time.Millisecond,
+		"exactly at": 0,
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newDeadlineRig(t, nil)
+			s := r.open(t)
+			r.sayFinal(t, s, "test placeholder question")
+			r.clock.Advance(gap)
+			r.endSpeaking(t, s)
+			s.finish()
+			r.report(t, 1)
+			noRecognitionLatency(t, r)
+		})
+	}
 }

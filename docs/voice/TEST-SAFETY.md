@@ -33,21 +33,22 @@ Keep `-short` on the voice module as a habit: it also skips the long stress test
   - `voicesession`: `TestRealProviderGuard_VoicesessionModule`, none gated today;
   - `providerconformance`: `TestRealProviderGuard_ProviderconformanceModule`, none gated today.
 
-  Each also fails if it parses fewer tests than its module holds, which would mean it is not scanning the module.
+  Each also fails if it parses fewer tests than a fixed floor set a little below its module's count (voice 400, voicesession 90, providerconformance 15), which would mean it is not scanning the module.
   - These functions are marked as reaching a real provider:
     - one that looks up or starts a provider executable by name (`exec.LookPath`, `exec.Command`, `exec.CommandContext` with `whisper`, `whisper-cli`, `whisper-cpp`, `whisper-stream`, `main`, `piper` or `ollama`);
     - one that uses Go's default HTTP client (`http.DefaultClient`, `http.Get`, `Post`, `Head`, `PostForm`).
   - So is every function that calls a marked function, or passes it on as a value, transitively.
-  - Every marked `Test` must begin with `Require`, or the suite fails.
+  - Every marked `Test`, `Benchmark` or `Fuzz` function must begin with `Require`, or the suite fails. An `Example` has no `testing.TB` to gate, so a marked `Example` always fails (since the VA-10.2 review; before it, only `Test` functions were checked).
   - It found one more test: `TestE2E_MissingProviderFailsCleanly` looked for a real piper binary. It no longer does, and it runs in every ordinary run.
-  - **Proof that a missing gate is caught** (`realprovider/testdata`): two fixtures hold the same six tests and differ only in each test's first line, `realprovider.Require`. Five reach a real provider, one each by:
+  - **Proof that a missing gate is caught** (`realprovider/testdata`): two fixtures hold the same eight functions and differ only in each one's first line, `realprovider.Require`. Seven reach a real provider:
     - a direct lookup;
     - a helper chain;
     - a helper passed as a value;
     - the default HTTP client;
-    - a process started by name.
+    - a process started by name;
+    - a benchmark and a fuzz test, each by a direct lookup.
 
-    The guard passes the gated fixture and reports all five in the other; the sixth test is harmless and needs no gate. Live mutation checks, not committed, confirmed it on the real modules: an ungated lookup in `voicesession`, an ungated `http.Get` in `providerconformance`, and a removed gate in `voice` each failed their module's guard.
+    The guard passes the gated fixture and reports all seven in the other; the eighth is harmless and needs no gate. A third fixture proves a marked `Example` is reported and a lookalike name (`Examplelower`) is not an entry point. Live mutation checks, not committed, confirmed it on the real modules: an ungated lookup in `voicesession`, an ungated `http.Get` in `providerconformance`, and a removed gate in `voice` each failed their module's guard.
 - **The guard's limits, stated plainly.** It recognises the ways the current tests reach providers. A new test reaching one another way would not be caught:
   - a provider built from its default configuration and pointed at the default local address with the provider's own client (`TestProvider_RealDaemonAvailability`'s probe takes this path; it is caught only through its `pulledModels` helper);
   - an executable named through a constant or a variable rather than a literal;

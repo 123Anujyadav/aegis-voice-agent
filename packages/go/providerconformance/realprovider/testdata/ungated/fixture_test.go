@@ -42,3 +42,11 @@ func TestCommand(t *testing.T) {
 func TestHarmless(t *testing.T) {
 	_ = exec.Command("go", "version")
 }
+
+func BenchmarkDirect(b *testing.B) {
+	_, _ = exec.LookPath("whisper-cli")
+}
+
+func FuzzDirect(f *testing.F) {
+	_, _ = exec.LookPath("whisper-cli")
+}

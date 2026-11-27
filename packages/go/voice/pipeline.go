@@ -1178,13 +1178,17 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 				continue
 			}
 
+			// The segment's arrival, stamped before it is forwarded: the
+			// observer and the publish below are not the recogniser's time.
+			now := p.clock.Now()
+
 			if strings.TrimSpace(cleanText(seg.Text)) != "" {
 				heard = true
 			}
 
 			if !firstIsSeen {
 				firstIsSeen = true
-				firstAt = p.clock.Now()
+				firstAt = now
 				p.m.STTFirstPartial.Observe(firstAt.Sub(started).Seconds(), string(provider))
 			}
 
@@ -1205,14 +1209,14 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 				CharCount: len([]rune(seg.Text)),
 				// The LENGTH, never the words.
 				Confidence:    seg.Confidence,
-				LatencyMicros: p.clock.Since(started).Microseconds(),
-				At:            p.clock.Now(),
+				LatencyMicros: now.Sub(started).Microseconds(),
+				At:            now,
 			})
 
 			if seg.IsFinal {
 				// The turn uses the last final: its arrival ends the
 				// recognition latency (latency.go).
-				final, haveFinal, finalAt = seg, true, p.clock.Now()
+				final, haveFinal, finalAt = seg, true, now
 			} else {
 				partials++
 			}

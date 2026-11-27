@@ -71,3 +71,7 @@ replace github.com/callscreen/callscreen-platform/packages/go/runtime => ../runt
 replace github.com/callscreen/callscreen-platform/packages/go/speech => ../speech
 
 replace github.com/callscreen/callscreen-platform/packages/go/voice => ../voice
+
+replace github.com/callscreen/callscreen-platform/packages/go/providerconformance => ../providerconformance
+
+replace github.com/callscreen/callscreen-platform/packages/go/telephony => ../telephony

@@ -109,15 +109,15 @@ func (p *Pipeline) firstResponseFrame(pumpTurn TurnID, at time.Time) {
 // (reason ok, or recognition_cut for a caller the deadline cut off), when the
 // turn takes its final; read without consuming the end of speech, which the
 // response still needs. Nothing is recorded with no end of speech, with no
-// final (a timeout, a failure, a hang-up), or for a final that arrived before
-// the end of speech (no positive duration exists).
+// final (a timeout, a failure, a hang-up), or for a final that arrived at or
+// before the end of speech (no positive duration exists).
 
 // observeRecognitionLatency records turn's recognition latency, if it has one.
 func (p *Pipeline) observeRecognitionLatency(turn TurnID, finalAt time.Time, reason string) {
 	p.mu.Lock()
 	eos := p.eos
 	p.mu.Unlock()
-	if !eos.set || eos.turn != turn || finalAt.IsZero() || finalAt.Before(eos.at) {
+	if !eos.set || eos.turn != turn || finalAt.IsZero() || !finalAt.After(eos.at) {
 		return
 	}
 	p.m.RecognitionLatency.Observe(finalAt.Sub(eos.at).Seconds(), reason)

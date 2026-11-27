@@ -68,14 +68,14 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
 ## 2c. Recognition latency: exact boundaries
 
 - **Start:** the same end of speech as §2b. That is the endpoint confirmed, or the recognition deadline when no endpoint was confirmed first, recorded for the recogniser's own turn. It is **read, not consumed**: the response latency still needs it.
-- **End:** the arrival, on the pipeline clock, of the final transcript the turn uses. That is the last final the recogniser delivered for its own turn; a late result stamped for an older turn is dropped (STT-P5) and is never the end. The recogniser closing its results afterwards is not part of it.
+- **End:** the arrival, on the pipeline clock, of the final transcript the turn uses, stamped as the pipeline reads it and before it is forwarded to the observer or published, so neither is counted. That is the last final the recogniser delivered for its own turn; a late result stamped for an older turn is dropped (STT-P5) and is never the end. The recogniser closing its results afterwards is not part of it.
 - **Recorded:** once per turn, when the turn takes its final, labelled:
   - `reason="ok"`: a final in the normal way;
   - `reason="recognition_cut"`: the deadline cut off a caller still talking, and the final came within the grace.
 - **Not recorded:**
   - **no end of speech:** a recogniser that finished before any end was confirmed;
   - **no final:** a timeout at the end of the grace, a recogniser failure, a cancellation or a hang-up;
-  - **a final that arrived before the end of speech,** which has no positive duration. A streaming recogniser can finalise before the endpoint is confirmed; such turns are absent from this histogram rather than recorded as zero.
+  - **a final that arrived at or before the end of speech,** which has no positive duration. A streaming recogniser can finalise before the endpoint is confirmed; such turns are absent from this histogram rather than recorded as zero.
 
   Every one of these outcomes is still counted, by reason, in `voice_recognition_seconds`.
 - **How it differs from §2b:** this is the recogniser's share of the caller's wait. §2b is all of it, to the first response frame: recognition, the plan, the model, synthesis and delivery.
@@ -86,7 +86,7 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
   - a late result from an older turn;
   - two finals in one turn;
   - consecutive turns;
-  - a final before the end of speech.
+  - a final before, and exactly at, the end of speech.
 
 ## 3. Aggregation
 

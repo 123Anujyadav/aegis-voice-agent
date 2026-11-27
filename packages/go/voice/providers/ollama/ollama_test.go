@@ -16,8 +16,8 @@ import (
 	"testing"
 	"time"
 
-	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
+	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 )
 
 // ---------------------------------------------------------------------------
