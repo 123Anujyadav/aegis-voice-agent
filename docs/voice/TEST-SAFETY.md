@@ -1,6 +1,6 @@
 # Voice test safety: real providers only on purpose (VA-10.1)
 
-**Ordinary test runs never invoke a real speech or model provider.** This holds with or without `-short`.
+**Ordinary test runs never invoke a real speech or model provider.** This holds with or without `-short`. The guard below enforces it in the voice module, which holds every provider adapter. `voicesession` and `providerconformance` use stand-ins only today; the guard does not scan them.
 
 ## Safe commands (what to run)
 
@@ -25,10 +25,21 @@ Keep `-short` on the voice module as a habit: it also skips the long stress test
   - `voice`: `TestE2E_LocalIntegration` (real whisper, Ollama and piper);
   - `ollama`: `TestProvider_RealDaemonAvailability`. **It used to run in every ordinary run, `-short` included, and query a local Ollama daemon.**
   - `piper`: `TestAdapter_RealRuntimeAvailability`. It only looks the binary up, but is gated with the rest.
-- **The guard.** `TestGuard_EveryTestThatCanReachARealProviderIsGated` parses every test file in the voice module. A function that looks up a provider executable (`whisper`, `whisper-cli`, `whisper-cpp`, `whisper-stream`, `main`, `piper`, `ollama`), or that uses Go's default HTTP client, is marked as reaching a real provider. So is every function that calls it, transitively. Every marked `Test` must begin with `Require`, or the suite fails.
+- **The guard.** `TestGuard_EveryTestThatCanReachARealProviderIsGated` parses every test file in the voice module.
+  - These functions are marked as reaching a real provider:
+    - one that looks up or starts a provider executable by name (`exec.LookPath`, `exec.Command`, `exec.CommandContext` with `whisper`, `whisper-cli`, `whisper-cpp`, `whisper-stream`, `main`, `piper` or `ollama`);
+    - one that uses Go's default HTTP client (`http.DefaultClient`, `http.Get`, `Post`, `Head`, `PostForm`).
+  - So is every function that calls a marked function, or passes it on as a value, transitively.
+  - Every marked `Test` must begin with `Require`, or the suite fails.
   - It found one more test: `TestE2E_MissingProviderFailsCleanly` looked for a real piper binary. It no longer does, and it runs in every ordinary run.
   - Removing a gate fails the guard; this was checked by mutation.
-- **The guard's limits, stated plainly.** It recognises the ways the current tests reach providers. A new test that reaches one another way would not be caught: for example, a provider built from its default configuration and pointed at the default local address with the provider's own client. **Code review must hold the rule:** a test that touches anything real calls `Require` first. Adapter tests use stand-ins built from source (whisper.cpp and piper) and `httptest` servers (Ollama). None needs a real provider.
+- **The guard's limits, stated plainly.** It recognises the ways the current tests reach providers. A new test reaching one another way would not be caught:
+  - a provider built from its default configuration and pointed at the default local address with the provider's own client (`TestProvider_RealDaemonAvailability`'s probe takes this path; it is caught only through its `pulledModels` helper);
+  - an executable named through a constant or a variable rather than a literal;
+  - a helper outside a `_test.go` file, or in another package (taint is followed within one package's tests);
+  - a network client other than Go's default.
+
+  **Code review must hold the rule:** a test that touches anything real calls `Require` first. The adapters themselves refuse a relative executable path, so a bare name cannot fall back to `PATH` (whispercli, whisper.cpp, piper). Adapter tests use stand-ins built from source (whisper.cpp and piper) and `httptest` servers (Ollama); none needs a real provider.
 
 ## Opting in (never without approval)
 

@@ -24,18 +24,22 @@ var providerExecutables = map[string]bool{
 }
 
 // reachesProvider reports a function that can reach a real provider directly:
-// it looks up a provider executable, or uses Go's default HTTP client — a real
+// it looks up or starts a provider executable by name, or uses Go's default
+// HTTP client (named, or through http.Get, Post, Head or PostForm) — a real
 // network client, where every legitimate test uses an httptest server's.
 func reachesProvider(fd *ast.FuncDecl) bool {
 	found := false
 	ast.Inspect(fd, func(n ast.Node) bool {
 		switch x := n.(type) {
 		case *ast.CallExpr:
-			if isSelector(x.Fun, "exec", "LookPath") && len(x.Args) == 1 {
-				if lit, ok := x.Args[0].(*ast.BasicLit); ok && lit.Kind == token.STRING {
-					if name, err := strconv.Unquote(lit.Value); err == nil && providerExecutables[name] {
-						found = true
-					}
+			for _, f := range []string{"LookPath", "Command", "CommandContext"} {
+				if isSelector(x.Fun, "exec", f) && namesProvider(x.Args) {
+					found = true
+				}
+			}
+			for _, f := range []string{"Get", "Post", "Head", "PostForm"} {
+				if isSelector(x.Fun, "http", f) {
+					found = true
 				}
 			}
 		case *ast.SelectorExpr:
@@ -48,6 +52,19 @@ func reachesProvider(fd *ast.FuncDecl) bool {
 	return found
 }
 
+// namesProvider reports a provider executable among a call's string-literal
+// arguments (exec.Command's name may follow a context).
+func namesProvider(args []ast.Expr) bool {
+	for _, a := range args {
+		if lit, ok := a.(*ast.BasicLit); ok && lit.Kind == token.STRING {
+			if name, err := strconv.Unquote(lit.Value); err == nil && providerExecutables[name] {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func isSelector(e ast.Expr, pkg, name string) bool {
 	sel, ok := e.(*ast.SelectorExpr)
 	if !ok || sel.Sel.Name != name {
@@ -57,17 +74,16 @@ func isSelector(e ast.Expr, pkg, name string) bool {
 	return ok && id.Name == pkg
 }
 
-// calls reports whether fd calls any function or method named in names.
+// calls reports whether fd uses any function or method named in names: calls
+// it, or passes it on as a value (t.Run("x", probe), f := h.probe).
 func calls(fd *ast.FuncDecl, names map[string]bool) bool {
 	found := false
-	ast.Inspect(fd, func(n ast.Node) bool {
-		if c, ok := n.(*ast.CallExpr); ok {
-			switch f := c.Fun.(type) {
-			case *ast.Ident:
-				found = found || names[f.Name]
-			case *ast.SelectorExpr:
-				found = found || names[f.Sel.Name]
-			}
+	ast.Inspect(fd.Body, func(n ast.Node) bool {
+		switch x := n.(type) {
+		case *ast.Ident:
+			found = found || names[x.Name]
+		case *ast.SelectorExpr:
+			found = found || names[x.Sel.Name]
 		}
 		return !found
 	})

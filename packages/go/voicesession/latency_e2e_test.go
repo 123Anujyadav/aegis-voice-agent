@@ -28,9 +28,10 @@ func TestResponseLatency_TheApologyAnswersTheCaller(t *testing.T) {
 	if got := m.ResponseLatency.Sum(voice.ResponsePrompt); got != approvedGrace.Seconds() {
 		t.Errorf("the apology came %gs after the caller's speech ended, want %gs", got, approvedGrace.Seconds())
 	}
-	if n := m.SpeechFirstAudio.Count("tts-test", string(voice.OutcomeCompleted)); n < 2 {
-		t.Errorf("%d session speeches recorded a first frame, want the opening and the apology", n)
-	}
+	// The apology's own first frame is recorded when it ends: waited for.
+	waitFor(t, "the opening's and the apology's first frames", func() bool {
+		return m.SpeechFirstAudio.Count("tts-test", string(voice.OutcomeCompleted)) >= 2
+	})
 	c.carrier.hangUp()
 	c.ended(t)
 	afterTheCall(t, c)

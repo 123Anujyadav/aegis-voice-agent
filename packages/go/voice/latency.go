@@ -21,7 +21,8 @@ import "time"
 // One start is consumed by one end, at most: it is cleared when a response
 // uses it and when the next turn opens, so a stale start can never measure a
 // later response. A response that delivers no frame (failed, cancelled, hung
-// up, empty) records nothing. Everything here runs under p.mu.
+// up, empty) records nothing. The state is read and written under p.mu; the
+// observation itself is made after releasing it.
 
 // Response kinds, the response_latency label.
 const (
@@ -46,7 +47,9 @@ type responder struct {
 }
 
 // markEndOfSpeech records turn's end of speech, if it has none yet: the first
-// boundary (the endpoint, or the deadline) is the one the caller lived.
+// boundary (the endpoint, or the deadline) is the one the caller lived. A
+// mark for a turn that is no longer the latest (a late endpoint racing the
+// next turn's opening) is dropped: it could only be stale.
 func (p *Pipeline) markEndOfSpeech(turn TurnID) {
 	if turn == "" {
 		return
@@ -54,7 +57,7 @@ func (p *Pipeline) markEndOfSpeech(turn TurnID) {
 	now := p.clock.Now()
 	p.mu.Lock()
 	defer p.mu.Unlock()
-	if p.eos.set && p.eos.turn == turn {
+	if turn != p.lastTurn || (p.eos.set && p.eos.turn == turn) {
 		return
 	}
 	p.eos = endOfSpeech{turn: turn, at: now, set: true}

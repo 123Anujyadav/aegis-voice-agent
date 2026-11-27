@@ -516,11 +516,15 @@ type Pipeline struct {
 	// transition (whose state-change event the FSM publishes synchronously).
 	floor sync.Mutex
 
-	mu       sync.Mutex
-	started  bool
-	failure  error
-	turnSeq  uint64
-	sttOpen  speech.STTStream
+	mu      sync.Mutex
+	started bool
+	failure error
+	turnSeq uint64
+	sttOpen speech.STTStream
+	// sttTurn is the caller turn sttOpen belongs to, set with it; lastTurn is
+	// the caller turn opened last. Both under mu (latency.go).
+	sttTurn  TurnID
+	lastTurn TurnID
 	stale    uint64
 	observer PipelineObserver
 
@@ -908,7 +912,7 @@ func (p *Pipeline) onFrame(f media.Frame) error {
 
 	// Audio flows to the recogniser whenever one is open.
 	p.mu.Lock()
-	stream := p.sttOpen
+	stream, streamTurn := p.sttOpen, p.sttTurn
 	p.mu.Unlock()
 
 	if stream != nil {
@@ -946,7 +950,9 @@ func (p *Pipeline) onFrame(f media.Frame) error {
 	if analysis.Endpoint.Confirmed && stream != nil {
 		// The caller stopped speaking: the start of what they wait through
 		// (latency.go).
-		p.markEndOfSpeech(p.cfg.FSM.Turn())
+		// Marked for the recogniser's own turn, read with it, never for
+		// whatever turn the session has moved on to since.
+		p.markEndOfSpeech(streamTurn)
 		_ = stream.CloseSend() //nolint:errcheck // an end-of-audio signal; recognition's outcome is read from its results
 	}
 	return nil
@@ -991,7 +997,7 @@ func (p *Pipeline) beginTurn() error {
 	}
 
 	p.mu.Lock()
-	p.sttOpen = stream
+	p.sttOpen, p.sttTurn = stream, turn
 	p.mu.Unlock()
 
 	// The deadline starts with the recogniser, before the session is seen
@@ -1031,6 +1037,7 @@ func (p *Pipeline) openTurn() (TurnID, error) {
 	// A new turn: the last one's end of speech can no longer start a
 	// measurement (latency.go).
 	p.eos = endOfSpeech{}
+	p.lastTurn = turn
 	p.mu.Unlock()
 
 	p.cfg.FSM.SetTurn(turn)

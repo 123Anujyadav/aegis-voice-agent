@@ -254,3 +254,18 @@ func assertNoSpeechLatency(t *testing.T, h *harness) {
 }
 
 var _ speech.TTSProvider = (*recordingTTS)(nil)
+
+// A late endpoint for a turn that is no longer the latest (it raced the next
+// turn's opening) is dropped: it could only be stale (VA-10.1 review L1).
+func TestResponseLatency_ALateMarkForAnOlderTurnIsDropped(t *testing.T) {
+	t.Parallel()
+	r := newDeadlineRig(t, nil)
+	s := r.open(t)
+	r.pipeline.markEndOfSpeech("ses-pipeline-t0") // not the turn opened last
+	s.finish()
+	r.report(t, 1)
+	r.speakResponse(t, true)
+	if n := prompts(r.raceRig); n != 0 {
+		t.Errorf("a mark for an older turn was measured (%d)", n)
+	}
+}
