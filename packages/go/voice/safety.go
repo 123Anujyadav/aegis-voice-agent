@@ -9,7 +9,6 @@ import (
 	"unicode/utf8"
 
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
-	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 )
 
 // ---------------------------------------------------------------------------
@@ -38,12 +37,12 @@ var errResponseBounded = errors.New("voice: the answer reached its bound")
 //   - control characters (newlines, escapes, NUL) and the line and paragraph
 //     separators U+2028/U+2029 become spaces: a space to a voice and to an
 //     intent classifier alike;
-//   - invisible characters that can spoof a later display of the text are
-//     removed: the bidirectional controls (U+200E/U+200F, U+202A-U+202E,
-//     U+2066-U+2069), the zero-width space U+200B and the byte-order mark
-//     U+FEFF.
+//   - every invisible format character (Unicode category Cf) is removed: the
+//     bidirectional controls that could spoof a later display, zero-width
+//     spaces, the byte-order mark, the soft hyphen, and the tag characters
+//     that can smuggle hidden text into a model's input.
 //
-// The zero-width joiner and non-joiner (U+200C/U+200D) are kept: Indic
+// The zero-width non-joiner and joiner (U+200C/U+200D) are kept: Indic
 // scripts need them to spell words correctly.
 func cleanText(s string) string {
 	if strings.IndexFunc(s, unsafeRune) < 0 {
@@ -53,27 +52,31 @@ func cleanText(s string) string {
 		switch {
 		case hiddenRune(r):
 			return -1
-		case unicode.IsControl(r), r == '\u2028', r == '\u2029':
+		case spaceRune(r):
 			return ' '
 		}
 		return r
 	}, s)
 }
 
-func unsafeRune(r rune) bool {
-	return unicode.IsControl(r) || r == '\u2028' || r == '\u2029' || hiddenRune(r)
+func unsafeRune(r rune) bool { return spaceRune(r) || hiddenRune(r) }
+
+// spaceRune reports a character that becomes a space.
+func spaceRune(r rune) bool {
+	return unicode.IsControl(r) || r == lineSeparator || r == paragraphSeparator
 }
 
 // hiddenRune reports an invisible character removed outright.
 func hiddenRune(r rune) bool {
-	switch {
-	case r == '\u200B', r == '\u200E', r == '\u200F', r == '\uFEFF':
-		return true
-	case r >= '\u202A' && r <= '\u202E', r >= '\u2066' && r <= '\u2069':
-		return true
-	}
-	return false
+	return unicode.Is(unicode.Cf, r) && r != zeroWidthNonJoiner && r != zeroWidthJoiner
 }
+
+const (
+	lineSeparator      = 0x2028
+	paragraphSeparator = 0x2029
+	zeroWidthNonJoiner = 0x200C
+	zeroWidthJoiner    = 0x200D
+)
 
 // clipText cuts s to at most n bytes, on a character boundary.
 func clipText(s string, n int) string {
@@ -122,49 +125,83 @@ func (p *Pipeline) generate(ctx context.Context, spec rt.GenerateSpec, sink rt.S
 // live. Everything else the runtime classifies (an invariant violation, an
 // unknown tier, a closed or shedding runtime) is final — and the runtime has
 // already applied its own classified retry, failover and breaker.
+//
+// The runtime counts a credential failure as unavailable too; it is not
+// retried here, because the same key would be refused again.
 func retryableGeneration(ctx context.Context, err error) bool {
-	return ctx.Err() == nil && errors.Is(err, rt.ErrProviderUnavailable)
+	if ctx.Err() != nil || !errors.Is(err, rt.ErrProviderUnavailable) {
+		return false
+	}
+	var pe *rt.ProviderError
+	return !errors.As(err, &pe) || pe.Kind != rt.KindAuth
 }
 
-// admit applies MaxResponseChars to the next piece of the answer: what may
-// still be spoken of it, and whether the bound is now reached. An answer that
-// ends exactly at the bound is not cut: the bound is reached only when more
-// text arrives than fits.
+// admit applies MaxResponseChars to the next piece of the answer. It returns
+// what may still be spoken of it, whether the bound is now reached, and — when
+// it is — the first character cut off, which decides whether a period at the
+// cut ends a sentence.
+//
+// An answer that ends exactly at the bound is not cut: the bound is reached
+// only when more than whitespace arrives beyond it. Whitespace is admitted
+// past the bound (it is never spoken), so the chunker still sees the space
+// that ends a sentence.
 //
 // The limit counts bytes of UTF-8, like the context window: equal to
 // characters for English, fewer characters for Indic scripts.
-func (s *synthesisSink) admit(text string) (string, bool) {
+func (s *synthesisSink) admit(text string) (string, bool, rune) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if s.bounded {
-		return "", true
+		return "", true, 0
 	}
 	if s.limit <= 0 {
-		return text, false
+		return text, false, 0
 	}
-	remaining := s.limit - s.chars
+	remaining := max(s.limit-s.chars, 0)
 	if len(text) <= remaining {
 		s.chars += len(text)
-		return text, false
+		return text, false, 0
 	}
-	text = clipText(text, remaining)
-	s.chars += len(text)
+	kept := clipText(text, remaining)
+	cut := text[len(kept):]
+	if strings.TrimSpace(cut) == "" {
+		s.chars += len(text)
+		return text, false, 0
+	}
+	s.chars += len(kept)
 	s.bounded = true
-	return text, true
+	next, _ := utf8.DecodeRuneInString(cut)
+	return kept, true, next
 }
 
-// withoutFragment drops a flushed tail that no terminator ended — the words cut
-// off at MaxResponseChars — and marks the clause before it the last.
-func withoutFragment(chunks []speech.Chunk) []speech.Chunk {
-	n := len(chunks)
-	if n == 0 || chunks[n-1].Terminator != 0 {
-		return chunks
+// endAtBound speaks the last of an answer that reached MaxResponseChars.
+//
+// Every clause the text completes up to the bound is spoken, and the
+// unterminated tail is dropped: the caller would hear a fragment
+// ("...sentence one. P"). A period at the cut is decided as the stream would
+// have decided it, by the character that followed: "Rs 1234." cut from
+// "Rs 1234.56" is a fragment, not a sentence. Flush cannot be used for this,
+// because it treats the end of its buffer as the end of the text.
+//
+// If nothing of the answer would be heard at all, the tail is spoken: a cut
+// sentence is better than silence, and better than reporting a voice failure
+// for text the pipeline dropped itself.
+func (s *synthesisSink) endAtBound(kept string, next rune) {
+	chunks := s.chunker.Push(kept)
+	if unicode.IsSpace(next) {
+		chunks = append(chunks, s.chunker.Push(" ")...)
 	}
-	chunks = chunks[:n-1]
-	if n > 1 {
-		chunks[n-2].IsFinal = true
+	if len(chunks) == 0 && s.Submitted() == 0 {
+		chunks = s.chunker.Flush()
 	}
-	return chunks
+	if n := len(chunks); n > 0 {
+		chunks[n-1].IsFinal = true
+	}
+	_ = s.submit(chunks) //nolint:errcheck // the bound is what is reported; a refusal is recorded by submit
+	s.reachedBound()
+	// The sink ends the text itself, at once: the dispatcher closes it only
+	// when the aborted stream has wound down.
+	s.Close(errResponseBounded)
 }
 
 // reachedBound marks the answer bounded and wakes the turn, once.

@@ -42,8 +42,8 @@
   - It is **not** marked `Truncated` to the engine. That flag means the caller was cut off mid-thought, and the engine answers it by asking them to repeat (found by the VA-7 end-to-end test).
 - **Untrusted characters** (`voice/safety.go`, `cleanText`), before the engine or the model sees the text:
   - control characters and the line and paragraph separators U+2028/U+2029 become spaces;
-  - invisible characters that could spoof a later display are removed: the bidirectional controls (U+200E/F, U+202A–U+202E, U+2066–U+2069), the zero-width space U+200B and the byte-order mark U+FEFF;
-  - the zero-width joiner and non-joiner (U+200C/U+200D) are **kept**, because Indic scripts need them.
+  - every invisible format character (Unicode category Cf) is removed: the bidirectional controls that could spoof a later display (including U+061C), zero-width spaces, the byte-order mark, the soft hyphen, and the tag characters U+E0000–U+E007F that can smuggle hidden text into a model's input;
+  - the zero-width non-joiner and joiner (U+200C/U+200D) are **kept**, because Indic scripts need them.
 - **Bounds count bytes:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count UTF-8 bytes. For English that is characters; a Devanagari or other Indic character is about 3 bytes, so 1,000 allows about 330 characters. The session counts each cut transcript (`Summary.TranscriptCuts`).
 - **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
 - **A recogniser that reports a failure:** a failed turn, not silence (G10).
@@ -74,15 +74,16 @@
 |---|---|
 | LLM-G1 | Only text chunks are spoken; reasoning ("thinking") chunks never reach the caller (the speech sink refuses them, INV-AI-10) |
 | LLM-G2 | Control characters are removed before synthesis |
-| LLM-G3 | The answer is bounded to `MaxResponseChars`. At the bound the caller hears every terminated sentence, including one ending exactly at the bound, and **never a fragment** of the next; the model is stopped and the turn is reported `completed (response_too_long)`. An answer that fits exactly is `completed (ok)` |
+| LLM-G3 | The answer is bounded to `MaxResponseChars`. At the bound the caller hears every sentence the text completed and **not the fragment** after it; a period at the cut is decided by the character that followed it, so "Rs 1234." cut from "Rs 1234.56" is a fragment. The model is stopped and the turn is reported `completed (response_too_long)`. An answer that fits exactly, or with only whitespace beyond the bound, is `completed (ok)`. If no sentence was complete by the bound, the cut text is spoken rather than nothing (the default 1,000-byte bound is above the chunker's 240-character forced break, so this needs a custom smaller bound) |
 | LLM-G4 | **Model output never steers the call.** It is only ever spoken. It is never parsed for commands and never sent to the engine as an event. The engine's plan is made before generation starts and is not revisited. Text such as "END CALL" or "transfer me" in an answer changes nothing (tested end to end) |
 | LLM-G5 | An empty answer is a failed turn (`invalid_output`); a model failing mid-answer is a failed turn at `generate` (G10) |
 
 **Timeout, cancellation and retry:**
-- **Turn timeout:** the whole turn is bounded by `TurnTimeout`; a stalled model is a timeout (G7). A barge-in aborts generation through the runtime dispatcher (20 ms budget).
+- **Turn timeout:** the whole turn is bounded by `TurnTimeout` (G7). A barge-in aborts generation through the runtime dispatcher (20 ms budget).
+- **A stalled model** ends in whichever comes first: the dispatcher's `MaxChunkGap` (default 2 s) makes it a model failure, counted as a fault; `TurnTimeout` (default 60 s) makes it a timeout. With the defaults it is a fault. The end-to-end "model stalls" case disables the gap check and so tests the timeout path.
 - **Retry:** `GenerateRetries` (default 0 in `voice`; 1 in `voicesession`).
   - Only a generation that **failed to start because the model was unavailable** (`runtime.ErrProviderUnavailable`) is retried, after `GenerateRetryBackoff`, while the turn is live. The runtime has already applied its own classified retry, failover and breaker; this is one more attempt at the call level.
-  - Nothing else is retried: an invariant violation, a shedding or closed runtime, an unknown error, or a cancelled turn would fail the same way again.
+  - Nothing else is retried: a credential failure (`KindAuth`, which the runtime also counts as unavailable), an invariant violation, a shedding or closed runtime, an unknown error, or a cancelled turn would fail the same way again.
   - It is never retried once any text has been produced: a retry then would repeat words the caller already heard. A failure mid-answer is not retried.
   - **Generator contract:** a `Generate` that returns an error must not have written to or closed the sinks it was given, because the retry reuses them. The runtime's kernel behaves so; a new `Generator` must too.
 
@@ -149,11 +150,19 @@
 - **Invisible and bidirectional characters** are removed (was: control characters only).
 - **A recogniser that cannot open because the call has ended** is not charged as a provider failure.
 - **The cut transcript** is counted on the session summary, and every fault case in the end-to-end test asserts its fault and timeout counts. A model that stalls mid-answer is now a tested case (a timeout, then recovery).
+- **Re-review of the fixes** (no High findings):
+  - A period at the cut is decided by the character that followed, not by a flush that treats the cut as the end of the text.
+  - A credential failure is not retried.
+  - Every invisible format character is removed, not a list.
+  - A bounded answer is never silent.
+  - Whitespace beyond the bound is not a cut.
+  - The stall path is documented as above.
 
 ### Known gaps, not fixed here
 
 - **No recognition timeout.** `TurnTimeout` starts at the plan; a recogniser that accepts audio but never produces a final holds the turn open until the caller hangs up (found by the review; not reproduced by a test). A recognition deadline needs a design decision (how long a caller may speak) and is proposed for the next milestone.
 - **A barge-in during the retry backoff** is handled by the turn context (the backoff waits on it) but has no dedicated test.
+- **A recogniser that cannot open because the call has just ended** is no longer charged as a failure, but the race (a hang-up exactly while recognition opens) has no deterministic test.
 - **`voice.Config.MaxTranscriptChars`** (the provider configuration, which refuses) is distinct from `PipelineConfig.MaxTranscriptChars` (which cuts) and is not yet wired; the two must be reconciled when the service builds pipelines from configuration.
 
 ## 6. What remains provider-specific (and blocked)

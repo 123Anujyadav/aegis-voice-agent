@@ -1731,22 +1731,15 @@ func (s *synthesisSink) Write(c rt.Chunk) error {
 	}
 	// Untrusted: no control characters reach the voice, and no more than
 	// MaxResponseChars is spoken.
-	text, full := s.admit(cleanText(c.Text))
+	text, full, next := s.admit(cleanText(c.Text))
+	if full {
+		s.endAtBound(text, next)
+		return errResponseBounded
+	}
 	if text != "" {
 		if err := s.submit(s.chunker.Push(text)); err != nil {
 			return err
 		}
-	}
-	if full {
-		// Every terminated clause up to the bound is spoken — including one
-		// whose period ends exactly at it, which only a flush can decide — but
-		// the unterminated tail is dropped: the caller would hear a fragment
-		// ("...sentence one. P"). The sink then ends the text itself, because
-		// a detached sink is not closed by the dispatcher.
-		_ = s.submit(withoutFragment(s.chunker.Flush())) //nolint:errcheck // the bound is what is reported; a refusal is recorded by submit
-		s.reachedBound()
-		s.Close(errResponseBounded)
-		return errResponseBounded
 	}
 	return nil
 }

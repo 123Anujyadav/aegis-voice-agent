@@ -117,6 +117,8 @@ func TestSafety_CleanText(t *testing.T) {
 		{"pay\u202Eme\u202C now", "payme now"},
 		{"\uFEFFzero\u200Bwidth\u200E\u200F", "zerowidth"},
 		{"isolate\u2066d\u2069", "isolated"},
+		{"arabic\u061Cmark, soft\u00ADhyphen, word\u2060joiner", "arabicmark, softhyphen, wordjoiner"},
+		{"tagged\U000E0049\U000E0047\U000E004E", "tagged"},
 		{"\u0915\u094D\u200D\u0937 \u0930\u094D\u200C\u092F", "\u0915\u094D\u200D\u0937 \u0930\u094D\u200C\u092F"},
 	} {
 		if got := cleanText(c.in); got != c.want {
@@ -241,6 +243,66 @@ func TestSafety_ABoundedAnswerEndsOnAWholeSentence(t *testing.T) {
 	}
 }
 
+// A period at the cut is decided by what followed it: "Rs 1234." cut from
+// "Rs 1234.56" is a fragment, never spoken as a sentence (VA-7 re-review).
+func TestSafety_APeriodAtTheCutIsDecidedByWhatFollowed(t *testing.T) {
+	t.Parallel()
+	for name, c := range map[string]struct {
+		tokens []string
+		want   []string
+	}{
+		"a number cut at its point": {
+			tokens: []string{" Sentence one.", " Rs 1234", ".", "56 due."},
+			want:   []string{"Sentence one."},
+		},
+		"a sentence ending at the cut": {
+			tokens: []string{" Sentence one.", " Rs 1234", ".", " Then more."},
+			want:   []string{"Sentence one.", "Rs 1234."},
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newSafetyRig(t, harnessOpts{tokens: c.tokens},
+				func(cfg *PipelineConfig) { cfg.MaxResponseChars = 23 })
+			if _, reason := r.turn(t); reason != ReasonResponseTooLong {
+				t.Fatalf("reason %s, want %s", reason, ReasonResponseTooLong)
+			}
+			var said []string
+			for _, s := range r.tts.submissions() {
+				said = append(said, s.chunk.Text)
+			}
+			if fmt.Sprint(said) != fmt.Sprint(c.want) {
+				t.Errorf("spoken %q, want %q", said, c.want)
+			}
+		})
+	}
+}
+
+// An answer with no sentence end before the bound is still heard, cut, rather
+// than silent and reported as a voice failure (VA-7 re-review).
+func TestSafety_ABoundedAnswerIsNeverSilent(t *testing.T) {
+	t.Parallel()
+	r := newSafetyRig(t, harnessOpts{tokens: []string{" Placeholder words with no end", " and still more words"}},
+		func(c *PipelineConfig) { c.MaxResponseChars = 40 })
+	outcome, reason := r.turn(t)
+	if outcome != OutcomeCompleted || reason != ReasonResponseTooLong {
+		t.Errorf("%s (%s), want completed (response_too_long)", outcome, reason)
+	}
+	if len(r.tts.submissions()) == 0 {
+		t.Error("nothing of the answer was spoken")
+	}
+}
+
+// Only whitespace beyond the bound loses nothing, so the answer is not cut.
+func TestSafety_WhitespaceBeyondTheBoundIsNotACut(t *testing.T) {
+	t.Parallel()
+	r := newSafetyRig(t, harnessOpts{tokens: append(placeholderSentences(2), "  ")},
+		func(c *PipelineConfig) { c.MaxResponseChars = 48 })
+	if outcome, reason := r.turn(t); outcome != OutcomeCompleted || reason != ReasonOK {
+		t.Errorf("%s (%s), want completed (ok)", outcome, reason)
+	}
+}
+
 // An answer that fits exactly is complete, not cut (VA-7 review L1).
 func TestSafety_AnAnswerExactlyAtTheBoundIsNotCut(t *testing.T) {
 	t.Parallel()
@@ -306,6 +368,7 @@ func TestSafety_ANonRetryableFailureIsNotRetried(t *testing.T) {
 		"shed":      fmt.Errorf("%w: test", rt.ErrShed),
 		"closed":    rt.ErrClosed,
 		"plain":     errors.New("test failure"),
+		"auth":      &rt.ProviderError{Kind: rt.KindAuth, Err: errors.New("test key refused")},
 	} {
 		t.Run(name, func(t *testing.T) {
 			t.Parallel()
@@ -319,21 +382,6 @@ func TestSafety_ANonRetryableFailureIsNotRetried(t *testing.T) {
 				t.Errorf("%s after %d calls, want failed after 1", outcome, gen.calls.Load())
 			}
 		})
-	}
-}
-
-func TestSafety_WithoutFragment(t *testing.T) {
-	t.Parallel()
-	whole := speech.Chunk{Text: "One.", Terminator: '.'}
-	tail := speech.Chunk{Text: "Tw", IsFinal: true}
-	if got := withoutFragment([]speech.Chunk{whole, tail}); len(got) != 1 || !got[0].IsFinal || got[0].Text != "One." {
-		t.Errorf("got %+v, want only the whole clause, marked final", got)
-	}
-	if got := withoutFragment([]speech.Chunk{tail}); len(got) != 0 {
-		t.Errorf("got %+v, want nothing", got)
-	}
-	if got := withoutFragment(nil); len(got) != 0 {
-		t.Errorf("got %+v, want nothing", got)
 	}
 }
 
