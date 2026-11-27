@@ -1,4 +1,4 @@
-"""Prove every Go module resolves, and is tidy, on its own go.mod.
+"""Prove every Go module resolves, is tidy, and builds on its own go.mod.
 
 go.work stitches the repository's Go modules together, and inside the
 workspace a module can build although its go.mod is missing a requirement or
@@ -19,14 +19,30 @@ turns the workspace off and, for every module in the tree:
    keeps a stale replace, so it is checked here);
 5. runs ``go mod tidy -diff`` with GOWORK=off: the module resolves without
    the workspace, and its go.mod and go.sum are exactly what tidy would
-   write. It never writes either file.
+   write. It never writes either file;
+6. with ``--build``, runs ``go build ./...`` and ``go vet ./...`` with
+   GOWORK=off and ``-mod=readonly``: every package, and with vet every test,
+   compiles from the module's own go.mod alone.
 
 First-party module paths are not fetchable. So that a missing replace can
 never be satisfied from the network instead, they are put first in
 GOPRIVATE, GONOPROXY and GONOSUMDB, as Go reports them (so `go env -w`
 settings are kept), and their version-control fetches are disabled (GOVCS).
 
-    python3 -I tools/ci/check_go_modules.py [repository root] [--jobs N]
+    python3 -I tools/ci/check_go_modules.py [root] [--jobs N] [--build]
+
+The same discovery is the repository's one list of Go modules, for the
+Taskfile and anyone else:
+
+    python3 -I tools/ci/check_go_modules.py [root] --list
+    python3 -I tools/ci/check_go_modules.py [root] --each go vet ./...
+
+``--list`` prints every module, one per line. ``--each`` runs a command in
+every module directory in that order, stopping at the first failure and
+naming its module: in the workspace for a module in go.work, as go.work
+intends, and with GOWORK=off for one in OUTSIDE_WORKSPACE, which the
+workspace would refuse. Both fail, naming the cause, when a module is not
+accounted for (step 2).
 
 Exit status: 0 when every module passes, 1 when any fails, 2 when the check
 itself cannot run (no Go, a Go older than 1.23, no go.work).
@@ -44,6 +60,7 @@ from pathlib import Path
 import re
 import subprocess
 import sys
+from typing import TextIO
 
 FIRST_PARTY = "github.com/callscreen/callscreen-platform"
 
@@ -237,7 +254,20 @@ def replace_problems(root: Path, module: str, mod: dict, graph: set[str] | None)
     return problems
 
 
-def check_module(root: Path, module: str, env: dict[str, str]) -> Result:
+def build_problems(where: Path, env: dict[str, str]) -> list[str]:
+    """Standalone go build and go vet; vet is not run when the build fails."""
+    for verb in ("build", "vet"):
+        out = go([verb, "-mod=readonly", "./..."], where, env)
+        if out.returncode != 0:
+            detail = "\n".join(s for s in (out.stdout.strip(), out.stderr.strip()) if s)
+            problem = f"GOWORK=off go {verb} ./... failed:\n{detail}"
+            if verb == "build":
+                return [problem, "GOWORK=off go vet ./... not run: the build failed"]
+            return [problem]
+    return []
+
+
+def check_module(root: Path, module: str, env: dict[str, str], build: bool = False) -> Result:
     """Every per-module check, collecting all problems rather than stopping at one."""
     result = Result(module)
     if module == ".":
@@ -268,7 +298,26 @@ def check_module(root: Path, module: str, env: dict[str, str]) -> Result:
             "GOWORK=off go mod tidy -diff failed: the module does not resolve on its own, "
             "or go.mod/go.sum differ from what tidy writes (run it there without -diff):\n" + detail
         )
+    if build:
+        result.problems.extend(build_problems(where, env))
     return result
+
+
+def inventory(
+    root: Path, env: dict[str, str], outside: dict[str, str]
+) -> tuple[list[str], list[Result]]:
+    """Every module in the tree, and the accounting problems (steps 1 and 2)."""
+    modules = discover(root)
+    if not modules:
+        msg = f"no go.mod found under {root}"
+        raise CheckError(msg)
+    accounting = coverage_problems(
+        modules,
+        workspace_uses(root, env),
+        outside,
+        lambda m: (root / m / "go.mod").is_file(),
+    )
+    return modules, accounting
 
 
 def check(
@@ -276,24 +325,65 @@ def check(
     jobs: int,
     base_env: dict[str, str],
     outside: dict[str, str] | None = None,
+    *,
+    build: bool = False,
 ) -> tuple[list[str], list[Result]]:
     """The modules found, and every result: failures first, each in a stable order."""
     require_go(root, dict(base_env, GOWORK="off"))
     env = standalone_env(base_env, fetch_settings(root, dict(base_env, GOWORK="off")))
-    modules = discover(root)
-    if not modules:
-        msg = f"no go.mod found under {root}"
-        raise CheckError(msg)
     exceptions = OUTSIDE_WORKSPACE if outside is None else outside
-    results = coverage_problems(
-        modules,
-        workspace_uses(root, env),
-        exceptions,
-        lambda m: (root / m / "go.mod").is_file(),
-    )
+    modules, results = inventory(root, env, exceptions)
     with ThreadPoolExecutor(max_workers=max(1, jobs)) as pool:
-        results += pool.map(lambda m: check_module(root, m, env), modules)
+        results += pool.map(lambda m: check_module(root, m, env, build), modules)
     return modules, [r for r in results if r.problems] + [r for r in results if not r.problems]
+
+
+def accounted_modules(
+    root: Path, base_env: dict[str, str], outside: dict[str, str] | None = None
+) -> list[str]:
+    """Every module, once each is accounted for; CheckError naming the cause if not."""
+    require_go(root, dict(base_env, GOWORK="off"))
+    exceptions = OUTSIDE_WORKSPACE if outside is None else outside
+    modules, accounting = inventory(root, dict(base_env, GOWORK="off"), exceptions)
+    if accounting:
+        lines = [f"{r.module}: {p}" for r in accounting for p in r.problems]
+        msg = "the Go modules are not all accounted for:\n  " + "\n  ".join(lines)
+        raise CheckError(msg)
+    if any(m == "." or any(c.isspace() for c in m) for m in modules):
+        msg = f"a module directory is the root or contains whitespace: {modules}"
+        raise CheckError(msg)
+    return modules
+
+
+def run_each(  # noqa: PLR0913 - each argument is an independent knob
+    root: Path,
+    command: list[str],
+    base_env: dict[str, str],
+    outside: dict[str, str] | None = None,
+    out: TextIO = sys.stdout,
+    err: TextIO = sys.stderr,
+) -> int:
+    """Run command in every module, stopping at the first failure; its exit status."""
+    if not command:
+        err.write("check_go_modules: --each needs a command\n")
+        return 2
+    exceptions = OUTSIDE_WORKSPACE if outside is None else outside
+    modules = accounted_modules(root, base_env, exceptions)
+    for m in modules:
+        env = dict(base_env, GOWORK="off") if m in exceptions else dict(base_env)
+        mode = " (outside go.work: GOWORK=off)" if m in exceptions else ""
+        out.write(f"== {m}{mode}\n")
+        out.flush()
+        try:
+            done = subprocess.run(command, cwd=root / m, env=env, check=False)  # noqa: S603 - the caller's own command
+        except FileNotFoundError:
+            err.write(f"FAIL {m}: {command[0]} is not on PATH\n")
+            return 127
+        if done.returncode != 0:
+            err.write(f"FAIL {m}: {' '.join(command)} exited {done.returncode}\n")
+            return done.returncode
+    out.write(f"{' '.join(command)}: passed in all {len(modules)} modules\n")
+    return 0
 
 
 def annotation(text: str) -> str:
@@ -311,10 +401,23 @@ def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     parser.add_argument("root", nargs="?", default=".", type=Path)
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
+    parser.add_argument(
+        "--build", action="store_true", help="also go build and go vet every module standalone"
+    )
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--list", action="store_true", help="print every module, one per line")
+    mode.add_argument(
+        "--each", nargs=argparse.REMAINDER, metavar="COMMAND", help="run COMMAND in every module"
+    )
     args = parser.parse_args(argv)
     root = args.root.resolve()
     try:
-        modules, results = check(root, args.jobs, dict(os.environ))
+        if args.list:
+            sys.stdout.write("".join(f"{m}\n" for m in accounted_modules(root, dict(os.environ))))
+            return 0
+        if args.each is not None:
+            return run_each(root, args.each, dict(os.environ))
+        modules, results = check(root, args.jobs, dict(os.environ), build=args.build)
     except CheckError as e:
         sys.stderr.write(f"check_go_modules: {e}\n")
         return 2
@@ -328,8 +431,9 @@ def main(argv: list[str] | None = None) -> int:
                 where = annotation_property(f"{r.module}/go.mod")
                 sys.stdout.write(f"::error file={where},title=Go module independence::{first}\n")
     failing = {r.module for r in failed}
+    checks = "tidy, build and vet" if args.build else "tidy"
     sys.stdout.write(
-        f"{len(modules)} modules checked standalone (GOWORK=off): "
+        f"{len(modules)} modules checked standalone (GOWORK=off; {checks}): "
         f"{len(set(modules) - failing)} passed; problems in {len(failing)} "
         f"(modules or go.work entries)\n"
     )

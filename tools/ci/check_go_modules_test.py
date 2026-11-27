@@ -8,6 +8,7 @@ which pr-go sets so that they can never skip there.
 
 from __future__ import annotations
 
+import io
 import os
 from pathlib import Path
 import shutil
@@ -17,6 +18,9 @@ import tempfile
 import unittest
 
 import check_go_modules as cgm
+
+# A child command that records, in its module directory, the GOWORK it saw.
+RECORD_GOWORK = "import os; open('gowork.seen', 'w').write(os.environ.get('GOWORK', '<unset>'))"
 
 FP = cgm.FIRST_PARTY
 
@@ -165,8 +169,10 @@ class GoCheckTest(unittest.TestCase):
         lines = "\n".join(f"\t./{u}" for u in uses)
         write(self.root / "go.work", f"go 1.21\n\nuse (\n{lines}\n)\n")
 
-    def run_check(self, outside: dict[str, str] | None = None) -> dict[str, list[str]]:
-        _, results = cgm.check(self.root, 2, self.env, outside or {})
+    def run_check(
+        self, outside: dict[str, str] | None = None, *, build: bool = False
+    ) -> dict[str, list[str]]:
+        _, results = cgm.check(self.root, 2, self.env, outside or {}, build=build)
         got: dict[str, list[str]] = {}
         for r in results:
             if r.problems:
@@ -239,6 +245,9 @@ class GoCheckTest(unittest.TestCase):
         self.assertIn("tidy -diff failed", problems)
         # Refused by our GOVCS rule, not merely by GOPROXY=off.
         self.assertIn("GOVCS disallows", problems)
+        # Nor does it build standalone.
+        built = "\n".join(self.run_check(build=True)["packages/go/a"])
+        self.assertIn("GOWORK=off go build ./... failed", built)
 
     def test_a_replace_pointing_at_the_wrong_module_is_reported(self) -> None:
         self.module("packages/go/c", "", "package c\n")
@@ -323,8 +332,122 @@ class GoCheckTest(unittest.TestCase):
         path = self.root / "packages/go/b/go.mod"
         stale = f"module {FP}/packages/go/b\n\ngo 1.21\n\nrequire example.com/unused v1.0.0\n"
         write(path, stale)
-        self.run_check()
+        self.run_check(build=True)
         self.assertEqual(path.read_text(encoding="utf-8"), stale)
+
+    # -- standalone build and vet (VA-10.4) ---------------------------------
+
+    def test_a_clean_tree_builds_and_vets(self) -> None:
+        self.assertEqual(self.run_check(build=True), {})
+
+    def test_a_build_failure_names_its_module(self) -> None:
+        # Tidy cannot see it: tidy does not type-check.
+        write(self.root / "packages/go/b/broken.go", "package b\n\nvar _ = undefined\n")
+        self.assertEqual(self.run_check(), {})
+        got = self.run_check(build=True)
+        # b, and a, which imports it; a's failure points at b's file.
+        self.assertEqual(sorted(got), ["packages/go/a", "packages/go/b"])
+        self.assertIn("GOWORK=off go build ./... failed", got["packages/go/b"][0])
+        self.assertIn("undefined", got["packages/go/b"][0])
+        self.assertIn("vet ./... not run: the build failed", got["packages/go/b"][1])
+        self.assertIn("broken.go", got["packages/go/a"][0])
+
+    def test_a_vet_failure_names_its_module(self) -> None:
+        # It builds, but vet's printf check fails; and only a test file has it.
+        write(
+            self.root / "packages/go/b/b_test.go",
+            'package b\n\nimport (\n\t"fmt"\n\t"testing"\n)\n\n'
+            'func TestB(t *testing.T) { _ = fmt.Sprintf("%d", "x") }\n',
+        )
+        got = self.run_check(build=True)
+        self.assertEqual(list(got), ["packages/go/b"])
+        self.assertEqual(len(got["packages/go/b"]), 1)
+        self.assertIn("GOWORK=off go vet ./... failed", got["packages/go/b"][0])
+        self.assertIn("b_test.go", got["packages/go/b"][0])
+
+    def test_the_command_line_fails_on_a_vet_failure(self) -> None:
+        write(
+            self.root / "packages/go/a/bad.go",
+            'package a\n\nimport "fmt"\n\n// F is f.\nfunc F() string { return fmt.Sprintf("%d", "x") }\n',
+        )
+        out = self.cli("--build")
+        self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
+        self.assertIn("FAIL packages/go/a: GOWORK=off go vet ./... failed", out.stdout)
+
+    # -- the module list and running a command in every module ---------------
+
+    def cli(self, *args: str) -> subprocess.CompletedProcess[str]:
+        return subprocess.run(  # noqa: S603 - this repository's own script
+            [sys.executable, "-I", str(Path(cgm.__file__)), str(self.root), *args],
+            env=self.env,
+            capture_output=True,
+            text=True,
+            check=False,
+        )
+
+    def test_the_list_includes_a_new_module_and_an_exception(self) -> None:
+        self.module("services/go/new", "", "package new\n")
+        self.module("packages/go/outside", "", "package outside\n")
+        self.work(["packages/go/a", "packages/go/b", "services/go/new"])
+        got = cgm.accounted_modules(
+            self.root, self.env, {"packages/go/outside": "a test exception"}
+        )
+        self.assertEqual(
+            got, ["packages/go/a", "packages/go/b", "packages/go/outside", "services/go/new"]
+        )
+
+    def test_the_list_refuses_a_module_nobody_accounted_for(self) -> None:
+        self.module("services/go/new", "", "package new\n")
+        with self.assertRaises(cgm.CheckError) as e:
+            cgm.accounted_modules(self.root, self.env, {})
+        self.assertIn("services/go/new: has a go.mod but is not in go.work", str(e.exception))
+        out = self.cli("--list")
+        self.assertEqual(out.returncode, 2)
+        self.assertEqual(out.stdout, "")
+        self.assertIn("services/go/new", out.stderr)
+
+    def test_each_uses_the_workspace_except_for_an_exception(self) -> None:
+        self.module("packages/go/outside", "", "package outside\n")
+        env = dict(self.env, GOWORK=str(self.root / "go.work"))
+        status = cgm.run_each(
+            self.root,
+            [sys.executable, "-c", RECORD_GOWORK],
+            env,
+            {"packages/go/outside": "a test exception"},
+            out=io.StringIO(),
+        )
+        self.assertEqual(status, 0)
+        seen = {
+            m: (self.root / m / "gowork.seen").read_text(encoding="utf-8")
+            for m in ("packages/go/a", "packages/go/b", "packages/go/outside")
+        }
+        self.assertEqual(seen["packages/go/outside"], "off")
+        self.assertEqual(seen["packages/go/a"], str(self.root / "go.work"))
+        self.assertEqual(seen["packages/go/b"], str(self.root / "go.work"))
+
+    def test_each_stops_at_the_first_failure_and_names_its_module(self) -> None:
+        self.module("packages/go/c", "", "package c\n")
+        self.work(["packages/go/a", "packages/go/b", "packages/go/c"])
+        fail_in_b = (
+            "import os, sys; open('ran', 'w').close(); "
+            "sys.exit(3 if os.getcwd().endswith('b') else 0)"
+        )
+        err = io.StringIO()
+        status = cgm.run_each(
+            self.root, [sys.executable, "-c", fail_in_b], self.env, {}, out=io.StringIO(), err=err
+        )
+        self.assertEqual(status, 3)
+        self.assertIn("FAIL packages/go/b:", err.getvalue())
+        self.assertTrue((self.root / "packages/go/a/ran").exists())
+        self.assertFalse((self.root / "packages/go/c/ran").exists())
+
+    def test_each_reports_a_missing_program(self) -> None:
+        err = io.StringIO()
+        status = cgm.run_each(
+            self.root, ["no-such-program-va104"], self.env, {}, out=io.StringIO(), err=err
+        )
+        self.assertEqual(status, 127)
+        self.assertIn("FAIL packages/go/a: no-such-program-va104 is not on PATH", err.getvalue())
 
 
 if __name__ == "__main__":

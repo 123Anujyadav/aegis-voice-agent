@@ -18,7 +18,7 @@ on:
       - "go.work.sum"
       - ".golangci.yml"
       - "tools/ci/check_go_modules.py"
-      - "tools/ci/check_go_modules_test.py"
+      - "tools/ci/check_go_*_test.py"
       - ".github/workflows/pr-go.yml"
   pull_request:
     paths:
@@ -28,7 +28,7 @@ on:
       - "go.work.sum"
       - ".golangci.yml"
       - "tools/ci/check_go_modules.py"
-      - "tools/ci/check_go_modules_test.py"
+      - "tools/ci/check_go_*_test.py"
       - ".github/workflows/pr-go.yml"
   merge_group:
 
@@ -223,11 +223,12 @@ jobs:
             exit 1
           fi
 
-  # Every module on its own go.mod (VA-10.3). The jobs above run in the
-  # workspace, where go.work resolves modules for each other: a go.mod missing a
-  # requirement or a replace, or carrying a stale one, still builds there. This
-  # job turns the workspace off and proves each module resolves alone and is
-  # exactly as `go mod tidy` would write it; it never writes either file.
+  # Every module on its own go.mod (VA-10.3, VA-10.4). The jobs above run in
+  # the workspace, where go.work resolves modules for each other: a go.mod
+  # missing a requirement or a replace, or carrying a stale one, still builds
+  # there. This job turns the workspace off and proves each module resolves
+  # alone, is exactly as `go mod tidy` would write it, and builds and vets
+  # (`-mod=readonly`) from its own go.mod; it never writes go.mod or go.sum.
   #
   # It finds modules by walking the tree, not from go.work, so a module nobody
   # added to the workspace is still checked, and the one kept out on purpose
@@ -237,7 +238,9 @@ jobs:
   module-independence:
     name: Go modules resolve standalone
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    # A cold standalone build and vet of all 53 modules took about 7 minutes
+    # locally, plus tidy and downloads on a fresh runner.
+    timeout-minutes: 35
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -250,14 +253,15 @@ jobs:
           # Every module's go.sum: this job resolves all of them.
           cache-dependency-path: "**/go.sum"
 
-      # The check's own tests first, with Go required: here they may not skip.
+      # The check's own tests first, and the tests of this workflow and the
+      # Taskfile's use of it, with Go required: here they may not skip.
       - name: Test the check
         env:
           GO_MODULE_CHECK_REQUIRE_GO: "1"
-        run: python3 -I -m unittest discover -s tools/ci -p 'check_go_modules_test.py' -v
+        run: python3 -I -m unittest discover -s tools/ci -p 'check_go_*_test.py' -v
 
-      - name: GOWORK=off go mod tidy -diff in every module
-        run: python3 -I tools/ci/check_go_modules.py .
+      - name: GOWORK=off go mod tidy -diff, go build and go vet in every module
+        run: python3 -I tools/ci/check_go_modules.py . --build
 
   vulnerabilities:
     name: govulncheck
