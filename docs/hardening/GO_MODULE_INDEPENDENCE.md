@@ -28,9 +28,12 @@ It mattered in practice:
 4. **First-party requirements are replaced.**
    - Every requirement on a `github.com/callscreen/callscreen-platform/...` module has a `replace` to a relative directory.
    - Every such `replace` points at a directory whose `go.mod` declares that module.
+   - Every such `replace` is for a module in the module graph (`go list -m all`). `go mod tidy` keeps a `replace` nothing needs, so tidy alone would not catch a stale one.
 5. **`go mod tidy -diff` with `GOWORK=off`.** The module resolves without the workspace, and its `go.mod` and `go.sum` are exactly what `go mod tidy` would write. `-diff` never writes either file. On failure, the diff or the resolution error is printed under the module's name.
 
-**No first-party path is ever fetched.** For every module, the check marks the first-party path private (`GOPRIVATE`) and turns off version-control fetches for it (`GOVCS=<path>:off`). A missing `replace` therefore fails at once with `GOVCS disallows using git...`, even with the default module proxy enabled. It can never be satisfied from the network if someone publishes something at that path. Any `GOWORK` the caller set is overridden.
+**No first-party path is ever fetched.** For every module, the check puts the first-party path first in `GOPRIVATE`, `GONOPROXY` and `GONOSUMDB`, so the module proxy and checksum database are never asked for it. It also turns off version-control fetches for it (`GOVCS=<path>:off`). It starts from those settings as `go env` reports them, so a `go env -w` setting, or a `GONOPROXY` a developer set, is kept but can't take the first-party path out.
+
+A missing `replace` therefore fails at once with `GOVCS disallows using git...`, even with the default module proxy enabled. It can never be satisfied from the network if someone publishes something at that path. Any `GOWORK` the caller set is overridden.
 
 **Exit status:**
 - `0`: every module passes;
@@ -87,10 +90,15 @@ GO_MODULE_CHECK_REQUIRE_GO=1 python3 -I -m unittest discover -s tools/ci -p 'che
 - **The fix (`3fb4415`):** tidy's correction for each, checked first:
   - each import was confirmed by grep;
   - the five modules and their dependents build and vet both in the workspace and standalone;
-  - no code or import changed, and the `replace` lines were kept.
+  - no code or import changed.
+- **Stale replaces (VA-10.3 review fix):** the review then found that tidy keeps a `replace` nothing needs, and the check gained the module-graph rule above. That rule flagged seven replaces, all removed:
+  - `platform` in `redis`, `integrations`, `outbox` and `persistence`, and `repository` in `persistence`, left over from the requirements above;
+  - `telephony` in `voiceintel` and `services/go/voice`, which VA-10.2e (`6b56dcc`) had added alongside the `providerconformance` replace. Go's pruned module graph never loads `telephony` for these modules: it is required only by `providerconformance`, which they reach two levels down. The `providerconformance` replace is still needed and stays.
+
+  Each module still builds, vets and passes `go test -short` standalone, and builds and vets in the workspace.
 - **After:** all 53 pass.
 
-Every module resolves standalone (`go list -m all`). Every first-party requirement is replaced, every module path matches its directory, and every `go.work` entry has a `go.mod`.
+Every module resolves standalone (`go list -m all`). Every first-party requirement is replaced, every first-party replace is in the module graph, every module path matches its directory, and every `go.work` entry has a `go.mod`.
 
 ### Exceptions
 
@@ -100,7 +108,7 @@ Every module resolves standalone (`go list -m all`). Every first-party requireme
 
 ### Inventory
 
-Counts are of `require` lines in each `go.mod` (direct and indirect). Every first-party requirement has a relative `replace`. Some modules also replace first-party modules they reach only through a dependency; `voice`, for example, also replaces `telephony`.
+Counts are of `require` lines in each `go.mod` (direct and indirect). Every first-party requirement has a relative `replace`. Some modules also replace a first-party module that is in their module graph only through a dependency. `voice`, for example, replaces `telephony`, which its direct requirement `providerconformance` requires.
 
 | Module (directory) | go | First-party requirements (all replaced) | External requirements | In go.work |
 |---|---|---|---|---|
@@ -160,15 +168,20 @@ Counts are of `require` lines in each `go.mod` (direct and indirect). Every firs
 
 ## 7. Tests (regression coverage)
 
-`tools/ci/check_go_modules_test.py` has 20 tests, standard library only, and makes no network calls. The tests that need Go build throwaway module trees with `GOPROXY=off` and `GOTOOLCHAIN=local`. They cover:
-- **Discovery:** nested modules are found; hidden, `testdata`, `vendor` and `node_modules` directories are skipped.
-- **Accounting:** a new module missing from `go.work`; a `go.work` entry without a `go.mod`; stale and contradictory exceptions; every exception has a reason.
-- **Environment:** the caller's `GOWORK` is overridden, and their `GOPRIVATE` and `GOVCS` are kept, ours first. Annotations cannot spill past one line.
+`tools/ci/check_go_modules_test.py` has 28 tests, standard library only, and makes no network calls. The tests that need Go build throwaway module trees with `GOPROXY=off` and `GOTOOLCHAIN=local`. They cover:
+- **Discovery:** nested modules are found; hidden, `testdata`, `vendor` and `node_modules` directories are skipped; a directory that cannot be read stops the check.
+- **Accounting:** a new module missing from `go.work`; a `go.work` entry without a `go.mod`; a `go.work` entry under a skipped directory, which gets its own message; stale and contradictory exceptions; every exception has a reason.
+- **Environment:**
+  - the caller's `GOWORK` is overridden;
+  - ours goes first in `GOPRIVATE`, `GONOPROXY`, `GONOSUMDB` and `GOVCS`, keeping the caller's settings behind it, including one from a go env file;
+  - annotations and their properties cannot spill past one line.
 - **With Go:**
   - a clean tree passes;
   - a stale requirement and a missing requirement each fail tidy;
   - **workspace-only resolution:** the test first proves the module builds in the workspace, then that the check fails it, even when the caller's `GOWORK` names the workspace;
-  - a `replace` pointing at the wrong module, and a module path that doesn't match its directory, are reported;
+  - the refusal of a workspace-only dependency is the `GOVCS` rule's, not merely `GOPROXY=off`'s;
+  - a `replace` pointing at the wrong module, a stale `replace`, a module path that doesn't match its directory, and a `go.mod` at the repository root are reported;
+  - a module in `OUTSIDE_WORKSPACE` is still tidied: it fails with drift and passes without it;
   - a malformed `go.mod` is reported against its module;
   - a module missing from `go.work`, and a `go.work` entry without a `go.mod`, are reported;
   - no `go.work` is an error, not a pass;
@@ -187,4 +200,4 @@ There was also a live mutation check, not committed. Dropping `voiceintel`'s `pr
 - **Tidy proves the module metadata, not the build.** pr-go's other jobs build, vet and test in the workspace. Only `speech-google.yml` builds a module standalone.
 - **Other build tags and platforms.** `go mod tidy` considers every build tag except `ignore` and every platform, so a dependency used by only one platform is still covered.
 - **`Taskfile.yml`'s `GO_MODULES` lists 11 of the 53 modules.** `task go:build`, `go:test`, `go:tidy` and the other Go tasks therefore cover only those 11 locally. `go:mod:check` walks the tree instead. Bringing `GO_MODULES` into line is a separate change.
-- **A module nested under a skipped directory name** (for example `testdata`) is not discovered. Go does not treat such a directory as part of the parent module either.
+- **A module under a skipped directory** (a hidden directory, `testdata`, `vendor` or `node_modules`), **or reached only through a symbolic link**, is not discovered. That is deliberate: it keeps out other worktrees under `.claude/` and test fixtures. If `go.work` lists such a module, the check fails and names the cause. If nothing lists it, it is not checked.

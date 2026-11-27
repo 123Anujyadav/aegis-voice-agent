@@ -37,7 +37,7 @@ REQUIRE_GO = os.environ.get("GO_MODULE_CHECK_REQUIRE_GO") == "1"
 def write(path: Path, text: str) -> None:
     """Write a file, creating its directories."""
     path.parent.mkdir(parents=True, exist_ok=True)
-    path.write_text(text, encoding="utf-8")
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 class DiscoverTest(unittest.TestCase):
@@ -60,6 +60,10 @@ class DiscoverTest(unittest.TestCase):
             cgm.discover(root), ["packages/go/a", "packages/go/a/nested", "services/go/b"]
         )
 
+    def test_a_directory_it_cannot_read_stops_the_check(self) -> None:
+        with self.assertRaises(cgm.CheckError):
+            cgm.discover(Path(tempfile.mkdtemp()) / "missing")
+
 
 class CoverageTest(unittest.TestCase):
     """Every module is in go.work or a listed exception, and no more."""
@@ -76,6 +80,10 @@ class CoverageTest(unittest.TestCase):
         got = cgm.coverage_problems(["a"], ["a", "gone"], {})
         self.assertEqual([r.module for r in got], ["gone"])
         self.assertIn("has no go.mod", got[0].problems[0])
+
+    def test_a_go_work_entry_under_a_skipped_directory_says_so(self) -> None:
+        got = cgm.coverage_problems(["a"], ["a", ".tools/m"], {}, lambda m: m == ".tools/m")
+        self.assertIn("cannot discover its go.mod", got[0].problems[0])
 
     def test_stale_and_contradictory_exceptions_are_reported(self) -> None:
         got = cgm.coverage_problems(["a"], ["a"], {"a": "r", "gone": "r"})
@@ -99,8 +107,25 @@ class EnvironmentTest(unittest.TestCase):
         self.assertEqual(env["GOPRIVATE"], f"{FP},corp.example")
         self.assertEqual(env["GOVCS"], f"{FP}:off,*:git")
 
+    def test_ours_go_first_in_every_fetch_setting_go_reports(self) -> None:
+        # What go env reports wins over the process environment: it includes a
+        # go env file, and GONOPROXY's default from GOPRIVATE.
+        env = cgm.standalone_env(
+            {"GONOPROXY": "stale.example"},
+            {
+                "GOPRIVATE": "corp.example",
+                "GONOPROXY": "corp.example",
+                "GONOSUMDB": "corp.example",
+                "GOVCS": "",
+            },
+        )
+        for key in ("GOPRIVATE", "GONOPROXY", "GONOSUMDB"):
+            self.assertEqual(env[key], f"{FP},corp.example", key)
+        self.assertEqual(env["GOVCS"], f"{FP}:off")
+
     def test_annotations_cannot_break_out_of_one_line(self) -> None:
         self.assertEqual(cgm.annotation("a%b\nc\rd"), "a%25b%0Ac%0Dd")
+        self.assertEqual(cgm.annotation_property("a:b,c"), "a%3Ab%2Cc")
 
 
 @unittest.skipUnless(GO or REQUIRE_GO, "needs Go 1.23 or later on PATH")
@@ -137,9 +162,13 @@ class GoCheckTest(unittest.TestCase):
         lines = "\n".join(f"\t./{u}" for u in uses)
         write(self.root / "go.work", f"go 1.21\n\nuse (\n{lines}\n)\n")
 
-    def run_check(self) -> dict[str, list[str]]:
-        _, results = cgm.check(self.root, 2, self.env, {})
-        return {r.module: r.problems for r in results if r.problems}
+    def run_check(self, outside: dict[str, str] | None = None) -> dict[str, list[str]]:
+        _, results = cgm.check(self.root, 2, self.env, outside or {})
+        got: dict[str, list[str]] = {}
+        for r in results:
+            if r.problems:
+                got.setdefault(r.module, []).extend(r.problems)
+        return got
 
     def test_a_clean_tree_passes(self) -> None:
         self.assertEqual(self.run_check(), {})
@@ -205,6 +234,8 @@ class GoCheckTest(unittest.TestCase):
         problems = "\n".join(got["packages/go/a"])
         self.assertIn("without a replace", problems)
         self.assertIn("tidy -diff failed", problems)
+        # Refused by our GOVCS rule, not merely by GOPROXY=off.
+        self.assertIn("GOVCS disallows", problems)
 
     def test_a_replace_pointing_at_the_wrong_module_is_reported(self) -> None:
         self.module("packages/go/c", "", "package c\n")
@@ -213,6 +244,49 @@ class GoCheckTest(unittest.TestCase):
         write(self.root / "packages/go/a/go.mod", text.replace("=> ../b", "=> ../c"))
         got = self.run_check()
         self.assertIn(f"which holds {FP}/packages/go/c", "\n".join(got["packages/go/a"]))
+
+    def test_a_stale_replace_is_reported(self) -> None:
+        # Tidy keeps a replace for a module nothing requires; the check does not.
+        self.module("packages/go/c", "", "package c\n")
+        self.work(["packages/go/a", "packages/go/b", "packages/go/c"])
+        path = self.root / "packages/go/b/go.mod"
+        write(path, path.read_text(encoding="utf-8") + f"\nreplace {FP}/packages/go/c => ../c\n")
+        got = self.run_check()
+        self.assertEqual(list(got), ["packages/go/b"])
+        self.assertIn("not in the module graph", got["packages/go/b"][0])
+
+    def test_a_module_outside_go_work_is_still_checked(self) -> None:
+        # The exception accounts for its absence from go.work; it is still tidied.
+        self.module(
+            "packages/go/outside",
+            "require example.com/unused v1.0.0\n",
+            "package outside\n",
+        )
+        got = self.run_check({"packages/go/outside": "a test exception"})
+        self.assertEqual(list(got), ["packages/go/outside"])
+        self.assertIn("tidy -diff failed", got["packages/go/outside"][0])
+        self.module("packages/go/outside", "", "package outside\n")
+        self.assertEqual(self.run_check({"packages/go/outside": "a test exception"}), {})
+
+    def test_a_go_mod_at_the_root_is_reported(self) -> None:
+        write(self.root / "go.mod", f"module {FP}\n\ngo 1.21\n")
+        got = self.run_check()
+        self.assertIn("repository root", "\n".join(got["."]))
+
+    def test_a_go_work_entry_under_a_hidden_directory_is_reported(self) -> None:
+        self.module(".tools/m", "", "package m\n")
+        self.work(["packages/go/a", "packages/go/b", ".tools/m"])
+        got = self.run_check()
+        self.assertEqual(list(got), [".tools/m"])
+        self.assertIn("cannot discover its go.mod", got[".tools/m"][0])
+
+    def test_a_go_env_file_setting_is_kept_behind_ours(self) -> None:
+        goenv = self.root / ".config" / "go.env"
+        write(goenv, "GONOPROXY=corp.example\n")
+        settings = cgm.fetch_settings(self.root, dict(self.env, GOENV=str(goenv)))
+        self.assertEqual(settings["GONOPROXY"], "corp.example")
+        env = cgm.standalone_env(self.env, settings)
+        self.assertEqual(env["GONOPROXY"], f"{FP},corp.example")
 
     def test_a_module_path_that_does_not_match_its_directory_is_reported(self) -> None:
         write(self.root / "packages/go/b/go.mod", f"module {FP}/packages/go/other\n\ngo 1.21\n")

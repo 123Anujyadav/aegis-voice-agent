@@ -48,5 +48,3 @@ replace github.com/callscreen/callscreen-platform/packages/go/voice => ../../../
 replace github.com/callscreen/callscreen-platform/packages/go/voiceintel => ../../../packages/go/voiceintel
 
 replace github.com/callscreen/callscreen-platform/packages/go/providerconformance => ../../../packages/go/providerconformance
-
-replace github.com/callscreen/callscreen-platform/packages/go/telephony => ../../../packages/go/telephony
