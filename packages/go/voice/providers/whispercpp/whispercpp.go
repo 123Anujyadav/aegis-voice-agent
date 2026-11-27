@@ -358,9 +358,12 @@ var _ speech.STTStream = (*stream)(nil)
 // the child immediately and never retained.
 func (s *stream) Write(f media.Frame) error {
 	s.mu.Lock()
-	closed := s.closed
+	closed := s.closed || s.sentSend
 	s.mu.Unlock()
 
+	// After CloseSend the audio has ended: a late frame (the caller still
+	// talking past the endpoint or the recognition deadline) is refused as the
+	// closed session it is (STT-P2), never written to the child's closed stdin.
 	if closed {
 		return ErrClosed
 	}

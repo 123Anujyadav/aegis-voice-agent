@@ -1,6 +1,7 @@
 package voice
 
 import (
+	"errors"
 	"strings"
 	"testing"
 	"time"
@@ -59,9 +60,7 @@ func (r *deadlineRig) open(t *testing.T) *controlStream {
 func (r *deadlineRig) reachDeadline(t *testing.T, s *controlStream) {
 	t.Helper()
 	r.clock.Advance(testUtterance - time.Millisecond)
-	if n := s.ended.Load(); n != 0 {
-		t.Fatalf("the caller's audio was ended %s early", time.Millisecond)
-	}
+	stillPending(t, r.clock, "the deadline")
 	r.clock.Advance(time.Millisecond)
 	waitFor(t, "the deadline to end the caller's audio", func() bool { return s.ended.Load() == 1 })
 	r.clock.BlockUntil(1) // the grace
@@ -72,10 +71,28 @@ func (r *deadlineRig) reachDeadline(t *testing.T, s *controlStream) {
 func (r *deadlineRig) expireGrace(t *testing.T, s *controlStream) {
 	t.Helper()
 	r.clock.Advance(testGrace - time.Millisecond)
+	stillPending(t, r.clock, "the grace")
 	if s.closed.Load() {
 		t.Fatal("the recogniser was closed before its grace ended")
 	}
 	r.clock.Advance(time.Millisecond)
+}
+
+// stillPending fails unless the clock still holds a timer: Advance fires every
+// due timer before it returns, so one that fired early is gone. (The deadline
+// and the grace are the pipeline clock's only timers, one at a time.)
+func stillPending(t *testing.T, clock *rt.FakeClock, what string) {
+	t.Helper()
+	pending := make(chan struct{})
+	go func() {
+		clock.BlockUntil(1)
+		close(pending)
+	}()
+	select {
+	case <-pending:
+	case <-time.After(5 * time.Second):
+		t.Fatalf("%s fired a millisecond early", what)
+	}
 }
 
 func (r *deadlineRig) heard() []string {
@@ -341,5 +358,68 @@ func TestDeadline_TheConfigurationIsValidated(t *testing.T) {
 		if _, err := NewPipeline(cfg); (err == nil) != c.ok {
 			t.Errorf("%s: NewPipeline error %v, want ok=%v", c.name, err, c.ok)
 		}
+	}
+}
+
+// D2 (VA-9 review M1): a final the recogniser has already sent is what the
+// caller said, even if it is slow to close its results — before the deadline
+// or within the grace. When the grace ends the turn goes on with it.
+func TestDeadline_AFinalSentBeforeASlowCloseIsStillAnswered(t *testing.T) {
+	t.Parallel()
+	for name, inGrace := range map[string]bool{"final before the deadline": false, "final within the grace": true} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			r := newDeadlineRig(t, nil)
+			s := r.open(t)
+			if !inGrace {
+				s.say("test placeholder words heard in time", true)
+			}
+			r.reachDeadline(t, s)
+			if inGrace {
+				s.say("test placeholder words heard in time", true)
+			}
+			r.expireGrace(t, s) // the recogniser never closes its results
+
+			rep := r.report(t, 1)
+			if rep.Outcome != OutcomeCompleted || !rep.RecognitionCut {
+				t.Errorf("report %+v, want a completed turn recorded as cut", rep)
+			}
+			if got := r.heard(); len(got) != 1 || got[0] != "test placeholder words heard in time" {
+				t.Errorf("the engine heard %q, want the final the recogniser sent", got)
+			}
+			if !s.closed.Load() {
+				t.Error("the recogniser was not closed at the end of its grace")
+			}
+		})
+	}
+}
+
+// D3 (VA-9 review L1): a recogniser that reports its own failure after the
+// deadline is a recognition timeout — the caller hears AP-1 — not a failed
+// turn that would leave them in silence.
+func TestDeadline_AFailureAfterTheDeadlineIsATimeout(t *testing.T) {
+	t.Parallel()
+	r := newDeadlineRig(t, nil)
+	s := r.open(t)
+	s.say("test placeholder partial", false)
+	r.reachDeadline(t, s)
+	s.failure = errors.New("test recogniser failed")
+	s.finish()
+	if rep := r.report(t, 1); rep.Outcome != OutcomeTimeout || rep.Reason != ReasonRecognitionTimeout {
+		t.Errorf("report %+v, want timeout (recognition_timeout)", rep)
+	}
+}
+
+// D3 (VA-9 review L2): a recogniser that produced only blanks produced
+// nothing, and has failed.
+func TestDeadline_BlankSegmentsAreNotWords(t *testing.T) {
+	t.Parallel()
+	r := newDeadlineRig(t, nil)
+	s := r.open(t)
+	s.say("   ", false)
+	r.reachDeadline(t, s)
+	r.expireGrace(t, s)
+	if rep := r.report(t, 1); rep.Reason != ReasonRecognitionNoResult {
+		t.Errorf("report %+v, want recognition_no_result", rep)
 	}
 }

@@ -92,7 +92,9 @@ After D5–D7, the change is one commit: `ClipText` gains a code-point bound, th
   - the transcript bound (`boundTranscript`) and the answer bound (`admit`) count code points;
   - the session's context window counts code points: each side, and the total.
   - The approved numbers are unchanged: 6 exchanges, 4,000 in all, 1,000 per side. A byte count is no longer a user-facing limit anywhere.
-- **D6, `voice.Config` as the outer ceiling.** `Config.ApplyTextCeiling(pc)` lowers a pipeline's `MaxTranscriptChars` and `MaxResponseChars` to the configuration's, and fills them if the pipeline leaves them unbounded. Text over a limit is cut, never refused. Configuration compatibility is preserved: same fields, same defaults (4,096 and 8,192), same validation (positive). Only the documented meaning changed, from "refused" to "an outer ceiling, cut".
+- **D6, `voice.Config` as the outer ceiling.** `Config.ApplyTextCeiling(pc)` lowers a pipeline's `MaxTranscriptChars` and `MaxResponseChars` to the configuration's, and fills them if the pipeline leaves them unbounded. Text over a limit is cut, never refused.
+  - **Where it applies:** nothing builds a pipeline from `voice.Config` yet, because there is no service. The session takes a `PipelineConfig` directly, with its own 1,000 per side, which is already below the 4,096 and 8,192 ceilings.
+  - The service that builds pipelines from `voice.Config` must call `ApplyTextCeiling`. That is recorded here and in `PROVIDER-CONTRACTS.md` as a wiring requirement for the service (VA-9 review M2), not as something already active. Configuration compatibility is preserved: same fields, same defaults (4,096 and 8,192), same validation (positive). Only the documented meaning changed, from "refused" to "an outer ceiling, cut".
 - **D7.** The cost is accepted; nothing was activated. No model runs, and paid inference stays unauthorised.
 - **Tests:**
   - `voice/textbound_test.go`: every earlier case restated in code points, with properties checked at every bound.

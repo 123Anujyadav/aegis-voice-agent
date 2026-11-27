@@ -1106,6 +1106,9 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 		firstAt     time.Time
 		partials    int
 		firstIsSeen bool
+		// heard is whether this turn's recogniser produced any words: a
+		// recogniser that produced nothing but blanks produced nothing (D3).
+		heard bool
 	)
 
 	// The recognition deadline (VA-9), started with the recogniser. Both its
@@ -1124,16 +1127,21 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			dl.endAudio()
 
 		case <-dl.grace():
-			// No final in the grace. The stream is closed and never read
-			// again: anything it still delivers belongs to an expired turn.
+			// The recogniser did not finish in the grace. The stream is closed
+			// and never read again: anything it still delivers belongs to an
+			// expired turn. A final it had already sent is what the caller
+			// said, and the turn goes on with it (D2); with none, the turn has
+			// timed out (D3).
 			_ = stream.Close() //nolint:errcheck // the recogniser is abandoned; a close failure has no remedy
-			p.recognitionExpired(tr, provider, firstIsSeen)
+			p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
+				final: final, haveFinal: haveFinal, heard: heard, started: started,
+			})
 			return
 
 		case seg, ok := <-stream.Results():
 			if !ok {
 				p.recognitionEnded(tr, turn, provider, stream, dl, recognised{
-					final: final, haveFinal: haveFinal, heard: firstIsSeen, started: started,
+					final: final, haveFinal: haveFinal, heard: heard, started: started,
 				})
 				return
 			}
@@ -1145,6 +1153,10 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			if foreignSegment(seg, p.cfg.Session, turn) {
 				p.m.DroppedChunks.Inc(string(StageRecognise), ReasonStaleChunk)
 				continue
+			}
+
+			if strings.TrimSpace(cleanText(seg.Text)) != "" {
+				heard = true
 			}
 
 			if !firstIsSeen {
@@ -1187,7 +1199,7 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 type recognised struct {
 	final     speech.TranscriptSegment
 	haveFinal bool
-	heard     bool // any segment of this turn's arrived
+	heard     bool // any words of this turn's arrived
 	started   time.Time
 }
 
@@ -1214,23 +1226,7 @@ func (p *Pipeline) recognitionEnded(
 	// silence.
 	r.final.Text = cleanText(r.final.Text) // untrusted: no control characters reach the engine or the model
 	if !r.haveFinal || strings.TrimSpace(r.final.Text) == "" {
-		// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
-		//
-		// Nothing at all is ambiguous: silence, or a recogniser
-		// that died. A provider that reports its failure settles
-		// it, and a dead recogniser is a fault, not a caller who
-		// said nothing.
-		if err := streamErr(stream); err != nil {
-			p.failRecognition(tr, provider, err)
-			return
-		}
-		if dl.cut {
-			// The caller was talking at the deadline and the
-			// recogniser finished without a final: not silence.
-			p.recognitionExpired(tr, provider, r.heard)
-			return
-		}
-		p.endEmpty(tr, ReasonEmptyTranscript)
+		p.noFinal(tr, provider, stream, dl, r.heard)
 		return
 	}
 	if dl.cut {
@@ -1240,6 +1236,34 @@ func (p *Pipeline) recognitionEnded(
 	p.m.STTFinal.Observe(p.clock.Since(r.started).Seconds(), string(provider))
 	p.cfg.Registry.Report(ProviderID(provider), speech.OutcomeSuccess)
 	p.runTurn(tr, turn, r.final)
+}
+
+// noFinal ends a turn whose recogniser finished without a usable final.
+func (p *Pipeline) noFinal(
+	tr *turnTrack, provider speech.ProviderID, stream speech.STTStream, dl *recognitionDeadline, heard bool,
+) {
+	err := streamErr(stream)
+	if dl.cut {
+		// The caller was talking at the deadline and the recogniser finished
+		// without a final: not silence, and — even if it reports its own
+		// failure — a recognition timeout, so the caller hears AP-1 (D3). Its
+		// error is still recorded.
+		if err != nil {
+			p.note(fmt.Errorf("%w: recognition after the deadline: %s", ErrProviderFailed, errText(err)))
+		}
+		p.recognitionExpired(tr, provider, heard)
+		return
+	}
+	// UNLESS THE RECOGNISER SAYS IT FAILED (G10).
+	//
+	// Nothing at all is ambiguous: silence, or a recogniser that died. A
+	// provider that reports its failure settles it, and a dead recogniser is a
+	// fault, not a caller who said nothing.
+	if err != nil {
+		p.failRecognition(tr, provider, err)
+		return
+	}
+	p.endEmpty(tr, ReasonEmptyTranscript)
 }
 
 // foreignSegment reports a segment stamped with another session or turn. An

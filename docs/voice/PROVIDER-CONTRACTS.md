@@ -169,7 +169,8 @@
 
 ### Known gaps, not fixed here
 
-- **Closed by VA-9:** the recognition deadline (D1–D4) and one text policy (D5–D6), with `voice.Config`'s limits an outer ceiling applied by `ApplyTextCeiling`. See `RECOGNITION-DEADLINE-DESIGN.md` §8 and `TEXT-SIZE-POLICY.md` §7.
+- **Closed by VA-9:** the recognition deadline (D1–D4) and one text policy (D5), with cuts never refusals (D6). See `RECOGNITION-DEADLINE-DESIGN.md` §8 and `TEXT-SIZE-POLICY.md` §7.
+- **Open (service wiring):** `voice.Config`'s limits are an outer ceiling only once a service builds pipelines from it and calls `Config.ApplyTextCeiling`. No such service exists yet. Today the session's own 1,000 per side is below the ceiling.
 
 ### Closed by VA-8 (deterministic tests, `voice/races_va8_test.go`)
 

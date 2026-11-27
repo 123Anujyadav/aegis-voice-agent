@@ -80,6 +80,9 @@ var (
 	// ErrExited is returned when the child is gone.
 	ErrExited = errors.New("process: exited")
 
+	// ErrStdinClosed is a write after CloseStdin: input has ended.
+	ErrStdinClosed = errors.New("process: stdin is closed")
+
 	// ErrReadinessTimeout is returned when the child did not become ready.
 	ErrReadinessTimeout = errors.New("process: readiness timeout")
 
@@ -575,6 +578,9 @@ func (p *Process) Write(b []byte) (int, error) {
 		return 0, ErrNotStarted
 	case stopped:
 		return 0, ErrExited
+	case stdin == nil:
+		// CloseStdin has run. Writing to the nil pipe would panic.
+		return 0, ErrStdinClosed
 	}
 
 	select {

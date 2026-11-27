@@ -4,6 +4,7 @@ import (
 	"errors"
 	"testing"
 
+	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 )
 
@@ -17,5 +18,15 @@ func TestErrClosedIsThePortsClosedSession(t *testing.T) {
 	}
 	if !errors.Is(ErrClosed, ErrClosed) {
 		t.Fatal("ErrClosed no longer matches itself")
+	}
+}
+
+// After CloseSend a frame is refused as the closed session (VA-9 review L4),
+// never written to the child's closed stdin.
+func TestAFrameAfterTheAudioEndedIsRefusedAsClosed(t *testing.T) {
+	t.Parallel()
+	s := &stream{sentSend: true}
+	if err := s.Write(media.Frame{}); !errors.Is(err, speech.ErrSpeechSessionClosed) {
+		t.Errorf("Write after CloseSend = %v, want the closed session", err)
 	}
 }

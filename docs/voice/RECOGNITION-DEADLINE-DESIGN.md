@@ -132,20 +132,23 @@ After confirmation, implementation is one scoped commit in `voice` (deadline, gr
 | The session's default | `voicesession` (`defaultMaxUtterance`) | **30 s** (D1), applied when the configuration leaves it zero; configurable through `Config.Pipeline.MaxUtteranceDuration` |
 | `PipelineConfig.RecognitionFinalGrace` | `voice` (`defaultRecognitionFinalGrace`) | **2 s** (D4) when zero; at most 10 s |
 
-The session needs no field of its own: the pipeline's value is the configuration, and the session supplies the 30 s default, as it already does for the text limits. Negative or out-of-range values are refused by `NewPipeline`.
+The session needs no field of its own: the pipeline's value is the configuration, and the session supplies the 30 s default, as it already does for the text limits. Negative or out-of-range values are refused by `NewPipeline`. The deadline cannot be turned off at the session level, by design (D1); the pipeline's zero, meaning off, remains for its other users.
 
 **Where it differs from §4 and §5:**
 - **When the deadline starts.** The deadline starts when the turn's recogniser is open, just after the speech onset, and before the session is seen transcribing. Anyone who observes a turn transcribing therefore knows its deadline is running. The grace likewise starts before the recogniser is told the audio has ended.
 - **One clock for both timers.** The session's silence timer now runs on the pipeline's clock (`Config.Pipeline.Clock`), like the deadline. They are separate timers and never run at once: silence counts only while the floor is the caller's and nobody is talking, and the deadline only while the caller is talking.
 - **The recogniser ending early.** A recogniser that ends its results after the deadline but without a final is a timeout, like one that never finishes. Before the deadline the same ending is silence, as before.
+- **A final the recogniser has already sent is kept.** This applies whether the final arrived before the deadline or within the grace. If the recogniser is slow to close its results, the turn still goes on with that final when the grace ends (D2; VA-9 review M1). Streaming vendors send finals mid-stream.
+- **A failure reported after the deadline** is a recognition timeout, so the caller hears AP-1, not a failed turn that would leave them in silence. The error is still recorded (VA-9 review L1).
+- **"Produced nothing"** means no words. A recogniser that sent only blank segments has failed and is charged (VA-9 review L2).
 
 **Reporting (codes and counts only; no caller words anywhere):**
 
 | Case | TurnReport | Session summary | Metric | Caller hears |
 |---|---|---|---|---|
-| Final within the grace | `completed`, `RecognitionCut: true` | `RecognitionCuts` | `voice_recognition_deadlines_total{reason="recognition_cut"}` | The answer |
-| No final, segments heard | `timeout`, stage `recognise`, `recognition_timeout` | `RecognitionTimeouts` | `{reason="recognition_timeout"}` | AP-1; **not charged** |
-| No final, nothing at all | `timeout`, stage `recognise`, `recognition_no_result` | `RecognitionTimeouts`, `RecognitionNoResults` | `{reason="recognition_no_result"}`, plus `voice_provider_failures_total` and a router failure report | AP-1 and **charged** to the fault budget; beyond it, AP-END and the end of the call |
+| A final by the end of the grace (results closed or not) | `completed`, `RecognitionCut: true` | `RecognitionCuts` | `voice_recognition_deadlines_total{reason="recognition_cut"}` | The answer |
+| No final, words heard (also when the recogniser reports a failure after the deadline) | `timeout`, stage `recognise`, `recognition_timeout` | `RecognitionTimeouts` | `{reason="recognition_timeout"}` | AP-1; **not charged** |
+| No final, no words at all | `timeout`, stage `recognise`, `recognition_no_result` | `RecognitionTimeouts`, `RecognitionNoResults` | `{reason="recognition_no_result"}`, plus `voice_provider_failures_total` and a router failure report | AP-1 and **charged** to the fault budget; beyond it, AP-END and the end of the call |
 | Hang-up or cancellation | `cancelled` | — | — | Nothing; never charged |
 
 **D2: a cut transcript, and the risk it carries.**
@@ -164,6 +167,7 @@ The session needs no field of its own: the pipeline's value is the configuration
 | 7 | `TestDeadline_AHangUpIsOnlyAHangUp`; `TestDeadlineCall_AHangUpIsNeverCharged` |
 | 9 | `TestDeadlineCall_NothingRecognisedIsAP1AndCharged`, `…_RepeatedNothingEndsTheCallOnTheBudget`, `…_ARecogniserHearingTheCallerIsNotCharged` |
 | 10 | `-race -shuffle=on`, repeated (see the VA-9 report) |
+| Review | `TestDeadline_AFinalSentBeforeASlowCloseIsStillAnswered`, `TestDeadline_AFailureAfterTheDeadlineIsATimeout`, `TestDeadline_BlankSegmentsAreNotWords`; the deadline and the grace are each shown still pending a millisecond before they fire (`stillPending`) |
 | Also | `TestDeadline_ARecogniserIgnoringCancellationIsReleased`, `TestDeadline_ATurnEndingInTimeIsNotCut`, `TestDeadline_TheConfigurationIsValidated`, `TestDeadlineCall_SilenceAndRecognitionAreSeparateTimers`, `TestDeadlineCall_TheDeadlineIsConfigurable` |
 
 **Resources.** At the end of the grace the pipeline closes the stream and stops reading it. A provider that ignores the close cannot hold the turn, the call or any pipeline goroutine. It can only leak its own goroutine, which the port's `Close` contract forbids.

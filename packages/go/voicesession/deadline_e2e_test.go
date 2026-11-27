@@ -41,15 +41,12 @@ func (c *call) transcribing(t *testing.T, i int) *sttStream {
 	return c.stt.stream(i)
 }
 
-// reachDeadline advances to the deadline — nothing a millisecond before — and
-// waits for the caller's audio to be ended, after which the grace is running.
+// reachDeadline advances to the deadline and waits for the caller's audio to
+// be ended, after which the grace is running. Its exactness, to the
+// millisecond, is proven in voice/deadline_test.go.
 func reachDeadline(t *testing.T, clock *rt.FakeClock, s *sttStream, limit time.Duration) {
 	t.Helper()
-	clock.Advance(limit - time.Millisecond)
-	if s.ended.Load() != 0 {
-		t.Fatal("the caller's audio was ended before the deadline")
-	}
-	clock.Advance(time.Millisecond)
+	clock.Advance(limit)
 	waitFor(t, "the deadline to end the caller's audio", func() bool { return s.ended.Load() == 1 })
 }
 
@@ -207,9 +204,6 @@ func TestDeadlineCall_SilenceAndRecognitionAreSeparateTimers(t *testing.T) {
 	c.callerStarts(t)
 	s := c.transcribing(t, 0)
 	clock.Advance(approvedUtterance - time.Second) // over four silence windows
-	if s.ended.Load() != 0 {
-		t.Fatal("recognition was ended early")
-	}
 	clock.Advance(time.Second)
 	waitFor(t, "the deadline to end the caller's audio", func() bool { return s.ended.Load() == 1 })
 	expireGrace(clock)

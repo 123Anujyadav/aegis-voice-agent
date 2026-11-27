@@ -83,7 +83,12 @@ type controlStream struct {
 
 	// writes counts the frames the stream accepted; ended counts CloseSend.
 	writes, ended atomic.Int64
+
+	// failure, set before finish, is what Err reports after a normal end.
+	failure error
 }
+
+func (s *controlStream) Err() error { return s.failure }
 
 // say delivers a segment stamped with this stream's own session and turn.
 func (s *controlStream) say(text string, final bool) {
