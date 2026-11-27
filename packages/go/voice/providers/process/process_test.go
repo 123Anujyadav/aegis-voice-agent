@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
@@ -140,6 +141,16 @@ func main() {
 		fmt.Println("READY")
 		time.Sleep(50 * time.Millisecond)
 		os.Exit(9)
+
+	case "lines":
+		// More lines than the reader buffers, then a clean exit: the last
+		// thing a recogniser does is print its transcript and leave.
+		fmt.Println("READY")
+		n, _ := strconv.Atoi(os.Args[2])
+		for i := 0; i < n; i++ {
+			fmt.Printf("line %d\n", i)
+		}
+		os.Exit(0)
 
 	default:
 		fmt.Fprintf(os.Stderr, "unknown mode %q\n", mode)
@@ -1100,5 +1111,76 @@ func TestProcess_ExitedImpliesStderrIsComplete(t *testing.T) {
 		}
 
 		_ = p.Stop(context.Background())
+	}
+}
+
+// EVERY LINE THE CHILD WROTE IS DELIVERED, even when it exits first (VA-10a).
+//
+// The reader used to give up on a line it could not hand over the moment the
+// child had been reaped. With the reader's buffer full (more lines than it
+// holds), or simply with the scheduler behind, the child's last lines — a
+// recogniser's transcript — were dropped. Waiting for the exit before reading
+// anything makes the old loss certain rather than occasional.
+func TestProcess_EveryLineTheChildWroteIsDeliveredAfterItExits(t *testing.T) {
+	const n = 400 // over the reader's buffer (256), and the overflow fits even a small OS pipe
+	cfg := testConfig(t, "lines")
+	cfg.Args = []string{"lines", strconv.Itoa(n)}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = p.Stop(context.Background()) })
+
+	select {
+	case <-p.Exited():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the child did not exit")
+	}
+
+	got := 0
+	deadline := time.After(10 * time.Second)
+	for {
+		select {
+		case line, ok := <-p.Lines():
+			if !ok {
+				if got != n {
+					t.Fatalf("%d of the %d lines the child wrote were delivered", got, n)
+				}
+				return
+			}
+			if want := fmt.Sprintf("line %d", got); line != want {
+				t.Fatalf("line %d is %q, want %q", got, line, want)
+			}
+			got++
+		case <-deadline:
+			t.Fatalf("Lines did not close; %d of %d delivered", got, n)
+		}
+	}
+}
+
+// A consumer that stops reading does not hold the reader: Stop releases it.
+func TestProcess_StopReleasesAReaderNobodyDrains(t *testing.T) {
+	cfg := testConfig(t, "lines")
+	cfg.Args = []string{"lines", "400"}
+	p, err := New(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Start(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	<-p.Exited()
+	stopped := make(chan struct{})
+	go func() {
+		_ = p.Stop(context.Background())
+		close(stopped)
+	}()
+	select {
+	case <-stopped:
+	case <-time.After(10 * time.Second):
+		t.Fatal("Stop did not return: the reader was left blocked on a full buffer")
 	}
 }
