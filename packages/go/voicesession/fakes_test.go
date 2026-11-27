@@ -617,6 +617,9 @@ type callOpts struct {
 	genClock    *rt.FakeClock  // the model's stall check on a fake clock, at its default gap
 	clock       *rt.FakeClock  // the pipeline's and the session's clock: the deadline and silence
 	utterance   time.Duration  // MaxUtteranceDuration; zero is the session's default (30 s)
+	callID      voice.CallID   // zero is "call-test"
+	ceiling     *voice.Config  // the service's text ceiling (D6)
+	metrics     *Metrics       // the session's measurements
 	genFaults   map[int]string // by generation call, from 0
 	system      string         // the pipeline's system instruction
 	turnTimeout time.Duration
@@ -645,6 +648,22 @@ type call struct {
 
 func newCall(t *testing.T, o callOpts) *call {
 	t.Helper()
+	cfg, c := newCallConfig(t, o)
+	s, err := New(cfg)
+	if err != nil {
+		t.Fatalf("New: %v", err)
+	}
+	c.s = s
+	return c
+}
+
+// newCallConfig builds one call's configuration and stand-ins, without the
+// session: for a test that builds or runs sessions itself (a Manager).
+func newCallConfig(t *testing.T, o callOpts) (Config, *call) {
+	t.Helper()
+	if o.callID == "" {
+		o.callID = "call-test"
+	}
 	if o.turnTimeout == 0 {
 		o.turnTimeout = 10 * time.Second
 	}
@@ -693,11 +712,11 @@ func newCall(t *testing.T, o callOpts) *call {
 		callLeg = carrier
 	}
 	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap, faults: o.genFaults, clock: o.genClock}
-	s, err := New(Config{
+	cfg := Config{
 		Leg: callLeg, Conversation: conv, Prompts: o.prompts, Silence: o.silence,
-		FaultBudget: o.faultBudget, Window: o.window,
+		FaultBudget: o.faultBudget, Window: o.window, TextCeiling: o.ceiling, Metrics: o.metrics,
 		Pipeline: voice.PipelineConfig{
-			Session: voice.SessionID("ses-test"), Call: voice.CallID("call-test"),
+			Session: voice.SessionID("ses-test"), Call: o.callID,
 			Language: langEN, Format: format, Registry: reg, Intel: intel,
 			Governor: allowAll{}, Generator: gen, Metrics: voice.NewVoiceMetrics(),
 			MaxPendingFrames: 64, MaxPendingSegments: 16, MaxPendingAudio: 64,
@@ -705,12 +724,9 @@ func newCall(t *testing.T, o callOpts) *call {
 			Actor: governance.ActorID("voice-agent"), MaxOutputTokens: 256, System: o.system,
 			Clock: pipelineClock(o.clock), MaxUtteranceDuration: o.utterance,
 		},
-	})
-	if err != nil {
-		t.Fatalf("New: %v", err)
 	}
-	return &call{
-		s: s, leg: leg, carrier: carrier, intel: intel, stt: stt, tts: tts, gen: gen, conv: conv,
+	return cfg, &call{
+		leg: leg, carrier: carrier, intel: intel, stt: stt, tts: tts, gen: gen, conv: conv,
 		ran: make(chan struct{}),
 	}
 }

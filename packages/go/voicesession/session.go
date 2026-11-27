@@ -33,7 +33,11 @@ const (
 	// (owner decision D1, VA-9). The recogniser then has the pipeline's
 	// grace, 2 s by default (D4), to finalise.
 	defaultMaxUtterance = 30 * time.Second
-	defaultMailboxSize  = 256
+	// The recogniser's grace to finalise after the deadline (D4). The same
+	// value as the pipeline's own default, applied here so the session's
+	// effective configuration states it (VA-10).
+	defaultRecognitionGrace = 2 * time.Second
+	defaultMailboxSize      = 256
 
 	// The drain limit bounds how long the session waits for the pipeline to
 	// finish after the call ends.
@@ -105,6 +109,31 @@ type Config struct {
 
 	// MailboxSize bounds the session's single event queue.
 	MailboxSize int
+
+	// TextCeiling, when set, is the service's voice.Config: its
+	// MaxTranscriptChars and MaxResponseChars cap the pipeline's limits AFTER
+	// the session's own defaults (1,000 per side) are applied, so the ceiling
+	// only ever lowers them (owner decision D6, VA-10). Both must be positive.
+	TextCeiling *voice.Config
+
+	// Metrics, when set, receives the session's own measurements: calls
+	// started and ended by reason, silence reprompts, and turns charged to the
+	// fault budget by kind (VA-10c). Codes and counts only.
+	Metrics *Metrics
+}
+
+// Effective is a session's configuration after every default is applied:
+// what the call actually runs with. Codes and numbers only, so a service may
+// log it at startup.
+type Effective struct {
+	MaxUtterance       time.Duration
+	RecognitionGrace   time.Duration
+	TurnTimeout        time.Duration
+	Silence            SilencePolicy
+	Window             WindowLimits
+	MaxTranscriptChars int // Unicode code points
+	MaxResponseChars   int // Unicode code points
+	FaultBudget        int
 }
 
 // End reasons: codes only.
@@ -195,10 +224,12 @@ type Session struct {
 	window   *window
 	silence  clockSlot
 	clock    rt.Clock // the pipeline's: the silence timer and the recognition deadline share it
-	silences int
-	charged  int // turns that failed the caller, against FaultBudget
-	closure  timerSlot
-	summary  Summary
+
+	effective Effective // set once in New, read-only after
+	silences  int
+	charged   int // turns that failed the caller, against FaultBudget
+	closure   timerSlot
+	summary   Summary
 }
 
 // openTurn is an engine-planned turn not yet closed: the engine is speaking.
@@ -235,6 +266,10 @@ type clockSlot struct {
 	stop  chan struct{}
 }
 
+// Effective returns the configuration the session runs with, every default
+// applied. Safe to call at any time; it never changes after New.
+func (s *Session) Effective() Effective { return s.effective }
+
 // pipelineDefaults is the pipeline configuration with the session's defaults
 // applied where the configuration leaves a value zero.
 func pipelineDefaults(cfg Config) voice.PipelineConfig {
@@ -254,6 +289,13 @@ func pipelineDefaults(cfg Config) voice.PipelineConfig {
 	if pc.GenerateRetries == 0 {
 		pc.GenerateRetries = defaultGenerateRetries
 	}
+	if pc.RecognitionFinalGrace == 0 {
+		pc.RecognitionFinalGrace = defaultRecognitionGrace
+	}
+	// The service's ceiling comes last, so it can only lower a limit (D6).
+	if cfg.TextCeiling != nil {
+		pc = cfg.TextCeiling.ApplyTextCeiling(pc)
+	}
 	return pc
 }
 
@@ -267,6 +309,9 @@ func New(cfg Config) (*Session, error) {
 	}
 	if p := cfg.Pipeline; p.Planner != nil || p.Observer != nil || p.Output != nil || p.FSM != nil || p.History != nil {
 		return nil, errors.New("voicesession: the session supplies Planner, Observer, Output, FSM and History")
+	}
+	if c := cfg.TextCeiling; c != nil && (c.MaxTranscriptChars <= 0 || c.MaxResponseChars <= 0) {
+		return nil, errors.New("voicesession: the text ceiling's MaxTranscriptChars and MaxResponseChars must be positive")
 	}
 	applyDefaults(&cfg)
 
@@ -296,6 +341,12 @@ func New(cfg Config) (*Session, error) {
 	s.fsm = fsm
 
 	pc := pipelineDefaults(cfg)
+	s.effective = Effective{
+		MaxUtterance: pc.MaxUtteranceDuration, RecognitionGrace: pc.RecognitionFinalGrace,
+		TurnTimeout: pc.TurnTimeout, Silence: cfg.Silence, Window: cfg.Window,
+		MaxTranscriptChars: pc.MaxTranscriptChars, MaxResponseChars: pc.MaxResponseChars,
+		FaultBudget: cfg.FaultBudget,
+	}
 	pc.Planner = s
 	pc.Observer = s
 	pc.Output = cfg.Leg.Output()
@@ -368,6 +419,7 @@ func (s *Session) Run(ctx context.Context) (Summary, error) {
 	runCtx, cancel := context.WithCancel(ctx)
 	defer cancel()
 	s.runCtx = runCtx
+	s.cfg.Metrics.started()
 
 	go s.watchLeg(runCtx)
 

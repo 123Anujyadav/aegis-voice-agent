@@ -25,15 +25,13 @@ require (
 	github.com/callscreen/callscreen-platform/packages/go/conversation v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/governance v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/media v0.0.0
+	github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/runtime v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/speech v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/voice v0.0.0
 )
 
-require (
-	github.com/callscreen/callscreen-platform/packages/go/audiobridge v0.0.0 // indirect
-	github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0 // indirect
-)
+require github.com/callscreen/callscreen-platform/packages/go/audiobridge v0.0.0 // indirect
 
 replace github.com/callscreen/callscreen-platform/packages/go/audiobridge => ../audiobridge
 

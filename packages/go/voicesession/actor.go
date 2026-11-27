@@ -297,6 +297,7 @@ func (s *Session) endedUnderTurn(r voice.TurnReport) bool {
 // caller, so it counts against the budget.
 func (s *Session) timedOut() {
 	s.summary.Timeouts++
+	s.cfg.Metrics.charged(FaultTimeout)
 	s.closeTurn(false)
 	if s.phase == phaseConversing {
 		s.chargeFault()
@@ -309,6 +310,7 @@ func (s *Session) unplannedFailure(stage voice.PipelineStage) {
 		// The caller was heard but the plan never came (a plan timeout): it
 		// failed the caller, so it counts against the budget.
 		s.summary.LostTurns++
+		s.cfg.Metrics.charged(FaultLostTurn)
 		s.chargeFault()
 		return
 	}
@@ -347,6 +349,7 @@ func (s *Session) recognitionTimedOut(reason string) {
 	s.summary.RecognitionTimeouts++
 	if reason == voice.ReasonRecognitionNoResult {
 		s.summary.RecognitionNoResults++
+		s.cfg.Metrics.charged(FaultRecognitionNoResult)
 		s.chargeFault()
 		return
 	}
@@ -410,6 +413,7 @@ func (s *Session) recoverTurn() {
 	s.disarmClosure()
 	s.answer.Reset()
 	s.summary.Faults++
+	s.cfg.Metrics.charged(FaultTurn)
 	_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventFault, Reason: "provider"}) //nolint:errcheck // Recover below decides what follows
 	_ = s.conv.Recover()                                                                        //nolint:errcheck // its outcome is the engine's state, read next
 	if s.conv.State().IsTerminal() {
@@ -549,6 +553,7 @@ func (s *Session) onSilence(seq uint64) {
 		return
 	}
 	if p, ok := s.cfg.Prompts.Prompt(PromptSilence, s.silences); ok && s.speak(p, PromptSilence, true) {
+		s.cfg.Metrics.reprompted()
 		return
 	}
 	s.armSilence()
@@ -645,6 +650,7 @@ func (s *Session) finish(reason string) {
 	}
 	if s.summary.EndReason == "" {
 		s.summary.EndReason = reason
+		s.cfg.Metrics.ended(reason)
 	}
 	s.phase = phaseEnding
 	s.disarmSilence()
