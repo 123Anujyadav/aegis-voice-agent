@@ -100,7 +100,10 @@ GO_MODULE_CHECK_REQUIRE_GO=1 python3 -I -m unittest discover -s tools/ci -p 'che
 - **Clear failures:** if a module is neither in `go.work` nor a listed exception, or a `go.work` entry has no `go.mod`, the task fails before running anything and names the cause. It never falls back to a partial list.
 - **Order:** modules run in path order, so `packages/go` comes before `services/go` and a shared library fails before the services that would repeat its failure. Within each directory the order is alphabetical; the old list's hand-made dependency order is not kept.
 - **Stops at the first failure,** as before, and names the module: `FAIL <module>: <command> exited <n>`.
+- **Finds the program as a shell would:** once, before running anything. On Windows that includes a `.cmd` or `.bat` shim, which an npm-installed tool uses. A program that isn't found fails before any module runs.
+- **The command comes last,** after `--each`, verbatim, so it may contain `--`. `--build` and `--jobs` belong to the check and are refused alongside `--list` or `--each`.
 - **The workspace, except for the exception.** Modules in `go.work` run in the workspace, as before. A module kept out of it (`speechproviders/google`) runs with `GOWORK=off`, because the workspace would refuse it.
+- **`task go:vuln`** now runs the installed `govulncheck`, the one its precondition checks for. It used to `go run golang.org/x/vuln/cmd/govulncheck`, which failed in every module, because none requires `x/vuln` and `GOFLAGS` is `-mod=readonly`. It was already broken before VA-10.4, and the review of VA-10.4 found it. `govulncheck` isn't installed here, so the task has not been run locally; pr-go's `vulnerabilities` job is unchanged.
 - **`task go:build`** now sends its output to the null device (`NUL` on Windows, `/dev/null` elsewhere), for the reason in §2 step 6. On Linux and macOS nothing in `.gitignore` covers a `server` binary, so the old behaviour could leave an untracked binary in each service.
 
 ```sh
@@ -211,7 +214,7 @@ Counts are of `require` lines in each `go.mod` (direct and indirect). Every firs
 
 ## 7. Tests (regression coverage)
 
-`tools/ci/check_go_modules_test.py` has 38 tests, standard library only, and makes no network calls. The tests that need Go build throwaway module trees with `GOPROXY=off` and `GOTOOLCHAIN=local`. They cover:
+`tools/ci/check_go_modules_test.py` has 41 tests, standard library only, and makes no network calls. The tests that need Go build throwaway module trees with `GOPROXY=off` and `GOTOOLCHAIN=local`. They cover:
 - **Discovery:** nested modules are found; hidden, `testdata`, `vendor` and `node_modules` directories are skipped; a directory that cannot be read stops the check.
 - **Accounting:** a new module missing from `go.work`; a `go.work` entry without a `go.mod`; a `go.work` entry under a skipped directory, which gets its own message; stale and contradictory exceptions; every exception has a reason.
 - **Environment:**
@@ -242,14 +245,16 @@ Counts are of `require` lines in each `go.mod` (direct and indirect). Every firs
   - an unaccounted module makes `--list` exit 2 with no list and its name on stderr;
   - `--each` runs in the workspace except for the exception, which gets `GOWORK=off`;
   - it stops at the first failure and names the module;
-  - a missing program is reported against the module.
+  - a missing program is reported before anything runs;
+  - a program is found as a shell would find it (a `.cmd` shim on Windows);
+  - a command containing `--` is taken verbatim, and check options are refused with `--list` and `--each`.
 
 `tools/ci/check_go_ci_config_test.py` (VA-10.4) has 11 tests of how the repository uses the check. It reads files as text and uses ci-gate's own trigger parser, because the ci-gate job has no YAML library.
 - **Taskfile:**
-  - no hand-kept module list and no Go task loops over a variable;
+  - no hand-kept module list, one per line or inline, and no Go task loops over a variable;
   - every Go task goes through `--each`, `go:build` writes to the null device, `go:modules` lists and `go:mod:check` builds;
   - the list is every module, has more than 11, and includes the exception;
-  - `task go:modules` prints the same list. This needs Task, so it runs where Task is installed, not in CI.
+  - `task go:modules` prints the same list. This needs go-task (Taskwarrior, also called `task`, is told apart), so it runs where go-task is installed, not in CI.
 - **pr-go's job:**
   - every step is present, nothing can skip or soften it (`if:`, `continue-on-error`, `needs:`, `|| true`), and each `run` is one command, so its exit status is the step's;
   - the cache covers every `go.sum` and the timeout is at least 30 minutes;

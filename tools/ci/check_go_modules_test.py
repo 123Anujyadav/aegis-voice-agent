@@ -247,7 +247,7 @@ class GoCheckTest(unittest.TestCase):
         self.assertIn("GOVCS disallows", problems)
         # Nor does it build standalone.
         built = "\n".join(self.run_check(build=True)["packages/go/a"])
-        self.assertIn("GOWORK=off go build ./... failed", built)
+        self.assertIn("GOWORK=off go build -mod=readonly -o", built)
 
     def test_a_replace_pointing_at_the_wrong_module_is_reported(self) -> None:
         self.module("packages/go/c", "", "package c\n")
@@ -356,9 +356,12 @@ class GoCheckTest(unittest.TestCase):
         got = self.run_check(build=True)
         # b, and a, which imports it; a's failure points at b's file.
         self.assertEqual(sorted(got), ["packages/go/a", "packages/go/b"])
-        self.assertIn("GOWORK=off go build ./... failed", got["packages/go/b"][0])
+        self.assertIn("GOWORK=off go build -mod=readonly -o", got["packages/go/b"][0])
         self.assertIn("undefined", got["packages/go/b"][0])
-        self.assertIn("vet ./... not run: the build failed", got["packages/go/b"][1])
+        self.assertIn(
+            "GOWORK=off go vet -mod=readonly ./... not run: the build failed",
+            got["packages/go/b"][1],
+        )
         self.assertIn("broken.go", got["packages/go/a"][0])
 
     def test_a_vet_failure_names_its_module(self) -> None:
@@ -371,7 +374,7 @@ class GoCheckTest(unittest.TestCase):
         got = self.run_check(build=True)
         self.assertEqual(list(got), ["packages/go/b"])
         self.assertEqual(len(got["packages/go/b"]), 1)
-        self.assertIn("GOWORK=off go vet ./... failed", got["packages/go/b"][0])
+        self.assertIn("GOWORK=off go vet -mod=readonly ./... failed", got["packages/go/b"][0])
         self.assertIn("b_test.go", got["packages/go/b"][0])
 
     def test_the_command_line_fails_on_a_vet_failure(self) -> None:
@@ -381,7 +384,9 @@ class GoCheckTest(unittest.TestCase):
         )
         out = self.cli("--build")
         self.assertEqual(out.returncode, 1, out.stdout + out.stderr)
-        self.assertIn("FAIL packages/go/a: GOWORK=off go vet ./... failed", out.stdout)
+        self.assertIn(
+            "FAIL packages/go/a: GOWORK=off go vet -mod=readonly ./... failed", out.stdout
+        )
 
     # -- the module list and running a command in every module ---------------
 
@@ -450,13 +455,43 @@ class GoCheckTest(unittest.TestCase):
         self.assertTrue((self.root / "packages/go/a/ran").exists())
         self.assertFalse((self.root / "packages/go/c/ran").exists())
 
-    def test_each_reports_a_missing_program(self) -> None:
-        err = io.StringIO()
-        status = cgm.run_each(
-            self.root, ["no-such-program-va104"], self.env, {}, out=io.StringIO(), err=err
-        )
+    def test_each_reports_a_missing_program_before_running_anything(self) -> None:
+        out, err = io.StringIO(), io.StringIO()
+        status = cgm.run_each(self.root, ["no-such-program-va104"], self.env, {}, out=out, err=err)
         self.assertEqual(status, 127)
-        self.assertIn("FAIL packages/go/a: no-such-program-va104 is not on PATH", err.getvalue())
+        self.assertIn("no-such-program-va104 is not on PATH; nothing was run", err.getvalue())
+        self.assertEqual(out.getvalue(), "")
+
+    def test_each_finds_a_program_as_a_shell_would(self) -> None:
+        # On Windows a .cmd shim (npm installs tools so), which subprocess
+        # alone does not find; elsewhere an executable script.
+        tools = self.root / ".tools"
+        if os.name == "nt":
+            write(tools / "va104tool.cmd", "@echo va104 %*> va104.seen\r\n@exit /b 0\r\n")
+        else:
+            write(tools / "va104tool", '#!/bin/sh\necho va104 "$@" > va104.seen\n')
+            (tools / "va104tool").chmod(0o755)
+        env = dict(self.env, PATH=str(tools) + os.pathsep + self.env.get("PATH", ""))
+        status = cgm.run_each(self.root, ["va104tool", "x"], env, {}, out=io.StringIO())
+        self.assertEqual(status, 0)
+        seen = (self.root / "packages/go/b/va104.seen").read_text(encoding="utf-8")
+        self.assertIn("va104 x", seen)
+
+    def test_each_takes_a_command_containing_a_double_dash(self) -> None:
+        args, each = cgm.parse_args([".", "--each", "go", "help", "--", "-x", "--build"])
+        self.assertEqual(each, ["go", "help", "--", "-x", "--build"])
+        self.assertFalse(args.build)
+
+    def test_check_options_are_refused_with_list_or_each(self) -> None:
+        for argv in (
+            ["--list", "--build"],
+            ["--jobs", "2", "--list"],
+            ["--build", "--each", "go", "env"],
+            ["--list", "--each", "go", "env"],
+        ):
+            with self.subTest(argv=argv), self.assertRaises(SystemExit) as e:
+                cgm.parse_args(argv)
+            self.assertEqual(e.exception.code, 2)
 
 
 if __name__ == "__main__":

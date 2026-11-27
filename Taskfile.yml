@@ -228,9 +228,11 @@ tasks:
     preconditions:
       - sh: govulncheck -version
         msg: "govulncheck missing. Install: go install golang.org/x/vuln/cmd/govulncheck@latest"
+    # The installed govulncheck (the precondition above), in every module. It
+    # was `go run golang.org/x/vuln/cmd/govulncheck`, which fails in every
+    # module: none requires x/vuln, and GOFLAGS is -mod=readonly.
     cmds:
-      - task: go:foreach
-        vars: { GOCMD: 'run golang.org/x/vuln/cmd/govulncheck ./...' }
+      - '{{.GO_EACH}} govulncheck ./...'
 
   go:foreach:
     desc: 'Internal: run `go {{.GOCMD}}` inside every module directory'

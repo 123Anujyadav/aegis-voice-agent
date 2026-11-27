@@ -58,6 +58,7 @@ import json
 import os
 from pathlib import Path
 import re
+import shutil
 import subprocess
 import sys
 from typing import TextIO
@@ -260,14 +261,14 @@ def build_problems(where: Path, env: dict[str, str]) -> list[str]:
     The build's output goes to the null device: where ./... is a single main
     package, go build would otherwise write its binary into the module.
     """
-    for verb in ("build", "vet"):
-        output = ["-o", os.devnull] if verb == "build" else []
-        out = go([verb, "-mod=readonly", *output, "./..."], where, env)
+    vet = ["vet", "-mod=readonly", "./..."]
+    for args in (["build", "-mod=readonly", "-o", os.devnull, "./..."], vet):
+        out = go(args, where, env)
         if out.returncode != 0:
             detail = "\n".join(s for s in (out.stdout.strip(), out.stderr.strip()) if s)
-            problem = f"GOWORK=off go {verb} ./... failed:\n{detail}"
-            if verb == "build":
-                return [problem, "GOWORK=off go vet ./... not run: the build failed"]
+            problem = f"GOWORK=off go {' '.join(args)} failed:\n{detail}"
+            if args[0] == "build":
+                return [problem, f"GOWORK=off go {' '.join(vet)} not run: the build failed"]
             return [problem]
     return []
 
@@ -374,20 +375,24 @@ def run_each(  # noqa: PLR0913 - each argument is an independent knob
         return 2
     exceptions = OUTSIDE_WORKSPACE if outside is None else outside
     modules = accounted_modules(root, base_env, exceptions)
+    # Resolved once, as a shell would: on Windows that applies PATHEXT, so a
+    # .cmd or .bat tool (an npm shim, say) is found, which a bare name given to
+    # subprocess is not.
+    program = shutil.which(command[0], path=base_env.get("PATH"))
+    if program is None:
+        err.write(f"check_go_modules: {command[0]} is not on PATH; nothing was run\n")
+        return 127
+    shown = " ".join(command)
     for m in modules:
         env = dict(base_env, GOWORK="off") if m in exceptions else dict(base_env)
         mode = " (outside go.work: GOWORK=off)" if m in exceptions else ""
         out.write(f"== {m}{mode}\n")
         out.flush()
-        try:
-            done = subprocess.run(command, cwd=root / m, env=env, check=False)  # noqa: S603 - the caller's own command
-        except FileNotFoundError:
-            err.write(f"FAIL {m}: {command[0]} is not on PATH\n")
-            return 127
+        done = subprocess.run([program, *command[1:]], cwd=root / m, env=env, check=False)  # noqa: S603 - the caller's own command
         if done.returncode != 0:
-            err.write(f"FAIL {m}: {' '.join(command)} exited {done.returncode}\n")
+            err.write(f"FAIL {m}: {shown} exited {done.returncode}\n")
             return done.returncode
-    out.write(f"{' '.join(command)}: passed in all {len(modules)} modules\n")
+    out.write(f"{shown}: passed in all {len(modules)} modules\n")
     return 0
 
 
@@ -401,27 +406,45 @@ def annotation_property(text: str) -> str:
     return annotation(text).replace(":", "%3A").replace(",", "%2C")
 
 
-def main(argv: list[str] | None = None) -> int:
-    """Check every module; print each failure with the module it belongs to."""
-    parser = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+def parse_args(argv: list[str]) -> tuple[argparse.Namespace, list[str] | None]:
+    """The options, and the --each command (everything after it, verbatim) or None.
+
+    argparse cannot take a command that itself contains "--", so the command
+    is split off by hand before the options are parsed.
+    """
+    each = None
+    if "--each" in argv:
+        i = argv.index("--each")
+        argv, each = argv[:i], argv[i + 1 :]
+    parser = argparse.ArgumentParser(
+        description=__doc__.split("\n\n")[0],
+        epilog="--each COMMAND...: run COMMAND in every module; it must come last.",
+    )
     parser.add_argument("root", nargs="?", default=".", type=Path)
     parser.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1))
     parser.add_argument(
         "--build", action="store_true", help="also go build and go vet every module standalone"
     )
-    mode = parser.add_mutually_exclusive_group()
-    mode.add_argument("--list", action="store_true", help="print every module, one per line")
-    mode.add_argument(
-        "--each", nargs=argparse.REMAINDER, metavar="COMMAND", help="run COMMAND in every module"
-    )
+    parser.add_argument("--list", action="store_true", help="print every module, one per line")
     args = parser.parse_args(argv)
+    if args.list and each is not None:
+        parser.error("--list and --each are alternatives")
+    jobs_given = any(a == "--jobs" or a.startswith("--jobs=") for a in argv)
+    if (args.list or each is not None) and (args.build or jobs_given):
+        parser.error("--build and --jobs apply to the check, not to --list or --each")
+    return args, each
+
+
+def main(argv: list[str] | None = None) -> int:
+    """Check every module; print each failure with the module it belongs to."""
+    args, each = parse_args(list(sys.argv[1:] if argv is None else argv))
     root = args.root.resolve()
     try:
         if args.list:
             sys.stdout.write("".join(f"{m}\n" for m in accounted_modules(root, dict(os.environ))))
             return 0
-        if args.each is not None:
-            return run_each(root, args.each, dict(os.environ))
+        if each is not None:
+            return run_each(root, each, dict(os.environ))
         modules, results = check(root, args.jobs, dict(os.environ), build=args.build)
     except CheckError as e:
         sys.stderr.write(f"check_go_modules: {e}\n")

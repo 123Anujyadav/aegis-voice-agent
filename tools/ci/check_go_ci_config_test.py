@@ -38,6 +38,28 @@ def go_usable() -> bool:
 GO = go_usable()
 
 
+def go_task() -> str | None:
+    """The path of go-task, if that is what `task` on PATH is (not Taskwarrior)."""
+    task = shutil.which("task")
+    if task is None:
+        return None
+    try:
+        out = subprocess.run(  # noqa: S603 - the task on PATH, fixed arguments
+            [task, "--help"],
+            capture_output=True,
+            stdin=subprocess.DEVNULL,
+            text=True,
+            timeout=30,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return None
+    return task if "Usage: task [flags...] [task...]" in out.stdout + out.stderr else None
+
+
+GO_TASK = go_task()
+
+
 def block(text: str, header: str) -> str:
     """The lines of a YAML mapping entry: its header and everything indented below it."""
     lines = text.splitlines()
@@ -55,9 +77,13 @@ class TaskfileTest(unittest.TestCase):
     """Every Go task runs in every module, from the one module list."""
 
     def test_there_is_no_hand_kept_module_list(self) -> None:
-        # A module path on a line of its own is how the old GO_MODULES list
-        # (11 of 53) was written.
-        listed = re.findall(r"(?m)^\s+(?:packages|services)/go/\S+\s*$", TASKFILE)
+        # The old GO_MODULES list (11 of 53) put a module path on each line.
+        # Neither that form nor an inline [ ... ] list of modules may return.
+        # A command that names a path (contracts:drift's git diff) is not a list.
+        code = [ln for ln in TASKFILE.splitlines() if not ln.lstrip().startswith("#")]
+        one_per_line = re.compile(r"\s*(?:-\s*)?['\"]?(?:packages|services)/go/[\w./-]+['\"]?,?\s*")
+        inline = re.compile(r"\[[^\]]*(?:packages|services)/go/\w")
+        listed = [ln for ln in code if one_per_line.fullmatch(ln) or inline.search(ln)]
         self.assertEqual(listed, [])
         self.assertNotRegex(TASKFILE, r"(?m)^\s+GO_MODULES:")
 
@@ -68,8 +94,10 @@ class TaskfileTest(unittest.TestCase):
         )
         self.assertIn("'{{.GO_EACH}} go {{.GOCMD}}'", block(TASKFILE, "  go:foreach:"))
         self.assertIn("'{{.GO_EACH}} golangci-lint run ./...'", block(TASKFILE, "  go:lint:"))
-        for task in ("go:build", "go:test", "go:test:short", "go:vet", "go:tidy", "go:vuln"):
+        for task in ("go:build", "go:test", "go:test:short", "go:vet", "go:tidy"):
             self.assertIn("task: go:foreach", block(TASKFILE, f"  {task}:"), task)
+        # The installed govulncheck: no go.mod requires x/vuln, so `go run` of it fails.
+        self.assertIn("'{{.GO_EACH}} govulncheck ./...'", block(TASKFILE, "  go:vuln:"))
         self.assertIn("--list", block(TASKFILE, "  go:modules:"))
         # No binary is written into a module directory.
         self.assertIn("build -o {{if eq OS", block(TASKFILE, "  go:build:"))
@@ -86,11 +114,12 @@ class TaskfileTest(unittest.TestCase):
         for exception in cgm.OUTSIDE_WORKSPACE:
             self.assertIn(exception, modules)
 
-    @unittest.skipUnless(shutil.which("task"), "Task is not installed (it is not in CI)")
+    @unittest.skipUnless(GO_TASK, "Task (go-task) is not installed (it is not in CI)")
     def test_task_go_modules_prints_the_same_list(self) -> None:
-        out = subprocess.run(  # noqa: S603 - the task on PATH, fixed arguments
-            [shutil.which("task"), "-d", str(ROOT), "go:modules"],
+        out = subprocess.run(  # noqa: S603 - go-task on PATH, fixed arguments
+            [GO_TASK, "-d", str(ROOT), "go:modules"],
             capture_output=True,
+            stdin=subprocess.DEVNULL,
             text=True,
             check=True,
         )
@@ -146,14 +175,16 @@ class PrGoWorkflowTest(unittest.TestCase):
 
     def test_expressions_name_only_known_contexts(self) -> None:
         contexts = {"env", "matrix", "needs", "steps", "strategy", "github", "runner", "job"}
+        contexts |= {"secrets", "inputs", "vars"}
         functions = {"fromJSON", "toJSON", "hashFiles", "format", "contains", "join"}
         status = {"success", "failure", "cancelled", "always"}
         known = contexts | functions | status
         exprs = re.findall(r"\$\{\{(.*?)\}\}", PR_GO)
         self.assertEqual(PR_GO.count("${{"), len(exprs), "an expression is not closed")
         for e in exprs:
-            first = re.match(r"\s*!?\s*([A-Za-z]+)", e)[1]
-            self.assertIn(first, known, e)
+            first = re.match(r"\s*!?\s*([A-Za-z]+)", e)
+            self.assertIsNotNone(first, f"expression without a context or function: {e}")
+            self.assertIn(first[1], known, e)
 
     def test_ci_gate_starts_pr_go_for_the_check_its_tests_and_any_go_mod(self) -> None:
         for changed in (

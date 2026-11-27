@@ -179,8 +179,8 @@ boundaries.** Not a hard failure.
 - `docs/adr/` — why things are the way they are
 - `docs/runbooks/` — one per alert, one per service
 - `task --list` — every available command
-- `task go:modules` — every Go module; every `task go:*` command runs in all of
-  them
+- `task go:modules` — every Go module; each `task go:*` command that runs per
+  module (build, test, vet, lint, tidy, vuln) runs in all of them
 - `task go:mod:check` — what CI's "Go modules resolve standalone" job runs:
   every module tidy, building and vetting on its own `go.mod`, with the workspace
   off (`docs/hardening/GO_MODULE_INDEPENDENCE.md`)
