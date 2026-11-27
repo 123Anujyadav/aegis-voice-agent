@@ -152,12 +152,18 @@ type heard struct {
 	text string
 	conf float64
 	err  error // reported through the stream's Err, as the whisper adapters do
+
+	// The recognition deadline's cases (VA-9):
+	partial string // said as a partial before anything else
+	hang    bool   // then nothing more, whatever happens, until the stream is closed
+	onEnd   bool   // the final only once the caller's audio is ended (CloseSend)
 }
 
 type fakeSTT struct {
 	mu      sync.Mutex
 	script  []heard
 	opened  int
+	streams []*sttStream
 	openErr error // the recogniser is down: every OpenSTT fails
 }
 
@@ -182,9 +188,25 @@ func (f *fakeSTT) OpenSTT(_ context.Context, cfg speech.STTConfig) (speech.STTSt
 	}
 	f.opened++
 	f.mu.Unlock()
-	s := &sttStream{h: h, cfg: cfg, results: make(chan speech.TranscriptSegment, 1), heard: make(chan struct{})}
+	s := &sttStream{
+		h: h, cfg: cfg, results: make(chan speech.TranscriptSegment, 1),
+		heard: make(chan struct{}), endCh: make(chan struct{}),
+	}
+	f.mu.Lock()
+	f.streams = append(f.streams, s)
+	f.mu.Unlock()
 	go s.emit()
 	return s, nil
+}
+
+// stream returns the i-th recogniser stream opened (from 0), or nil.
+func (f *fakeSTT) stream(i int) *sttStream {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if i < len(f.streams) {
+		return f.streams[i]
+	}
+	return nil
 }
 
 func (f *fakeSTT) openedCount() int {
@@ -202,6 +224,10 @@ type sttStream struct {
 	doneOnce sync.Once
 	closed   chan struct{}
 	mu       sync.Mutex
+
+	endCh   chan struct{} // closed by the first CloseSend
+	endOnce sync.Once
+	ended   atomic.Int32 // CloseSend calls
 }
 
 func (s *sttStream) emit() {
@@ -217,12 +243,32 @@ func (s *sttStream) emit() {
 	case <-closed:
 		return
 	}
+	if s.h.partial != "" {
+		select {
+		case s.results <- speech.TranscriptSegment{
+			Session: s.cfg.Session, Turn: s.cfg.Turn, Segment: "seg-0", Text: s.h.partial, Confidence: 0.5,
+		}:
+		case <-closed:
+			return
+		}
+	}
+	if s.h.hang {
+		<-closed
+		return
+	}
+	if s.h.onEnd {
+		select {
+		case <-s.endCh:
+		case <-closed:
+			return
+		}
+	}
 	if s.h.text == "" {
 		return
 	}
 	select {
 	case s.results <- speech.TranscriptSegment{
-		Session: s.cfg.Session, Turn: s.cfg.Turn, Segment: "seg-1",
+		Session: s.cfg.Session, Turn: s.cfg.Turn, Segment: "seg-1", Sequence: 1,
 		Text: s.h.text, Confidence: s.h.conf, IsFinal: true,
 	}:
 	case <-closed:
@@ -234,7 +280,12 @@ func (s *sttStream) Write(media.Frame) error {
 	return nil
 }
 func (s *sttStream) Results() <-chan speech.TranscriptSegment { return s.results }
-func (s *sttStream) CloseSend() error                         { return nil }
+func (s *sttStream) CloseSend() error {
+	s.ended.Add(1)
+	s.endOnce.Do(func() { close(s.endCh) })
+	return nil
+}
+
 func (s *sttStream) Close() error {
 	s.mu.Lock()
 	if s.closed == nil {
@@ -564,6 +615,8 @@ type callOpts struct {
 	tokens      []string
 	tokenGap    time.Duration
 	genClock    *rt.FakeClock  // the model's stall check on a fake clock, at its default gap
+	clock       *rt.FakeClock  // the pipeline's and the session's clock: the deadline and silence
+	utterance   time.Duration  // MaxUtteranceDuration; zero is the session's default (30 s)
 	genFaults   map[int]string // by generation call, from 0
 	system      string         // the pipeline's system instruction
 	turnTimeout time.Duration
@@ -650,6 +703,7 @@ func newCall(t *testing.T, o callOpts) *call {
 			MaxPendingFrames: 64, MaxPendingSegments: 16, MaxPendingAudio: 64,
 			TurnTimeout: o.turnTimeout, Tier: rt.TierFast,
 			Actor: governance.ActorID("voice-agent"), MaxOutputTokens: 256, System: o.system,
+			Clock: pipelineClock(o.clock), MaxUtteranceDuration: o.utterance,
 		},
 	})
 	if err != nil {
@@ -659,6 +713,15 @@ func newCall(t *testing.T, o callOpts) *call {
 		s: s, leg: leg, carrier: carrier, intel: intel, stt: stt, tts: tts, gen: gen, conv: conv,
 		ran: make(chan struct{}),
 	}
+}
+
+// pipelineClock is the test's fake clock as an rt.Clock, or nil for the
+// system clock (a nil *FakeClock must not become a non-nil interface).
+func pipelineClock(c *rt.FakeClock) rt.Clock {
+	if c == nil {
+		return nil
+	}
+	return c
 }
 
 // run starts the actor; the call ends at the test's end if nothing ended it.

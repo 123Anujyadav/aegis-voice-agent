@@ -984,7 +984,13 @@ func (p *Pipeline) beginTurn() error {
 	p.sttOpen = stream
 	p.mu.Unlock()
 
+	// The deadline starts with the recogniser, before the session is seen
+	// transcribing: whoever observes the turn transcribing knows its deadline
+	// is running (VA-9).
+	dl := newRecognitionDeadline(p, stream)
+
 	if err := p.cfg.FSM.To(p.ctx, StateTranscribing, ReasonOK); err != nil {
+		dl.stop()
 		_ = stream.Close() //nolint:errcheck // the refused transition is the error reported; this stream never carried audio
 		p.mu.Lock()
 		if p.sttOpen == stream {
@@ -997,7 +1003,7 @@ func (p *Pipeline) beginTurn() error {
 	p.m.TurnsStarted.Inc()
 
 	p.wg.Add(1)
-	go p.recognize(turn, provider.ID(), stream)
+	go p.recognize(turn, provider.ID(), stream, dl)
 	return nil
 }
 
@@ -1083,7 +1089,7 @@ func (p *Pipeline) closeRecognition() {
 // is early — it drives live captions and lets the layer above see that
 // recognition is working — and a partial delivered alongside the final is a
 // partial that did nothing.
-func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream speech.STTStream) {
+func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream speech.STTStream, dl *recognitionDeadline) {
 	defer p.wg.Done()
 
 	// Every turn that opened reports exactly once (G10). Deferred after
@@ -1100,9 +1106,8 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 		firstIsSeen bool
 	)
 
-	// The recognition deadline (VA-9). Both timers run on the pipeline clock
-	// and are stopped on every exit.
-	dl := newRecognitionDeadline(p, stream)
+	// The recognition deadline (VA-9), started with the recogniser. Both its
+	// timers run on the pipeline clock and are stopped on every exit.
 	defer dl.stop()
 
 	for {

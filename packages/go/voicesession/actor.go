@@ -247,9 +247,7 @@ func (s *Session) refuse(req *planRequest, err error) {
 // ---- turn reports (R3, R7; G7, G8, G10) -------------------------------------
 
 func (s *Session) onTurn(r voice.TurnReport) {
-	if r.TranscriptCut {
-		s.summary.TranscriptCuts++
-	}
+	s.countCuts(r)
 	if r.Outcome == voice.OutcomeCancelled {
 		return
 	}
@@ -263,11 +261,7 @@ func (s *Session) onTurn(r voice.TurnReport) {
 	}
 	o := s.open
 	if o == nil || r.Turn != o.turn {
-		// Not the open turn: a recognition that never reached the engine,
-		// or a late report for a turn a barge-in already closed (G9).
-		if r.Outcome == voice.OutcomeFailed && !r.Planned {
-			s.unplannedFailure(r.Stage)
-		}
+		s.onUnplannedTurn(r)
 		return
 	}
 
@@ -319,6 +313,44 @@ func (s *Session) unplannedFailure(stage voice.PipelineStage) {
 		return
 	}
 	s.summary.RecognitionFaults++
+}
+
+// countCuts counts a report's cuts: the caller's words cut to their size, or
+// the caller cut off by the recognition deadline. Codes only.
+func (s *Session) countCuts(r voice.TurnReport) {
+	if r.TranscriptCut {
+		s.summary.TranscriptCuts++
+	}
+	if r.RecognitionCut {
+		s.summary.RecognitionCuts++
+	}
+}
+
+// onUnplannedTurn handles a report for a turn that is not the open one: a
+// recognition that never reached the engine, or a late report for a turn a
+// barge-in already closed (G9).
+func (s *Session) onUnplannedTurn(r voice.TurnReport) {
+	switch {
+	case r.Outcome == voice.OutcomeFailed && !r.Planned:
+		s.unplannedFailure(r.Stage)
+	case r.Outcome == voice.OutcomeTimeout && !r.Planned && r.Stage == voice.StageRecognise:
+		s.recognitionTimedOut(r.Reason)
+	}
+}
+
+// recognitionTimedOut is D3: the recognition deadline ended a turn with no
+// final. The caller hears AP-1. A recogniser that produced nothing at all has
+// failed, and that is charged to the fault budget (so repeated failures end
+// the call); one that was hearing the caller is not. A hang-up never reaches
+// here: it is reported as a cancellation.
+func (s *Session) recognitionTimedOut(reason string) {
+	s.summary.RecognitionTimeouts++
+	if reason == voice.ReasonRecognitionNoResult {
+		s.summary.RecognitionNoResults++
+		s.chargeFault()
+		return
+	}
+	s.apologise()
 }
 
 // onCompleted closes a completed planned turn: an answer (kept as context only
@@ -481,14 +513,26 @@ func (s *Session) armSilence() {
 	s.disarmSilence()
 	s.silence.seq++
 	seq := s.silence.seq
-	s.silence.timer = time.AfterFunc(s.cfg.Silence.Window, func() { s.send(evSilence{seq: seq}) })
+	// On the session's clock, as the recognition deadline is: two separate
+	// timers, never running at once — silence only while the floor is the
+	// caller's and nobody is talking, the deadline only while they are (VA-9).
+	timer, stop := s.clock.NewTimer(s.cfg.Silence.Window), make(chan struct{})
+	s.silence.timer, s.silence.stop = timer, stop
+	go func() {
+		select {
+		case <-timer.C():
+			s.send(evSilence{seq: seq})
+		case <-stop:
+		}
+	}()
 }
 
 func (s *Session) disarmSilence() {
 	s.silence.seq++
 	if s.silence.timer != nil {
 		s.silence.timer.Stop()
-		s.silence.timer = nil
+		close(s.silence.stop)
+		s.silence.timer, s.silence.stop = nil, nil
 	}
 }
 
@@ -498,7 +542,7 @@ func (s *Session) onSilence(seq uint64) {
 	if seq != s.silence.seq || !s.silent() {
 		return
 	}
-	s.silence.timer = nil
+	s.silence.timer, s.silence.stop = nil, nil // fired: its goroutine has returned
 	s.silences++
 	if s.silences > s.cfg.Silence.Reprompts {
 		s.endForInactivity()

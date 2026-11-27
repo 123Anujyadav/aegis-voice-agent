@@ -77,13 +77,15 @@ func (d *recognitionDeadline) endAudio() {
 		p.sttOpen = nil
 	}
 	p.mu.Unlock()
-	_ = d.stream.CloseSend() //nolint:errcheck // an end-of-audio signal; the outcome is read from the results
 
+	// The grace starts before the recogniser is told: whoever sees the end of
+	// audio knows the grace is running.
 	grace := p.cfg.RecognitionFinalGrace
 	if grace == 0 {
 		grace = defaultRecognitionFinalGrace
 	}
 	d.graceTimer = p.clock.NewTimer(grace)
+	_ = d.stream.CloseSend() //nolint:errcheck // an end-of-audio signal; the outcome is read from the results
 }
 
 func (d *recognitionDeadline) stop() {

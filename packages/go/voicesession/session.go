@@ -29,7 +29,11 @@ const (
 
 	// One retry for a model that fails to start (PROVIDER-CONTRACTS.md §2).
 	defaultGenerateRetries = 1
-	defaultMailboxSize     = 256
+	// The longest a caller's turn may last before recognition is cut
+	// (owner decision D1, VA-9). The recogniser then has the pipeline's
+	// grace, 2 s by default (D4), to finalise.
+	defaultMaxUtterance = 30 * time.Second
+	defaultMailboxSize  = 256
 
 	// The drain limit bounds how long the session waits for the pipeline to
 	// finish after the call ends.
@@ -129,7 +133,16 @@ type Summary struct {
 	RecognitionFaults int // failed turns before planning
 	LostTurns         int // utterances whose plan never came (plan timeout)
 	TranscriptCuts    int // utterances cut to MaxCharsPerSide before the engine and the model saw them
-	Prompts           int // speeches the session started itself
+	// RecognitionCuts are turns the recognition deadline cut while the caller
+	// was talking; each went on with what was heard, as complete (D2).
+	RecognitionCuts int
+	// RecognitionTimeouts are turns the deadline ended with no final; the
+	// caller heard AP-1 (D3). RecognitionNoResults are those in which the
+	// recogniser produced nothing at all: its failure, charged to the fault
+	// budget.
+	RecognitionTimeouts  int
+	RecognitionNoResults int
+	Prompts              int // speeches the session started itself
 	// Spoken is the ID of every speech the session started, in order: codes
 	// (for example "SIL-1.v1"), never words.
 	Spoken          []string
@@ -180,7 +193,8 @@ type Session struct {
 	prompt   *promptRun
 	answer   strings.Builder
 	window   *window
-	silence  timerSlot
+	silence  clockSlot
+	clock    rt.Clock // the pipeline's: the silence timer and the recognition deadline share it
 	silences int
 	charged  int // turns that failed the caller, against FaultBudget
 	closure  timerSlot
@@ -213,6 +227,36 @@ type timerSlot struct {
 	timer *time.Timer
 }
 
+// clockSlot is a timer on the session's clock, which tests control. Closing
+// stop releases the goroutine that waits on it.
+type clockSlot struct {
+	seq   uint64
+	timer rt.Timer
+	stop  chan struct{}
+}
+
+// pipelineDefaults is the pipeline configuration with the session's defaults
+// applied where the configuration leaves a value zero.
+func pipelineDefaults(cfg Config) voice.PipelineConfig {
+	pc := cfg.Pipeline
+	// A caller's turn is bounded (D1).
+	if pc.MaxUtteranceDuration == 0 {
+		pc.MaxUtteranceDuration = defaultMaxUtterance
+	}
+	// Untrusted text is bounded like the context window's sides, and a model
+	// that fails to start gets one retry (PROVIDER-CONTRACTS.md).
+	if pc.MaxTranscriptChars == 0 {
+		pc.MaxTranscriptChars = cfg.Window.MaxCharsPerSide
+	}
+	if pc.MaxResponseChars == 0 {
+		pc.MaxResponseChars = cfg.Window.MaxCharsPerSide
+	}
+	if pc.GenerateRetries == 0 {
+		pc.GenerateRetries = defaultGenerateRetries
+	}
+	return pc
+}
+
 // New builds a session and its pipeline. Nothing runs until Run.
 func New(cfg Config) (*Session, error) {
 	if cfg.Leg == nil || cfg.Conversation == nil {
@@ -233,6 +277,10 @@ func New(cfg Config) (*Session, error) {
 		overflow: make(chan struct{}, 1),
 		done:     make(chan struct{}),
 		window:   newWindow(cfg.Window),
+		clock:    cfg.Pipeline.Clock,
+	}
+	if s.clock == nil {
+		s.clock = rt.SystemClock{}
 	}
 
 	fsm, err := voice.NewSessionFSM(voice.FSMConfig{
@@ -247,19 +295,7 @@ func New(cfg Config) (*Session, error) {
 	}
 	s.fsm = fsm
 
-	pc := cfg.Pipeline
-	// Untrusted text is bounded like the context window's sides, and a model
-	// that fails to start gets one retry (PROVIDER-CONTRACTS.md), unless the
-	// configuration says otherwise.
-	if pc.MaxTranscriptChars == 0 {
-		pc.MaxTranscriptChars = cfg.Window.MaxCharsPerSide
-	}
-	if pc.MaxResponseChars == 0 {
-		pc.MaxResponseChars = cfg.Window.MaxCharsPerSide
-	}
-	if pc.GenerateRetries == 0 {
-		pc.GenerateRetries = defaultGenerateRetries
-	}
+	pc := pipelineDefaults(cfg)
 	pc.Planner = s
 	pc.Observer = s
 	pc.Output = cfg.Leg.Output()
