@@ -234,6 +234,22 @@ func (s *lyingSTTStream) CloseSend() error                         { return nil 
 func (s *lyingSTTStream) Close() error                             { s.closed = true; return nil }
 func (s *lyingSTTStream) Err() error                               { return errors.New("a failure after a normal end") } // the defect
 
+// misstampingSTT delivers its results stamped with a turn of its own: a
+// provider reusing one connection across turns, as a late result arrives.
+type misstampingSTT struct{ lyingSTT }
+
+func (misstampingSTT) OpenSTT(_ context.Context, cfg speech.STTConfig) (speech.STTStream, error) {
+	ch := make(chan speech.TranscriptSegment, 1)
+	ch <- speech.TranscriptSegment{Session: cfg.Session, Turn: speech.NewTurnID(), Segment: "s1", Confidence: 0.5, IsFinal: true}
+	close(ch)
+	return &lyingSTTStream{results: ch}, nil
+}
+
+func TestTheSTTChecksCatchAMisstampingRecogniser(t *testing.T) {
+	sub := STTSubject{New: func(*testing.T) speech.STTProvider { return misstampingSTT{} }, Config: sttConfig, Bound: 50 * time.Millisecond}
+	failing(t, STTIntegrationChecks(t, sub), "every segment carries the stream's session and turn")
+}
+
 func TestTheSTTChecksCatchALyingRecogniser(t *testing.T) {
 	sub := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{} }, Config: sttConfig, Bound: 50 * time.Millisecond}
 	failing(t, STTChecks(t, sub), "every segment is valid")

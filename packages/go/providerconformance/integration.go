@@ -47,7 +47,38 @@ func STTIntegrationChecks(t *testing.T, s STTSubject) []Check {
 			"err is nil after a normal end",
 			"If the stream has an Err() error method, it returns nil after a normal end (STT-P3).", c.errNilAfterEnd,
 		},
+		{
+			"every segment carries the stream's session and turn",
+			"Every segment is stamped with the Session and Turn of the STTConfig its stream was opened with (STT-P5).",
+			c.segmentsStamped,
+		},
 	}
+}
+
+func (c sttSuite) segmentsStamped() (err error) {
+	cfg := c.s.Config()
+	st, err := c.s.New(c.t).OpenSTT(context.Background(), cfg)
+	if err != nil {
+		return fmt.Errorf("OpenSTT with a valid config: %w", err)
+	}
+	defer func() { err = closeReporting(st, err) }()
+	if werr := c.write(st); werr != nil {
+		return werr
+	}
+	if cerr := st.CloseSend(); cerr != nil {
+		return fmt.Errorf("CloseSend: %w", cerr)
+	}
+	segs, err := collect(st.Results(), c.bound)
+	if err != nil {
+		return err
+	}
+	for i := range segs {
+		if segs[i].Session != cfg.Session || segs[i].Turn != cfg.Turn {
+			return fmt.Errorf("segment %d is stamped %s/%s, the stream was opened for %s/%s",
+				i, segs[i].Session, segs[i].Turn, cfg.Session, cfg.Turn)
+		}
+	}
+	return nil
 }
 
 func (c sttSuite) cancelledContext() error {

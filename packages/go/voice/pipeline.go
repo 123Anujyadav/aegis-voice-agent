@@ -929,12 +929,14 @@ func (p *Pipeline) beginTurn() error {
 	})
 	if err != nil {
 		// A recogniser that could not open because the session had already
-		// ended (STT-P1: a cancelled context) did not fail, and its health
-		// must not pay for the hang-up — as for the voice (VA-7 review).
-		if p.ctx.Err() == nil {
-			p.m.ProviderFailures.Inc(string(provider.ID()), string(KindSTT), ReasonStartFailed)
-			p.cfg.Registry.Report(ProviderID(provider.ID()), speech.OutcomeFailure)
+		// ended (STT-P1: a cancelled context) did not fail: its health must
+		// not pay for the hang-up, and the call did not fail either — it
+		// ended. A lost race, as for a refused transition (VA-8).
+		if p.sessionEnding() {
+			return fmt.Errorf("%w: the session ended while recognition opened", errTurnRaceLost)
 		}
+		p.m.ProviderFailures.Inc(string(provider.ID()), string(KindSTT), ReasonStartFailed)
+		p.cfg.Registry.Report(ProviderID(provider.ID()), speech.OutcomeFailure)
 		return fmt.Errorf("%w: opening recognition: %s", ErrProviderUnavailable, errText(err))
 	}
 
@@ -1098,6 +1100,15 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 				return
 			}
 
+			// A segment for another session or turn is not this caller's
+			// words: a provider that reuses one connection can deliver a
+			// timed-out turn's late result on the next turn's stream (STT-P5,
+			// VA-8). Dropped, never forwarded, never the final.
+			if foreignSegment(seg, p.cfg.Session, turn) {
+				p.m.DroppedChunks.Inc(string(StageRecognise), ReasonStaleChunk)
+				continue
+			}
+
 			if !firstIsSeen {
 				firstIsSeen = true
 				firstAt = p.clock.Now()
@@ -1132,6 +1143,14 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 			}
 		}
 	}
+}
+
+// foreignSegment reports a segment stamped with another session or turn. An
+// unstamped segment (which STT-1 already forbids) cannot be attributed and is
+// let through.
+func foreignSegment(seg speech.TranscriptSegment, session SessionID, turn TurnID) bool {
+	return (seg.Session != "" && seg.Session != speech.SessionID(session)) ||
+		(seg.Turn != "" && seg.Turn != speech.TurnID(turn))
 }
 
 // emptyTurn is endEmpty for a turn with no report, as a test drives it.
