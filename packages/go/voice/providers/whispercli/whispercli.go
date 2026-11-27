@@ -435,11 +435,19 @@ func (s *stream) CloseSend() error {
 		return fmt.Errorf("whispercli: %w", err)
 	}
 
+	// A Close that ran while the child was starting found no process to
+	// stop. The child is stopped here instead: since VA-10a the stdout reader
+	// no longer gives up when the child exits, so an orphan would leak it.
 	s.mu.Lock()
+	if s.closed {
+		s.mu.Unlock()
+		_ = proc.Stop(context.Background()) //nolint:errcheck // the stream is already closed; the child is only being released
+		return ErrClosed
+	}
 	s.proc = proc
+	s.wg.Add(1) // under the lock, so a Close that follows waits for the pump
 	s.mu.Unlock()
 
-	s.wg.Add(1)
 	go s.pump(proc)
 
 	return nil

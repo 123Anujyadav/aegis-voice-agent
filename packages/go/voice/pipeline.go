@@ -1121,6 +1121,7 @@ func (p *Pipeline) recognize(turn TurnID, provider speech.ProviderID, stream spe
 		select {
 		case <-p.ctx.Done():
 			_ = stream.Close() //nolint:errcheck // the session is ending; a close failure has no remedy
+			p.m.RecognitionSeconds.Observe(p.clock.Since(started).Seconds(), ReasonCancelled)
 			return
 
 		case <-dl.deadline():
@@ -1274,9 +1275,11 @@ func (p *Pipeline) noFinal(
 		if err != nil {
 			p.note(fmt.Errorf("%w: recognition after the deadline: %s", ErrProviderFailed, errText(err)))
 		}
-		if reason := p.recognitionExpired(tr, provider, r.heard); reason != "" {
-			p.m.RecognitionSeconds.Observe(took, reason)
+		reason := p.recognitionExpired(tr, provider, r.heard)
+		if reason == "" {
+			reason = ReasonCancelled // the call ended in the grace
 		}
+		p.m.RecognitionSeconds.Observe(took, reason)
 		return
 	}
 	// UNLESS THE RECOGNISER SAYS IT FAILED (G10).

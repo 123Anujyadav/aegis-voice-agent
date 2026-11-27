@@ -80,12 +80,17 @@ func (m *Manager) Start(cfg Config, onEnd func(Summary)) (*Session, error) {
 
 	s, err := New(cfg)
 	if err != nil {
-		m.release(call)
+		m.free(call)
+		m.wg.Done()
 		return nil, err
 	}
 	go func() {
+		// Done last: Shutdown returns only after every onEnd has run, so a
+		// host's logging or export is never torn down under it (VA-10 review
+		// M2). The slot is freed first, so the call id may start again.
+		defer m.wg.Done()
 		summary, _ := s.Run(m.ctx) //nolint:errcheck // Run errs only on a second Run, which this never does
-		m.release(call)
+		m.free(call)
 		if onEnd != nil {
 			onEnd(summary)
 		}
@@ -98,11 +103,11 @@ func hasCall(live map[voice.CallID]struct{}, call voice.CallID) bool {
 	return ok
 }
 
-func (m *Manager) release(call voice.CallID) {
+// free releases a call's slot.
+func (m *Manager) free(call voice.CallID) {
 	m.mu.Lock()
 	delete(m.live, call)
 	m.mu.Unlock()
-	m.wg.Done()
 }
 
 // Active returns how many calls are live.

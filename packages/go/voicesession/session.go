@@ -129,6 +129,8 @@ type Effective struct {
 	MaxUtterance       time.Duration
 	RecognitionGrace   time.Duration
 	TurnTimeout        time.Duration
+	PlanTimeout        time.Duration
+	ClosureTimeout     time.Duration
 	Silence            SilencePolicy
 	Window             WindowLimits
 	MaxTranscriptChars int // Unicode code points
@@ -343,7 +345,8 @@ func New(cfg Config) (*Session, error) {
 	pc := pipelineDefaults(cfg)
 	s.effective = Effective{
 		MaxUtterance: pc.MaxUtteranceDuration, RecognitionGrace: pc.RecognitionFinalGrace,
-		TurnTimeout: pc.TurnTimeout, Silence: cfg.Silence, Window: cfg.Window,
+		TurnTimeout: pc.TurnTimeout, PlanTimeout: cfg.PlanTimeout, ClosureTimeout: cfg.ClosureTimeout,
+		Silence: cfg.Silence, Window: cfg.Window,
 		MaxTranscriptChars: pc.MaxTranscriptChars, MaxResponseChars: pc.MaxResponseChars,
 		FaultBudget: cfg.FaultBudget,
 	}

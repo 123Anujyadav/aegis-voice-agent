@@ -30,6 +30,7 @@ func TestEffective_TheApprovedDefaults(t *testing.T) {
 	e := s.Effective()
 	want := Effective{
 		MaxUtterance: 30 * time.Second, RecognitionGrace: 2 * time.Second, TurnTimeout: cfg.Pipeline.TurnTimeout,
+		PlanTimeout: 2 * time.Second, ClosureTimeout: cfg.Pipeline.TurnTimeout + 2*time.Second,
 		Silence: SilencePolicy{Window: 6 * time.Second, Reprompts: 2},
 		Window:  WindowLimits{MaxExchanges: 6, MaxChars: 4000, MaxCharsPerSide: 1000},
 		// Code points (D5), the window's per-side limit.
@@ -259,6 +260,13 @@ func TestManager_ShutdownDrainsThenCancels(t *testing.T) {
 		if n := m.Active(); n != 0 {
 			t.Errorf("%d sessions still live after Shutdown returned", n)
 		}
+		// onEnd has run before Shutdown returned (VA-10 review M2).
+		done.mu.Lock()
+		got := len(done.sums)
+		done.mu.Unlock()
+		if got != 1 {
+			t.Fatalf("Shutdown returned with %d of 1 summaries delivered", got)
+		}
 		if sum := done.wait(t); sum.EndReason != EndCancelled {
 			t.Errorf("the call ended %q, want cancelled", sum.EndReason)
 		}
@@ -318,4 +326,58 @@ func TestMetrics_EveryLabelIsADeclaredCode(t *testing.T) {
 	if n := len(endReasons()) + len(faultKinds()); n > 20 {
 		t.Errorf("%d label values; keep the vocabulary small", n)
 	}
+}
+
+// Every call's end is counted once, however it ends (VA-10 review H1): ends
+// through the fault budget and inactivity set their reason before the call is
+// finished, and were missed.
+func TestMetrics_EveryEndIsCounted(t *testing.T) {
+	t.Parallel()
+
+	t.Run("fault budget", func(t *testing.T) {
+		t.Parallel()
+		clock := rt.NewFakeClock(time.Time{})
+		sm := NewMetrics(nil)
+		c := e2eCall(t, callOpts{clock: clock, metrics: sm, faultBudget: 1, stt: []heard{{hang: true}, {hang: true}}})
+		for i := range 2 {
+			c.callerStarts(t)
+			s := c.transcribing(t, i)
+			reachDeadline(t, clock, s, approvedUtterance)
+			expireGrace(clock)
+			if i == 0 {
+				waitFor(t, "the apology", func() bool { return c.tts.openedCount() >= 3 })
+				c.settled(t)
+			}
+		}
+		if sum := c.ended(t); sum.EndReason != EndFaultBudget {
+			t.Fatalf("the call ended %q", sum.EndReason)
+		}
+		if n := sm.CallsEnded.Value(EndFaultBudget); n != 1 {
+			t.Errorf("fault_budget counted %d times, want 1", n)
+		}
+		if n := sm.CallsEnded.Total(); n != 1 {
+			t.Errorf("%d ends counted for one call", n)
+		}
+		// The metric is exactly the budget's charges (review M1).
+		if n := sm.ChargedFaults.Value(FaultRecognitionNoResult); n != 2 {
+			t.Errorf("recognition_no_result charged %d times, want 2", n)
+		}
+		afterTheCall(t, c)
+	})
+
+	t.Run("inactivity", func(t *testing.T) {
+		t.Parallel()
+		clock := rt.NewFakeClock(time.Time{})
+		sm := NewMetrics(nil)
+		c := e2eCall(t, callOpts{clock: clock, metrics: sm, silence: SilencePolicy{Window: 6 * time.Second, Reprompts: 0}})
+		clock.BlockUntil(1) // silence, after OPEN-1
+		clock.Advance(6 * time.Second)
+		if sum := c.ended(t); sum.EndReason != EndInactivity {
+			t.Fatalf("the call ended %q", sum.EndReason)
+		}
+		if n := sm.CallsEnded.Value(EndInactivity); n != 1 || sm.CallsEnded.Total() != 1 {
+			t.Errorf("inactivity counted %d times (%d in all), want once", n, sm.CallsEnded.Total())
+		}
+		afterTheCall(t, c)
+	})
 }

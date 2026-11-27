@@ -297,10 +297,9 @@ func (s *Session) endedUnderTurn(r voice.TurnReport) bool {
 // caller, so it counts against the budget.
 func (s *Session) timedOut() {
 	s.summary.Timeouts++
-	s.cfg.Metrics.charged(FaultTimeout)
 	s.closeTurn(false)
 	if s.phase == phaseConversing {
-		s.chargeFault()
+		s.chargeFault(FaultTimeout)
 	}
 }
 
@@ -310,8 +309,7 @@ func (s *Session) unplannedFailure(stage voice.PipelineStage) {
 		// The caller was heard but the plan never came (a plan timeout): it
 		// failed the caller, so it counts against the budget.
 		s.summary.LostTurns++
-		s.cfg.Metrics.charged(FaultLostTurn)
-		s.chargeFault()
+		s.chargeFault(FaultLostTurn)
 		return
 	}
 	s.summary.RecognitionFaults++
@@ -349,8 +347,7 @@ func (s *Session) recognitionTimedOut(reason string) {
 	s.summary.RecognitionTimeouts++
 	if reason == voice.ReasonRecognitionNoResult {
 		s.summary.RecognitionNoResults++
-		s.cfg.Metrics.charged(FaultRecognitionNoResult)
-		s.chargeFault()
+		s.chargeFault(FaultRecognitionNoResult)
 		return
 	}
 	s.apologise()
@@ -413,14 +410,13 @@ func (s *Session) recoverTurn() {
 	s.disarmClosure()
 	s.answer.Reset()
 	s.summary.Faults++
-	s.cfg.Metrics.charged(FaultTurn)
 	_, _ = s.conv.Handle(conversation.Event{Kind: conversation.EventFault, Reason: "provider"}) //nolint:errcheck // Recover below decides what follows
 	_ = s.conv.Recover()                                                                        //nolint:errcheck // its outcome is the engine's state, read next
 	if s.conv.State().IsTerminal() {
 		s.beginEnding(EndEscalated, "")
 		return
 	}
-	if s.chargeFault() {
+	if s.chargeFault(FaultTurn) {
 		return
 	}
 	s.snapshot()
@@ -431,8 +427,12 @@ func (s *Session) recoverTurn() {
 // chargeFault counts a turn that failed the caller against the fault budget.
 // Within it, the caller hears the apology; beyond it, the call ends with the
 // fault-end prompt. It reports whether the call is ending.
-func (s *Session) chargeFault() bool {
+//
+// The kind is counted here, so the metric is exactly the budget's charges
+// (VA-10 review M1).
+func (s *Session) chargeFault(kind string) bool {
 	s.charged++
+	s.cfg.Metrics.charged(kind)
 	if s.charged > s.cfg.FaultBudget {
 		s.beginEnding(EndFaultBudget, PromptFaultEnd)
 		return true
@@ -650,8 +650,11 @@ func (s *Session) finish(reason string) {
 	}
 	if s.summary.EndReason == "" {
 		s.summary.EndReason = reason
-		s.cfg.Metrics.ended(reason)
 	}
+	// Counted here, once (finish's body runs once): a call that ended through
+	// beginEnding (fault budget, inactivity, the engine's end, escalation,
+	// transfer) has its reason set already (VA-10 review H1).
+	s.cfg.Metrics.ended(s.summary.EndReason)
 	s.phase = phaseEnding
 	s.disarmSilence()
 	s.disarmClosure()

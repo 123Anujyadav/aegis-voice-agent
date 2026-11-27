@@ -32,7 +32,8 @@ var allowedLabelNames = map[string]bool{
 	"from":     true,
 	"to":       true,
 	"stage":    true,
-	// "tier" is runtime.ModelTier's String: four fixed values (VA-10c).
+	// "tier" is runtime.ModelTier's String: five fixed values, of which a
+	// pipeline accepts only fast, balanced and deep (VA-10c).
 	"tier": true,
 }
 

@@ -104,8 +104,10 @@ func (c *interruptController) Interrupt(ctx context.Context, reason string) erro
 	p := c.p
 
 	// The barge-in's stop latency (VA-10c): from the detection reaching this
-	// layer to the generation invalidated, the model aborted, the voice closed
-	// and the floor the caller's. Measured, against ADR-0004's 20 ms budget.
+	// layer to the generation invalidated, the model's and the voice's aborts
+	// requested (abortActiveTurn does not wait for them) and the floor the
+	// caller's. Stale audio is blocked from here by the generation. Measured,
+	// against ADR-0004's 20 ms budget.
 	started := p.clock.Now()
 	if err := c.take(ctx, reason); err != nil {
 		return err

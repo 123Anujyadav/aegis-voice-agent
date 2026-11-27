@@ -11,7 +11,7 @@
 |---|---|
 | `services/go/session-orchestrator` | The Phase 2 skeleton: configuration (`CS_SESSION_ORCHESTRATOR_*` through `platform.LoadConfig`), logging, health and the lifecycle. **No runners.** Its module is on Go 1.23 and depends only on `platform` |
 | `packages/go/voice`, `voicesession` | Go 1.25. The pipeline (recognition, generation, synthesis through provider ports, the recognition deadline), and the call actor (`Session`) |
-| `platform.Service` | Runs registered `Runner`s (`Name`, `Run(ctx)`, `Shutdown(ctx)`). On SIGTERM: readiness fails → drain delay → runner contexts cancelled → `Shutdown` in reverse registration order, bounded by `ShutdownTimeout` (25 s default). It can mount `/metrics` (`SetMetricsHandler`) |
+| `platform.Service` | Runs registered `Runner`s (`Name`, `Run(ctx)`, `Shutdown(ctx)`). On SIGTERM, as the code behaves: runner contexts are cancelled **at once** (they are children of the signal context, `platform/server.go:137-140`) → readiness fails → drain delay → `Shutdown` in reverse registration order, bounded by `ShutdownTimeout` (25 s default). The step order in the platform's own comment (readiness before the runners' contexts) is stale. It can mount `/metrics` (`SetMetricsHandler`) |
 | `voicesession.Manager` (**new, VA-10**) | One live session per call id, a bound on live sessions, the slot freed only when the session has fully ended, and an orderly shutdown |
 | `Config.TextCeiling`, `Session.Effective`, `Config.Metrics` (**new**) | The service's `voice.Config` as an outer text ceiling; the configuration a call actually runs with; the session's measurements |
 
@@ -85,13 +85,14 @@ The caller's words live only in the session's memory (the context window) and di
 
 ## 5. Service shutdown with live calls
 
-1. SIGTERM → readiness fails (no new calls are routed here) → the platform's drain delay.
-2. The `callhost` context is cancelled: `Run` stops admitting calls.
+1. SIGTERM: the `callhost` context is cancelled **at once**, so `Run` stops admitting calls; a call routed here during the drain is refused (its leg released). Readiness then fails, and the platform waits out its drain delay.
+2. Live calls are untouched by that cancellation: they run on the `Manager`'s own context.
 3. `Shutdown(ctx)` → `Manager.Shutdown(ctx)`:
    - no new sessions;
    - live calls continue until `ctx`'s deadline, ending on their own;
    - then each is cancelled (`finish(cancelled)`);
-   - every `Run` is joined before it returns (`TestManager_ShutdownDrainsThenCancels`).
+   - every `Run` and every summary callback is joined before it returns (`TestManager_ShutdownDrainsThenCancels`).
+   - Past the deadline it still waits for the cancelled sessions to drain (bounded at 30 s by `endingDrainLimit`), which can exceed the 25 s budget; the platform then exits regardless.
 
 **An owner decision this exposes (ties to O3):** a screening call lasts minutes, but `ShutdownTimeout` is 25 s, and a session's own drain is bounded at 30 s. A rolling deploy therefore **cancels** a call that is in progress at the deadline, with no goodbye. The options:
 - (a) accept it, as with a crash (O3's trade-off);
@@ -112,7 +113,7 @@ The recommendation is (a) for now and (b) once call-length data exists. In every
 
 | Setting | Approved value | Source in the service | Applied by | Changed by VA-10? |
 |---|---|---|---|---|
-| Utterance deadline | 30 s | left zero, or `CS_SESSION_ORCHESTRATOR_MAX_UTTERANCE` | `voicesession` default → `PipelineConfig.MaxUtteranceDuration`; validated 5–120 s | No: the session already applied it (VA-9); `Effective` now states it |
+| Utterance deadline | 30 s | left zero; an override would be a new variable such as `CS_SESSION_ORCHESTRATOR_MAX_UTTERANCE` (**proposed**, not defined anywhere yet) | `voicesession` default → `PipelineConfig.MaxUtteranceDuration`; validated 5–120 s | No: the session already applied it (VA-9); `Effective` now states it |
 | Recognition grace | 2 s | left zero | `voicesession` default (now stated) → `RecognitionFinalGrace`; validated 0–10 s | No: the same 2 s the pipeline applied |
 | Silence | 6 s, 2 reprompts | left zero | `voicesession` `applyDefaults` | No |
 | Text limits | 1,000 code points per side; 4,000 total; 6 exchanges | left zero | `voicesession` window and pipeline defaults (D5) | No |
