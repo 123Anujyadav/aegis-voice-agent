@@ -170,7 +170,8 @@
 ### Known gaps, not fixed here
 
 - **Closed by VA-9:** the recognition deadline (D1–D4) and one text policy (D5), with cuts never refusals (D6). See `RECOGNITION-DEADLINE-DESIGN.md` §8 and `TEXT-SIZE-POLICY.md` §7.
-- **Open (service wiring):** `voice.Config`'s limits are an outer ceiling only once a service builds pipelines from it and calls `Config.ApplyTextCeiling`. No such service exists yet. Today the session's own 1,000 per side is below the ceiling.
+- **Closed by VA-10:** the process reader dropped a child's last lines when the child exited first (a recogniser's transcript; 46 in 1,000 loaded runs), fixed in `voice/providers/process`; the session applies `voice.Config` as its text ceiling through `Config.TextCeiling`; the metrics are `OBSERVABILITY.md`.
+- **Open (service wiring), narrowed by VA-10:** `voice.Config`'s limits are an outer ceiling only once a service builds pipelines from it and calls `Config.ApplyTextCeiling`. No such service exists yet. Today the session's own 1,000 per side is below the ceiling.
 
 ### Closed by VA-8 (deterministic tests, `voice/races_va8_test.go`)
 
