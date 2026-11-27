@@ -20,7 +20,7 @@ import (
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
-	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/whispercli"
 )

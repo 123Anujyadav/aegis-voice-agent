@@ -11,9 +11,10 @@
 // leaf: imported by nothing yet. No telephony is integrated; a CallLeg port is
 // the boundary, faked in tests.
 //
-// DEPENDENCIES: voice, conversation, runtime, media, and what those pull in.
-// No HTTP, no provider SDK, no model runtime, no database, no third-party
-// module.
+// DEPENDENCIES: voice, conversation, runtime, media, and what those pull in;
+// providerconformance for tests only (its standard-library realprovider gate,
+// VA-10.2). No HTTP, no provider SDK, no model runtime, no database, no
+// third-party module.
 // =============================================================================
 
 module github.com/callscreen/callscreen-platform/packages/go/voicesession
@@ -26,6 +27,7 @@ require (
 	github.com/callscreen/callscreen-platform/packages/go/governance v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/media v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0
+	github.com/callscreen/callscreen-platform/packages/go/providerconformance v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/runtime v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/speech v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/voice v0.0.0
@@ -50,3 +52,7 @@ replace github.com/callscreen/callscreen-platform/packages/go/runtime => ../runt
 replace github.com/callscreen/callscreen-platform/packages/go/speech => ../speech
 
 replace github.com/callscreen/callscreen-platform/packages/go/voice => ../voice
+
+replace github.com/callscreen/callscreen-platform/packages/go/providerconformance => ../providerconformance
+
+replace github.com/callscreen/callscreen-platform/packages/go/telephony => ../telephony

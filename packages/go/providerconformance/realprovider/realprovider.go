@@ -8,8 +8,16 @@
 // real local Whisper tool, which nobody had approved (OD-17): a safeguard that
 // depends on remembering a flag is not one. Now every such test calls Require
 // first, and an ordinary run — with or without -short — never invokes a real
-// provider. A guard test (guard_test.go) fails the build of the test suite if
-// a test that can reach a real provider does not.
+// provider. The guard (guard.go, CheckModule) fails a module's test suite if
+// a test that can reach a real provider does not; voice, voicesession and
+// providerconformance each run it over their own tree (VA-10.2).
+//
+// # Why here
+//
+// One gate and one guard for every module, so the policy cannot drift. This
+// module is the provider test kit already, it depends on no voice code, and
+// this package uses only the standard library: the adapters that import the
+// kit gain nothing from it.
 //
 // # Opting in
 //

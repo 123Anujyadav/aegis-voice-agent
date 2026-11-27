@@ -50,6 +50,7 @@ require (
 	github.com/callscreen/callscreen-platform/packages/go/governance v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/media v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0
+	github.com/callscreen/callscreen-platform/packages/go/providerconformance v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/runtime v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/speech v0.0.0
 )
@@ -73,3 +74,7 @@ replace github.com/callscreen/callscreen-platform/packages/go/audiobridge => ../
 replace github.com/callscreen/callscreen-platform/packages/go/conversation => ../conversation
 
 replace github.com/callscreen/callscreen-platform/packages/go/governance => ../governance
+
+replace github.com/callscreen/callscreen-platform/packages/go/providerconformance => ../providerconformance
+
+replace github.com/callscreen/callscreen-platform/packages/go/telephony => ../telephony

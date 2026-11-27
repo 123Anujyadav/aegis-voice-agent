@@ -14,8 +14,8 @@ import (
 	"time"
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
-	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
 

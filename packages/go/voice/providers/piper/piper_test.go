@@ -16,7 +16,7 @@ import (
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
-	realprovider "github.com/callscreen/callscreen-platform/packages/go/voice/internal/realprovider"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
 
