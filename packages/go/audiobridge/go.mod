@@ -32,13 +32,11 @@ go 1.25.0
 require (
 	github.com/callscreen/callscreen-platform/packages/go/audiointel v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/media v0.0.0
+	github.com/callscreen/callscreen-platform/packages/go/runtime v0.0.0
 	github.com/callscreen/callscreen-platform/packages/go/speech v0.0.0
 )
 
-require (
-	github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0 // indirect
-	github.com/callscreen/callscreen-platform/packages/go/runtime v0.0.0 // indirect
-)
+require github.com/callscreen/callscreen-platform/packages/go/metrics v0.0.0 // indirect
 
 // The module paths above are not fetchable remotes: this monorepo is private
 // and unpublished. The relative replaces also keep this module buildable
