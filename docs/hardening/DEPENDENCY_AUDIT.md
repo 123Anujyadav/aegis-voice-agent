@@ -632,4 +632,7 @@ file (`NOTICE.txt`).
 - **First-party paths are never fetched:** they are marked private, and version-control fetches for them are disabled.
 - **CI:** pr-go's `module-independence` job.
 - **Found:** five modules whose `go.mod` had drifted from their imports since the repository was first committed. Each was corrected by tidy (`3fb4415`), and no dependency versions changed: the changes only remove unused first-party requirements or correct direct and indirect markers. The review fix then removed seven first-party replaces for modules outside each module's graph, which tidy does not remove.
+- **VA-10.4:**
+  - the same job also runs `go build` and `go vet` in every module with `GOWORK=off`; all 53 pass, and none needs special treatment;
+  - the Taskfile's Go tasks use the same module list, replacing a hand-kept list of 11.
 - **Details:** the full inventory, rules and limits are in [GO_MODULE_INDEPENDENCE.md](GO_MODULE_INDEPENDENCE.md).
