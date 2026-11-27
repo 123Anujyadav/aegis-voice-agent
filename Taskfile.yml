@@ -211,6 +211,13 @@ tasks:
         vars: { GOCMD: 'mod tidy' }
       - go work sync
 
+  # Unlike the tasks above, this walks the tree rather than GO_MODULES, so it
+  # covers every module, the one outside go.work included. It never writes.
+  go:mod:check:
+    desc: 'Prove every Go module resolves and is tidy standalone (GOWORK=off), as pr-go does'
+    cmds:
+      - '{{if eq OS "windows"}}python{{else}}python3{{end}} -I tools/ci/check_go_modules.py "{{.ROOT}}"'
+
   go:vuln:
     desc: 'Scan Go dependencies for known vulnerabilities'
     preconditions:

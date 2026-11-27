@@ -17,6 +17,8 @@ on:
       - "go.work"
       - "go.work.sum"
       - ".golangci.yml"
+      - "tools/ci/check_go_modules.py"
+      - "tools/ci/check_go_modules_test.py"
       - ".github/workflows/pr-go.yml"
   pull_request:
     paths:
@@ -25,6 +27,8 @@ on:
       - "go.work"
       - "go.work.sum"
       - ".golangci.yml"
+      - "tools/ci/check_go_modules.py"
+      - "tools/ci/check_go_modules_test.py"
       - ".github/workflows/pr-go.yml"
   merge_group:
 
@@ -218,6 +222,42 @@ jobs:
             echo "${unformatted}"
             exit 1
           fi
+
+  # Every module on its own go.mod (VA-10.3). The jobs above run in the
+  # workspace, where go.work resolves modules for each other: a go.mod missing a
+  # requirement or a replace, or carrying a stale one, still builds there. This
+  # job turns the workspace off and proves each module resolves alone and is
+  # exactly as `go mod tidy` would write it; it never writes either file.
+  #
+  # It finds modules by walking the tree, not from go.work, so a module nobody
+  # added to the workspace is still checked, and the one kept out on purpose
+  # (speechproviders/google, ADR-0034) is checked too. One job rather than a
+  # matrix: one shared module cache, one list of failures. See
+  # docs/hardening/GO_MODULE_INDEPENDENCE.md.
+  module-independence:
+    name: Go modules resolve standalone
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+          persist-credentials: false
+
+      - uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: ${{ env.GO_VERSION }}
+          # Every module's go.sum: this job resolves all of them.
+          cache-dependency-path: "**/go.sum"
+
+      # The check's own tests first, with Go required: here they may not skip.
+      - name: Test the check
+        env:
+          GO_MODULE_CHECK_REQUIRE_GO: "1"
+        run: python3 -I -m unittest discover -s tools/ci -p 'check_go_modules_test.py' -v
+
+      - name: GOWORK=off go mod tidy -diff in every module
+        run: python3 -I tools/ci/check_go_modules.py .
 
   vulnerabilities:
     name: govulncheck
