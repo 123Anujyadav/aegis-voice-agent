@@ -357,6 +357,7 @@ type gatedPlanner struct {
 	inner   Planner
 	entered chan struct{}
 	release chan struct{}
+	once    sync.Once
 }
 
 func (g *gatedPlanner) Handle(e conversation.Event) (conversation.Plan, error) {
@@ -364,6 +365,10 @@ func (g *gatedPlanner) Handle(e conversation.Event) (conversation.Plan, error) {
 	<-g.release
 	return g.inner.Handle(e)
 }
+
+// open releases the engine, once; registered as a cleanup too, so a test that
+// fails early leaves no goroutine waiting on the gate.
+func (g *gatedPlanner) open() { g.once.Do(func() { close(g.release) }) }
 
 func TestRace_RecognitionCompletingAsTheCallIsCancelled(t *testing.T) {
 	t.Parallel()
@@ -397,6 +402,7 @@ func TestRace_RecognitionCompletingAsTheCallIsCancelled(t *testing.T) {
 		gen := &countingGenerator{}
 		r := newRaceRig(t, harnessOpts{}, newControlSTT(), nil, func(c *PipelineConfig) {
 			gate = &gatedPlanner{inner: c.Planner, entered: make(chan struct{}), release: make(chan struct{})}
+			t.Cleanup(gate.open)
 			gen.inner = c.Generator
 			c.Planner, c.Generator = gate, gen
 		})
@@ -408,7 +414,7 @@ func TestRace_RecognitionCompletingAsTheCallIsCancelled(t *testing.T) {
 		if err := r.pipeline.Disconnect(); err != nil {
 			t.Fatalf("Disconnect: %v", err)
 		}
-		close(gate.release)
+		gate.open()
 		waitOn(t, "the pipeline's end", r.pipeline.Done())
 
 		r.assertQuietEnd(t)

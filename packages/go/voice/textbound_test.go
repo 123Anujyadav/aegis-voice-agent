@@ -43,6 +43,15 @@ func TestClipText_KeepsEveryCharacterWhole(t *testing.T) {
 		{"a vowel sign stays on its consonant", "कि", 3, ""},
 		{"bengali conjunct", "ক্ষ", 6, ""},
 
+		// A word that ends in a virama ends there (GB9c joins only a following
+		// consonant): the cut keeps it whole (VA-8 review M1).
+		{"hindi word ending in a virama", "जगत् है", len("जगत्"), "जगत्"},
+		{"hindi word ending in a virama, then a space", "जगत् है", len("जगत् "), "जगत् "},
+		{"tamil words end in the pulli", "நான் என்", len("நான்"), "நான்"},
+		{"tamil after the first word", "நான் என்", len("நான் "), "நான் "},
+		// Tamil's pulli does not join a conjunct in Unicode: its words split there.
+		{"tamil pulli does not link", "க்ஷ", len("க்"), "க்"},
+
 		// A zero-width joiner joins the half-form to the next consonant.
 		{"not after a joiner", "a क्" + zwj + "ष", 11, "a "},
 		{"not before a joiner", "a क्" + zwj + "ष", 8, "a "},
@@ -111,6 +120,17 @@ func TestSafety_AHindiTranscriptIsCutOnAWholeCharacter(t *testing.T) {
 				t.Error("the joiner was removed from the caller's words")
 			}
 		})
+	}
+}
+
+// An answer that ends exactly at the bound, then only a space, is not cut —
+// in Hindi too, where the last word ends in a virama (VA-8 review M1).
+func TestSafety_AHindiAnswerEndingAtTheBoundIsNotCut(t *testing.T) {
+	t.Parallel()
+	s := &synthesisSink{limit: len("नमस्ते जगत्"), overLimit: make(chan struct{})}
+	text, full, _ := s.admit("नमस्ते जगत् ")
+	if full || text != "नमस्ते जगत् " {
+		t.Errorf("admit = %q, bounded %v; want the whole text, not bounded", text, full)
 	}
 }
 

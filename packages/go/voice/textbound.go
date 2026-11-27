@@ -22,11 +22,20 @@ import (
 //   - a joiner left at the end (U+200D) joins to nothing.
 //
 // ClipText therefore backs the cut off to the nearest boundary that does not
-// split a user-perceived character. It approximates Unicode's extended
-// grapheme clusters (UAX #29, with the Indic conjunct rule of Unicode 15.1)
-// for the cases that matter here, without a segmentation dependency: it never
-// cuts before a combining mark, a joiner or an emoji modifier, nor after a
-// zero-width joiner or an Indic virama.
+// split a user-perceived character. It follows Unicode's extended grapheme
+// cluster rules (UAX #29) for the cases that matter here, without a
+// segmentation dependency. It never cuts:
+//
+//   - before a combining mark, a joiner or an emoji modifier (GB9, GB9a);
+//   - after a zero-width joiner;
+//   - between a virama and the consonant it joins (GB9c, Unicode 15.1): only
+//     for the six scripts Unicode treats so (Devanagari, Bengali, Gujarati,
+//     Oriya, Telugu, Malayalam), and only when a letter of the same script
+//     follows. A word that ends in a virama ("जगत्", the Tamil pulli in
+//     "நான்") ends there, and a cut after it keeps the word whole.
+//
+// Not handled: a pair of regional indicators (a flag) can be split, leaving
+// one unpaired indicator; flags are not expected in speech.
 
 // ClipText returns the longest prefix of s that is at most maxBytes bytes long
 // and ends on a character boundary that splits no user-perceived character.
@@ -58,11 +67,17 @@ func clusterBoundary(s string, i int) bool {
 	switch {
 	case extendsPrevious(after):
 		return false
-	case before == zeroWidthJoiner, isVirama(before):
+	case before == zeroWidthJoiner:
+		return false
+	case conjunctLinker(before) && unicode.IsLetter(after) && sameBlock(before, after):
 		return false
 	}
 	return true
 }
+
+// sameBlock reports two runes in the same 128-code-point block, which for the
+// Indic scripts is the same script.
+func sameBlock(a, b rune) bool { return a&^0x7F == b&^0x7F }
 
 // extendsPrevious reports a rune that belongs to the character before it:
 // a combining mark (Indic vowel signs, nukta, anusvara, virama; accents;
@@ -72,12 +87,14 @@ func extendsPrevious(r rune) bool {
 		(r >= 0x1F3FB && r <= 0x1F3FF)
 }
 
-// isVirama reports the vowel killer of the Indic scripts, after which the next
-// consonant joins the same conjunct: Devanagari, Bengali, Gurmukhi, Gujarati,
-// Oriya, Tamil, Telugu, Kannada, Malayalam and Sinhala.
-func isVirama(r rune) bool {
+// conjunctLinker reports a virama Unicode 15.1 treats as joining the next
+// consonant into one character (Indic_Conjunct_Break=Linker): Devanagari,
+// Bengali, Gujarati, Oriya, Telugu and Malayalam. Other scripts' viramas
+// (Tamil's pulli, Gurmukhi, Kannada, Sinhala) are marks that end their
+// character; GB9 already keeps them with the consonant before them.
+func conjunctLinker(r rune) bool {
 	switch r {
-	case 0x094D, 0x09CD, 0x0A4D, 0x0ACD, 0x0B4D, 0x0BCD, 0x0C4D, 0x0CCD, 0x0D4D, 0x0DCA:
+	case 0x094D, 0x09CD, 0x0ACD, 0x0B4D, 0x0C4D, 0x0D4D:
 		return true
 	}
 	return false

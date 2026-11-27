@@ -18,7 +18,8 @@
 **Findings:**
 1. **The approved wording and the implementation differ.** The owner approved "1,000 characters per side" and "4,000 total characters"; the code counts **bytes**. For English they are the same. For Hindi they are not (§2).
 2. **Two `MaxTranscriptChars` with different meanings.** The provider configuration's field says it *refuses*, has no unit and is not wired; the pipeline's field *cuts* and counts bytes. Nothing uses the first, so nothing is inconsistent at run time yet — but a service built from `voice.Config` would get a different behaviour from the same name.
-3. **Fixed now: cuts split characters.** Both cuts (the pipeline's and the window's) backed off only to a code-point boundary. A Devanagari conjunct such as स्ते is several code points, so a cut could leave a half-consonant (नमस्), strip a vowel sign (कि → क) or leave a dangling joiner — a different word for the engine and the model. Cuts now keep every character whole.
+3. **Fixed now: cuts split characters.** Both cuts (the pipeline's and the window's) backed off only to a code-point boundary. A Devanagari conjunct such as स्ते is several code points, so a cut could leave a half-consonant (नमस्), strip a vowel sign (कि → क) or leave a dangling joiner — a different word for the engine and the model. Cuts now keep every character whole, by Unicode's cluster rules (a virama joins only a following consonant of its own script, so "जगत्" and Tamil "நான்" end where they end).
+4. **One limit of the answer's cut.** The answer is bounded a token at a time, so a cut cannot see a character the model's tokeniser split across two tokens (a consonant in one, its vowel sign in the next). This is mostly hidden: at the bound only completed sentences are spoken and the tail is dropped. It can show only in the fallback that speaks a cut tail when no sentence was complete. The transcript and the window are cut as whole strings, without this limit.
 
 ## 2. What 1,000 "characters" holds, measured
 
@@ -64,7 +65,8 @@ Whatever the unit, the **cut** must keep characters whole; that is now done for 
 ## 5. Tests (VA-8, all passing)
 
 - `voice/textbound_test.go`:
-  - English, Hindi, Bengali, mixed, both joiners and emoji modifiers; never inside a conjunct, never before a vowel sign, never after a virama or ZWJ, a non-joiner ends its cluster;
+  - English, Hindi, Bengali, Tamil, mixed, both joiners and emoji modifiers; never inside a conjunct, never before a vowel sign, never after a ZWJ, a non-joiner ends its cluster, and a word ending in a virama (Hindi जगत्, Tamil நான்) is kept whole;
+  - an answer ending exactly at the bound in such a word, followed only by a space, is not cut;
   - the same properties at **every** bound for six sentences (English, Hindi, mixed with a joiner, Bengali, Tamil, emoji with Hindi): a prefix, within the bound, valid UTF-8, a whole-character cut;
   - a Hindi transcript over its bound reaches the engine cut on a whole character with its joiners kept;
   - a Hindi answer over its bound ends on the danda of its last whole sentence;

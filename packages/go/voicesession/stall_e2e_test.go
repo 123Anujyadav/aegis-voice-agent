@@ -28,20 +28,49 @@ func stallTokens() []string { return []string{stallSentence + " " + stallFragmen
 // exactly the default gap, checking that nothing gives up a moment early.
 func stallAnswer(t *testing.T, c *call, clock *rt.FakeClock, generation int) {
 	t.Helper()
-	before := countOf(c.tts.spoken(), stallSentence)
+	// Every generation here says the sentence once before it stalls, so the
+	// count of it said so far identifies this generation's.
 	waitFor(t, "the first sentence to reach the voice", func() bool {
-		return countOf(c.tts.spoken(), stallSentence) > before && c.gen.stream(generation) != nil
+		return countOf(c.tts.spoken(), stallSentence) > generation && c.gen.stream(generation) != nil
 	})
 	stream := c.gen.stream(generation)
 
 	// The gap timer, re-armed by the sentence's token, is the one waiter.
 	clock.BlockUntil(1)
 	clock.Advance(defaultGap - time.Millisecond)
+	// Advance fires every due timer before it returns: had the gap been
+	// shorter, its timer would be gone now. It must still be pending.
+	gapPending(t, clock)
 	if stream.stopped() {
 		t.Fatal("the model was stopped before its stall reached the default gap")
 	}
 	clock.Advance(time.Millisecond)
 	waitFor(t, "the stalled model to be stopped", stream.stopped)
+}
+
+// gapPending fails unless the clock still has a pending timer.
+func gapPending(t *testing.T, clock *rt.FakeClock) {
+	t.Helper()
+	pending := make(chan struct{})
+	go func() {
+		clock.BlockUntil(1)
+		close(pending)
+	}()
+	select {
+	case <-pending:
+	case <-time.After(5 * time.Second):
+		t.Fatal("the stall check fired before the default gap had passed")
+	}
+}
+
+// apologised waits until the apology for the first stall is being said
+// (streams: the announcement, OPEN-1, the stalled answer, AP-1). Without it the
+// test's caller can start the next turn in the instant between the engine
+// recovering and the apology starting, and an apology is never started over a
+// caller who is already talking.
+func apologised(t *testing.T, c *call) {
+	t.Helper()
+	waitFor(t, "the apology to be said", func() bool { return c.tts.openedCount() >= 4 })
 }
 
 func countOf(said []string, text string) int {
@@ -66,6 +95,7 @@ func TestStall_AStalledModelIsAFaultAndTheCallRecovers(t *testing.T) {
 
 	c.callerSays(t)
 	stallAnswer(t, c, clock, 0)
+	apologised(t, c)
 	c.settled(t)
 
 	// Delivered: the sentence the model completed. Not delivered: the
@@ -106,6 +136,7 @@ func TestStall_RepeatedStallsBeyondTheBudgetEndTheCall(t *testing.T) {
 
 	c.callerSays(t)
 	stallAnswer(t, c, clock, 0)
+	apologised(t, c)
 	c.settled(t)
 
 	c.callerSays(t)

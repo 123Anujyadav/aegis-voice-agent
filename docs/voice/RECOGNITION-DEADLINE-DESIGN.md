@@ -57,9 +57,9 @@ Option A is recommended. The value is the caller's whole turn, pauses included, 
 
 ### Late transcripts are rejected
 
-- A recogniser stream belongs to one turn. Once the turn goroutine stops reading it (on the final, on the grace expiry, or on cancellation), **nothing reads it again**: a segment the provider delivers later reaches no observer, no event and not the engine. It cannot be attributed to the next turn, which has its own stream.
+- A recogniser stream belongs to one turn. Once the turn goroutine stops reading it (on the final, on the grace expiry, or on cancellation), **nothing reads it again**: a segment the provider delivers later on that stream reaches no observer, no event and not the engine.
+- A provider that reuses one connection could deliver the late result on the **next** turn's stream instead. Since VA-8 the pipeline drops any segment stamped with another session or turn (STT-P5, `foreignSegment`), tested by `TestRace_ALateTranscriptAfterATimeoutIsNotTheNextTurnsWords`.
 - Segments that arrive **during the grace** are accepted: they are the recogniser finalising the audio it was given.
-- VA-8 adds a regression test for the existing mechanism (a late final after a turn timeout is never seen).
 
 ### Reporting (no caller content anywhere)
 
