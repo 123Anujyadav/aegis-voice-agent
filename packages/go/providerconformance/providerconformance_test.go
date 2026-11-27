@@ -3,6 +3,7 @@ package providerconformance
 import (
 	"context"
 	"errors"
+	"sync"
 	"testing"
 	"time"
 
@@ -195,9 +196,10 @@ func TestTheLLMSuiteCatchesIgnoredCancellationAndClose(t *testing.T) {
 // --- VA-7: providers built to fail each integration-profile check.
 
 // lyingSTT reports an impossible confidence, repeats a sequence number, fails a
-// write after close with the wrong error, and blocks OpenSTT whatever its
-// context.
-type lyingSTT struct{ block bool }
+// write after close with the wrong error, reports a failure after a normal end,
+// and — when block is set — holds OpenSTT whatever its context, until block is
+// closed.
+type lyingSTT struct{ block chan struct{} }
 
 func (lyingSTT) ID() speech.ProviderID { return "lying-stt" }
 func (lyingSTT) Capabilities() speech.Capabilities {
@@ -205,8 +207,9 @@ func (lyingSTT) Capabilities() speech.Capabilities {
 }
 
 func (l lyingSTT) OpenSTT(_ context.Context, cfg speech.STTConfig) (speech.STTStream, error) {
-	if l.block {
-		select {} // ignores its context: the defect
+	if l.block != nil {
+		<-l.block // ignores its context: the defect
+		return nil, errors.New("released")
 	}
 	ch := make(chan speech.TranscriptSegment, 2)
 	ch <- speech.TranscriptSegment{Session: cfg.Session, Turn: cfg.Turn, Segment: "s1", Sequence: 1, Confidence: 2}
@@ -229,13 +232,17 @@ func (s *lyingSTTStream) Write(media.Frame) error {
 func (s *lyingSTTStream) Results() <-chan speech.TranscriptSegment { return s.results }
 func (s *lyingSTTStream) CloseSend() error                         { return nil }
 func (s *lyingSTTStream) Close() error                             { s.closed = true; return nil }
+func (s *lyingSTTStream) Err() error                               { return errors.New("a failure after a normal end") } // the defect
 
 func TestTheSTTChecksCatchALyingRecogniser(t *testing.T) {
 	sub := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{} }, Config: sttConfig, Bound: 50 * time.Millisecond}
 	failing(t, STTChecks(t, sub), "every segment is valid")
 	failing(t, STTChecks(t, sub), "sequence increases within a turn")
 	failing(t, STTIntegrationChecks(t, sub), "write after close reports a closed session")
-	blocking := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{block: true} }, Config: sttConfig, Bound: 50 * time.Millisecond}
+	failing(t, STTIntegrationChecks(t, sub), "err is nil after a normal end")
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	blocking := STTSubject{New: func(*testing.T) speech.STTProvider { return lyingSTT{block: release} }, Config: sttConfig, Bound: 50 * time.Millisecond}
 	failing(t, STTIntegrationChecks(t, blocking), "a cancelled context does not hold OpenSTT")
 }
 
@@ -271,9 +278,55 @@ func (s *wrongTTSStream) CloseSend() error {
 	return nil
 }
 func (s *wrongTTSStream) Close() error { s.closed = true; return s.CloseSend() }
+func (s *wrongTTSStream) Err() error   { return errors.New("a failure after a normal end") } // the defect
 
 func TestTheTTSChecksCatchAWrongVoice(t *testing.T) {
 	sub := TTSSubject{New: func(*testing.T) speech.TTSProvider { return &wrongTTS{} }, Config: ttsConfig}
 	failing(t, TTSIntegrationChecks(t, sub), "frames are in the configured format")
 	failing(t, TTSIntegrationChecks(t, sub), "synthesize after close reports a closed session")
+	failing(t, TTSIntegrationChecks(t, sub), "err is nil after a normal end")
+}
+
+// stuckTTS holds OpenTTS (when open is set) or else every Synthesize until
+// release is closed, whatever the context.
+type stuckTTS struct {
+	open    bool
+	release chan struct{}
+}
+
+func (stuckTTS) ID() speech.ProviderID             { return "stuck-tts" }
+func (stuckTTS) Capabilities() speech.Capabilities { return speech.Capabilities{} }
+func (s stuckTTS) OpenTTS(context.Context, speech.TTSConfig) (speech.TTSStream, error) {
+	if s.open {
+		<-s.release // the defect
+		return nil, errors.New("released")
+	}
+	return &stuckTTSStream{release: s.release, audio: make(chan media.Frame)}, nil
+}
+
+type stuckTTSStream struct {
+	release chan struct{}
+	audio   chan media.Frame
+	once    sync.Once
+}
+
+func (s *stuckTTSStream) Synthesize(speech.Chunk) error {
+	<-s.release // the defect
+	return errors.New("released")
+}
+func (s *stuckTTSStream) Audio() <-chan media.Frame { return s.audio }
+func (s *stuckTTSStream) CloseSend() error          { s.once.Do(func() { close(s.audio) }); return nil }
+func (s *stuckTTSStream) Close() error              { return s.CloseSend() }
+
+func TestTheTTSChecksCatchAStuckVoice(t *testing.T) {
+	release := make(chan struct{})
+	t.Cleanup(func() { close(release) })
+	stuck := func(open bool) TTSSubject {
+		return TTSSubject{
+			New:    func(*testing.T) speech.TTSProvider { return stuckTTS{open: open, release: release} },
+			Config: ttsConfig, Bound: 50 * time.Millisecond,
+		}
+	}
+	failing(t, TTSIntegrationChecks(t, stuck(false)), "synthesize returns promptly")
+	failing(t, TTSIntegrationChecks(t, stuck(true)), "a cancelled context does not hold OpenTTS")
 }

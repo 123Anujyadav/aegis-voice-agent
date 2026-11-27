@@ -574,6 +574,11 @@ type Config struct {
 
 	// MaxTranscriptChars bounds a single transcript before it is refused.
 	//
+	// The provider configuration's bound, not yet wired to a pipeline. The
+	// bounds a pipeline enforces are PipelineConfig.MaxTranscriptChars and
+	// MaxResponseChars (VA-7), which cut rather than refuse; reconcile the two
+	// when the service builds pipelines from this configuration.
+	//
 	// A recogniser that malfunctions can emit unbounded text, and that text
 	// becomes a prompt. Bounding it here is cheaper than discovering the bound
 	// in a token bill.

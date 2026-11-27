@@ -379,7 +379,7 @@ func (s *ttsStream) Err() error {
 type fakeGenerator struct {
 	tokens []string
 	gap    time.Duration
-	faults map[int]string // by call, from 0: "unavailable" (fails to start) | "midstream"
+	faults map[int]string // by call, from 0: "unavailable" (fails to start) | "midstream" | "stall"
 	calls  int
 
 	mu    sync.Mutex
@@ -412,8 +412,12 @@ func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sink
 		tokens = []string{"Test placeholder answer."}
 	}
 	stream := &tokenStream{tokens: tokens, gap: g.gap}
-	if fault == "midstream" {
+	switch fault {
+	case "midstream":
 		stream.failAfter = 1
+	case "stall":
+		// The model sends one token, then nothing, until it is stopped.
+		stream.stallAfter, stream.stop = 1, make(chan struct{})
 	}
 	go func() { d.Run(ctx, stream) }()
 	return d, nil
@@ -430,11 +434,21 @@ type tokenStream struct {
 	gap       time.Duration
 	pos       int
 	failAfter int // >0: the model dies after this many tokens
+
+	// stop, when set, makes the model go silent after stallAfter tokens
+	// until Close.
+	stallAfter int
+	stop       chan struct{}
+	stopOnce   sync.Once
 }
 
 func (s *tokenStream) Recv() (rt.Chunk, error) {
 	if s.failAfter > 0 && s.pos >= s.failAfter {
 		return rt.Chunk{}, errors.New("test model died mid-answer")
+	}
+	if s.stop != nil && s.pos >= s.stallAfter {
+		<-s.stop
+		return rt.Chunk{}, errors.New("test model stream closed")
 	}
 	if s.pos >= len(s.tokens) {
 		return rt.Chunk{Kind: rt.ChunkDone, Index: s.pos}, nil
@@ -447,7 +461,12 @@ func (s *tokenStream) Recv() (rt.Chunk, error) {
 	return c, nil
 }
 
-func (s *tokenStream) Close() error { return nil }
+func (s *tokenStream) Close() error {
+	if s.stop != nil {
+		s.stopOnce.Do(func() { close(s.stop) })
+	}
+	return nil
+}
 
 // ---- governance, engine, prompts --------------------------------------------
 

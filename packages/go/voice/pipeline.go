@@ -103,6 +103,10 @@ type Governor interface {
 }
 
 // Generator is the slice of Phase 10A this pipeline needs.
+//
+// A Generate that returns an error must not have written to or closed the
+// sinks it was given: the pipeline may retry a generation that failed to start
+// with the same sink (GenerateRetries). The runtime's kernel behaves so.
 type Generator interface {
 	Generate(ctx context.Context, spec rt.GenerateSpec, sinks ...rt.Sink) (*rt.Dispatcher, error)
 }
@@ -924,8 +928,13 @@ func (p *Pipeline) beginTurn() error {
 		Format:   p.cfg.Format,
 	})
 	if err != nil {
-		p.m.ProviderFailures.Inc(string(provider.ID()), string(KindSTT), ReasonStartFailed)
-		p.cfg.Registry.Report(ProviderID(provider.ID()), speech.OutcomeFailure)
+		// A recogniser that could not open because the session had already
+		// ended (STT-P1: a cancelled context) did not fail, and its health
+		// must not pay for the hang-up — as for the voice (VA-7 review).
+		if p.ctx.Err() == nil {
+			p.m.ProviderFailures.Inc(string(provider.ID()), string(KindSTT), ReasonStartFailed)
+			p.cfg.Registry.Report(ProviderID(provider.ID()), speech.OutcomeFailure)
+		}
 		return fmt.Errorf("%w: opening recognition: %s", ErrProviderUnavailable, errText(err))
 	}
 
@@ -1729,8 +1738,14 @@ func (s *synthesisSink) Write(c rt.Chunk) error {
 		}
 	}
 	if full {
-		_ = s.submit(s.chunker.Flush()) //nolint:errcheck // the bound is what is reported; a refusal is recorded by submit
+		// Every terminated clause up to the bound is spoken — including one
+		// whose period ends exactly at it, which only a flush can decide — but
+		// the unterminated tail is dropped: the caller would hear a fragment
+		// ("...sentence one. P"). The sink then ends the text itself, because
+		// a detached sink is not closed by the dispatcher.
+		_ = s.submit(withoutFragment(s.chunker.Flush())) //nolint:errcheck // the bound is what is reported; a refusal is recorded by submit
 		s.reachedBound()
+		s.Close(errResponseBounded)
 		return errResponseBounded
 	}
 	return nil

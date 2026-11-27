@@ -247,6 +247,9 @@ func (s *Session) refuse(req *planRequest, err error) {
 // ---- turn reports (R3, R7; G7, G8, G10) -------------------------------------
 
 func (s *Session) onTurn(r voice.TurnReport) {
+	if r.TranscriptCut {
+		s.summary.TranscriptCuts++
+	}
 	if r.Outcome == voice.OutcomeCancelled {
 		return
 	}

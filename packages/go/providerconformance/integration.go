@@ -78,7 +78,7 @@ func (c sttSuite) writeAfterClose() error {
 		return fmt.Errorf("Write after Close blocked for more than %v", c.bound)
 	}
 	if !errors.Is(werr, speech.ErrSpeechSessionClosed) && !errors.Is(werr, speech.ErrSTTCancelled) {
-		return fmt.Errorf("Write after Close returned %w, not ErrSpeechSessionClosed or ErrSTTCancelled", werr)
+		return fmt.Errorf("Write after Close returned %s, not ErrSpeechSessionClosed or ErrSTTCancelled", describe(werr))
 	}
 	return nil
 }
@@ -186,7 +186,7 @@ func (c ttsSuite) synthesizeAfterClose() error {
 		return fmt.Errorf("Synthesize after Close blocked for more than %v", c.bound)
 	}
 	if !errors.Is(serr, speech.ErrSpeechSessionClosed) && !errors.Is(serr, speech.ErrTTSCancelled) {
-		return fmt.Errorf("Synthesize after Close returned %w, not ErrSpeechSessionClosed or ErrTTSCancelled", serr)
+		return fmt.Errorf("Synthesize after Close returned %s, not ErrSpeechSessionClosed or ErrTTSCancelled", describe(serr))
 	}
 	return nil
 }
@@ -220,6 +220,15 @@ func (c ttsSuite) errNilAfterEnd() error {
 		}
 	}
 	return nil
+}
+
+// describe names an error for a failure message, including none: "%w" of a
+// nil error prints as "%!w(<nil>)".
+func describe(err error) string {
+	if err == nil {
+		return "nil"
+	}
+	return fmt.Sprintf("%q", err.Error())
 }
 
 // frameOf is one 20 ms frame of silence in the format.

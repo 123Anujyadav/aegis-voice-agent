@@ -128,6 +128,7 @@ type Summary struct {
 	Timeouts          int // answers the turn timeout cut short
 	RecognitionFaults int // failed turns before planning
 	LostTurns         int // utterances whose plan never came (plan timeout)
+	TranscriptCuts    int // utterances cut to MaxCharsPerSide before the engine and the model saw them
 	Prompts           int // speeches the session started itself
 	// Spoken is the ID of every speech the session started, in order: codes
 	// (for example "SIL-1.v1"), never words.

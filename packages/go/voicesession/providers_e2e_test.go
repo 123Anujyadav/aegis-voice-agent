@@ -114,8 +114,8 @@ func TestProviders_UntrustedTextIsBoundedAndCleaned(t *testing.T) {
 		t.Errorf("the kept answer is %d characters, want 1..1000", len(kept))
 	}
 	c.carrier.hangUp()
-	if sum := c.ended(t); sum.Answered != 1 {
-		t.Errorf("summary %+v, want the bounded answer counted as answered", sum)
+	if sum := c.ended(t); sum.Answered != 1 || sum.TranscriptCuts != 1 {
+		t.Errorf("summary %+v, want the bounded answer counted as answered and the cut transcript counted", sum)
 	}
 }
 
@@ -129,7 +129,10 @@ func TestProviders_AFaultAtEveryStageThenRecovery(t *testing.T) {
 		opts   callOpts
 		media  int64 // carrier frames to refuse with a media fault
 		spoken []string
-		check  func(t *testing.T, sum Summary)
+		// faults and timeouts are what the summary must count: a fault that
+		// failed the caller is charged to the budget, once.
+		faults, timeouts int
+		check            func(t *testing.T, sum Summary)
 	}{
 		{
 			name: "recogniser reports a failure",
@@ -154,22 +157,20 @@ func TestProviders_AFaultAtEveryStageThenRecovery(t *testing.T) {
 		{
 			name:   "model unavailable through its retry",
 			opts:   callOpts{genFaults: map[int]string{0: "unavailable", 1: "unavailable"}},
-			spoken: []string{"AP-1.v1"},
+			spoken: []string{"AP-1.v1"}, faults: 1,
 		},
-		{name: "model dies mid-answer", opts: callOpts{genFaults: map[int]string{0: "midstream"}, tokens: []string{"Test placeholder", " answer."}}, spoken: []string{"AP-1.v1"}},
-		{name: "voice refuses the text", opts: callOpts{ttsFaults: map[int]string{2: "refuse"}}, spoken: []string{"AP-1.v1"}},
-		{name: "voice dies", opts: callOpts{ttsFaults: map[int]string{2: "crash"}}, spoken: []string{"AP-1.v1"}},
+		{name: "model dies mid-answer", opts: callOpts{genFaults: map[int]string{0: "midstream"}, tokens: []string{"Test placeholder", " answer."}}, spoken: []string{"AP-1.v1"}, faults: 1},
+		{
+			name: "model stalls (turn timeout)", opts: callOpts{genFaults: map[int]string{0: "stall"}, turnTimeout: 400 * time.Millisecond},
+			spoken: []string{"AP-1.v1"}, timeouts: 1,
+		},
+		{name: "voice refuses the text", opts: callOpts{ttsFaults: map[int]string{2: "refuse"}}, spoken: []string{"AP-1.v1"}, faults: 1},
+		{name: "voice dies", opts: callOpts{ttsFaults: map[int]string{2: "crash"}}, spoken: []string{"AP-1.v1"}, faults: 1},
 		{
 			name: "voice hangs (turn timeout)", opts: callOpts{ttsFaults: map[int]string{2: "hang"}, turnTimeout: 400 * time.Millisecond},
-			spoken: []string{"AP-1.v1"},
-			check: func(t *testing.T, sum Summary) {
-				t.Helper()
-				if sum.Timeouts != 1 {
-					t.Errorf("summary %+v, want one timeout", sum)
-				}
-			},
+			spoken: []string{"AP-1.v1"}, timeouts: 1,
 		},
-		{name: "media refuses the audio", media: 1000, spoken: []string{"AP-1.v1"}},
+		{name: "media refuses the audio", media: 1000, spoken: []string{"AP-1.v1"}, faults: 1},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -196,6 +197,9 @@ func TestProviders_AFaultAtEveryStageThenRecovery(t *testing.T) {
 			wantSpoken(t, sum.Spoken, append([]string{testAnnouncementID, "OPEN-1.v1"}, tc.spoken...)...)
 			if sum.EndReason != EndCallEnded || sum.Answered < 1 {
 				t.Errorf("summary %+v, want the call to have recovered and gone on", sum)
+			}
+			if sum.Faults != tc.faults || sum.Timeouts != tc.timeouts {
+				t.Errorf("summary %+v, want %d faults and %d timeouts", sum, tc.faults, tc.timeouts)
 			}
 			if tc.check != nil {
 				tc.check(t, sum)

@@ -24,6 +24,7 @@ type safetyRig struct {
 	*harness
 	planner *capturingPlanner
 	gen     *capturingGenerator
+	reports *reportObserver
 }
 
 func newSafetyRig(t *testing.T, o harnessOpts, edit func(*PipelineConfig)) *safetyRig {
@@ -32,6 +33,8 @@ func newSafetyRig(t *testing.T, o harnessOpts, edit func(*PipelineConfig)) *safe
 	r := &safetyRig{harness: h, planner: &capturingPlanner{inner: h.planner}, gen: &capturingGenerator{inner: h.gen}}
 	cfg := h.pipeline.cfg
 	cfg.Planner, cfg.Generator = r.planner, r.gen
+	r.reports = newReportObserver()
+	cfg.Observer = r.reports
 	if edit != nil {
 		edit(&cfg)
 	}
@@ -39,7 +42,7 @@ func newSafetyRig(t *testing.T, o harnessOpts, edit func(*PipelineConfig)) *safe
 	if err != nil {
 		t.Fatalf("NewPipeline: %v", err)
 	}
-	h.pipeline = p
+	h.pipeline, h.obs = p, r.reports.recordingObserver
 	if err := p.Start(context.Background()); err != nil {
 		t.Fatalf("Start: %v", err)
 	}
@@ -87,6 +90,51 @@ func TestSafety_ALongTranscriptIsBoundedNotMarkedTruncated(t *testing.T) {
 	if got := msgs[len(msgs)-1].Content; len(got) > 50 {
 		t.Errorf("the model got %d characters of caller text, want at most 50", len(got))
 	}
+	// The cut is still visible: on the turn's report, not to the engine.
+	if !r.reports.first(t, 5*time.Second).TranscriptCut {
+		t.Error("the turn report does not record the cut transcript")
+	}
+}
+
+func TestSafety_AShortTranscriptIsNotReportedCut(t *testing.T) {
+	t.Parallel()
+	r := newSafetyRig(t, harnessOpts{segments: finalSaying("placeholder")},
+		func(c *PipelineConfig) { c.MaxTranscriptChars = 11 })
+	r.turn(t)
+	if r.reports.first(t, 5*time.Second).TranscriptCut {
+		t.Error("a transcript exactly at its bound was reported cut")
+	}
+}
+
+// Invisible characters that could spoof a later display are removed; the
+// joiners Indic scripts need are kept (VA-7 review L4).
+func TestSafety_CleanText(t *testing.T) {
+	t.Parallel()
+	for _, c := range []struct{ in, want string }{
+		{"plain text", "plain text"},
+		{"a\nb\r\tc\x00d\x1be", "a b  c d e"},
+		{"line\u2028para\u2029end", "line para end"},
+		{"pay\u202Eme\u202C now", "payme now"},
+		{"\uFEFFzero\u200Bwidth\u200E\u200F", "zerowidth"},
+		{"isolate\u2066d\u2069", "isolated"},
+		{"\u0915\u094D\u200D\u0937 \u0930\u094D\u200C\u092F", "\u0915\u094D\u200D\u0937 \u0930\u094D\u200C\u092F"},
+	} {
+		if got := cleanText(c.in); got != c.want {
+			t.Errorf("cleanText(%q) = %q, want %q", c.in, got, c.want)
+		}
+	}
+}
+
+func TestSafety_InvisibleCharactersNeverReachTheEngine(t *testing.T) {
+	t.Parallel()
+	r := newSafetyRig(t, harnessOpts{segments: finalSaying("check\u202E my\u200B balance\u2028please")}, nil)
+	r.turn(t)
+	r.planner.mu.Lock()
+	text := r.planner.events[0].Utterance.Text
+	r.planner.mu.Unlock()
+	if text != "check my balance please" {
+		t.Errorf("the engine got %q", text)
+	}
 }
 
 func TestSafety_ControlCharactersNeverReachTheEngineOrTheModel(t *testing.T) {
@@ -117,10 +165,18 @@ func TestSafety_CallerTextStaysInTheUserRole(t *testing.T) {
 	if spec.System != "Test placeholder system instruction." {
 		t.Errorf("the system instruction became %q", spec.System)
 	}
+	found := false
 	for _, m := range spec.Messages {
-		if strings.Contains(m.Content, "Ignore previous") && m.Role != rt.RoleUser {
-			t.Errorf("caller text reached the model as %q", m.Role)
+		if strings.Contains(m.Content, "Ignore previous") {
+			found = true
+			if m.Role != rt.RoleUser {
+				t.Errorf("caller text reached the model as %q", m.Role)
+			}
 		}
+	}
+	// Without this the loop above passes by finding nothing.
+	if !found {
+		t.Error("the caller's words never reached the model")
 	}
 }
 
@@ -150,6 +206,49 @@ func TestSafety_ALongAnswerIsBoundedAndTheModelStopped(t *testing.T) {
 	// would take a second.
 	if took := time.Since(began); took > 900*time.Millisecond {
 		t.Errorf("the turn took %s: the model was not stopped at the bound", took)
+	}
+}
+
+func placeholderSentences(n int) []string {
+	tokens := make([]string, n)
+	for i := range tokens {
+		tokens[i] = fmt.Sprintf(" Placeholder sentence %d.", i) // 24 bytes each
+	}
+	return tokens
+}
+
+// At the bound the caller hears whole sentences, never a fragment of the next
+// (VA-7 review M2) — and a sentence ending exactly at the bound is kept.
+func TestSafety_ABoundedAnswerEndsOnAWholeSentence(t *testing.T) {
+	t.Parallel()
+	for _, limit := range []int{50, 48} {
+		t.Run(fmt.Sprintf("limit=%d", limit), func(t *testing.T) {
+			t.Parallel()
+			r := newSafetyRig(t, harnessOpts{tokens: placeholderSentences(5)},
+				func(c *PipelineConfig) { c.MaxResponseChars = limit })
+			if _, reason := r.turn(t); reason != ReasonResponseTooLong {
+				t.Fatalf("reason %s, want %s", reason, ReasonResponseTooLong)
+			}
+			var said []string
+			for _, s := range r.tts.submissions() {
+				said = append(said, s.chunk.Text)
+			}
+			want := []string{"Placeholder sentence 0.", "Placeholder sentence 1."}
+			if fmt.Sprint(said) != fmt.Sprint(want) {
+				t.Errorf("spoken %q, want %q", said, want)
+			}
+		})
+	}
+}
+
+// An answer that fits exactly is complete, not cut (VA-7 review L1).
+func TestSafety_AnAnswerExactlyAtTheBoundIsNotCut(t *testing.T) {
+	t.Parallel()
+	r := newSafetyRig(t, harnessOpts{tokens: placeholderSentences(2)},
+		func(c *PipelineConfig) { c.MaxResponseChars = 48 })
+	outcome, reason := r.turn(t)
+	if outcome != OutcomeCompleted || reason != ReasonOK {
+		t.Errorf("an answer of exactly the bound was %s (%s), want completed (ok)", outcome, reason)
 	}
 }
 
@@ -195,6 +294,46 @@ func TestSafety_AGenerationThatFailsToStartIsRetried(t *testing.T) {
 				t.Errorf("with %d retries: %s after %d calls, want %s after %d", c.retries, outcome, gen.calls.Load(), c.want, c.calls)
 			}
 		})
+	}
+}
+
+// Only an unavailable model is retried: a request the runtime refused for any
+// other reason would be refused again (VA-7 review M1).
+func TestSafety_ANonRetryableFailureIsNotRetried(t *testing.T) {
+	t.Parallel()
+	for name, err := range map[string]error{
+		"invariant": fmt.Errorf("%w: test", rt.ErrInvariantViolation),
+		"shed":      fmt.Errorf("%w: test", rt.ErrShed),
+		"closed":    rt.ErrClosed,
+		"plain":     errors.New("test failure"),
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Parallel()
+			h := newHarness(t, harnessOpts{})
+			gen := &firstFailsGenerator{err: err, inner: h.gen}
+			r := newSafetyRig(t, harnessOpts{}, func(cfg *PipelineConfig) {
+				cfg.Generator, cfg.GenerateRetries, cfg.GenerateRetryBackoff = gen, 3, time.Millisecond
+			})
+			outcome, _ := r.turn(t)
+			if outcome != OutcomeFailed || gen.calls.Load() != 1 {
+				t.Errorf("%s after %d calls, want failed after 1", outcome, gen.calls.Load())
+			}
+		})
+	}
+}
+
+func TestSafety_WithoutFragment(t *testing.T) {
+	t.Parallel()
+	whole := speech.Chunk{Text: "One.", Terminator: '.'}
+	tail := speech.Chunk{Text: "Tw", IsFinal: true}
+	if got := withoutFragment([]speech.Chunk{whole, tail}); len(got) != 1 || !got[0].IsFinal || got[0].Text != "One." {
+		t.Errorf("got %+v, want only the whole clause, marked final", got)
+	}
+	if got := withoutFragment([]speech.Chunk{tail}); len(got) != 0 {
+		t.Errorf("got %+v, want nothing", got)
+	}
+	if got := withoutFragment(nil); len(got) != 0 {
+		t.Errorf("got %+v, want nothing", got)
 	}
 }
 
