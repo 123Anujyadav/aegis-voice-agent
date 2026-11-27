@@ -27,8 +27,8 @@ func (r *deadlineRig) finalsSeen() int {
 	r.obs.mu.Lock()
 	defer r.obs.mu.Unlock()
 	n := 0
-	for _, seg := range r.obs.transcript {
-		if seg.IsFinal {
+	for i := range r.obs.transcript {
+		if r.obs.transcript[i].IsFinal {
 			n++
 		}
 	}

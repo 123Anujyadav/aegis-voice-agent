@@ -14,7 +14,7 @@
   - `voicesession`'s labels are its own declared codes (`TestMetrics_EveryLabelIsADeclaredCode`).
 - **Bounded cardinality.** Every label value is either a declared code or a configured provider id. The vocabulary is capped by test: at most 96 values in `voice`, and at most 20 in `voicesession`.
 
-## 2. The signals (ten from VA-10, two from VA-10.1)
+## 2. The signals (ten from VA-10, two from VA-10.1, one from VA-10.2)
 
 | Signal | Metric | Type, unit | Labels (values) | Recorded when |
 |---|---|---|---|---|
@@ -31,6 +31,7 @@
 | Call termination reason | `voicesession_calls_ended_total` | counter | `reason`: `call_ended`, `cancelled`, `crashed`, `no_approved_announcement`, `announcement_failed`, `inactivity`, `conversation_ended`, `escalated`, `transferred`, `fault_budget`, `pipeline_stopped` | A call ends, once |
 | Session speech first frame (VA-10.1) | `voice_speech_first_audio_seconds` | histogram, seconds; buckets 0.05–60 | `provider` (configured voice id), `outcome` (`completed`, `interrupted`, `failed`, `timeout`, `cancelled`) | Once per session speech (the announcement, prompts) that delivered a frame, at its end; see §2a |
 | Caller-perceived response latency (VA-10.1) | `voice_response_latency_seconds` | histogram, seconds; buckets 0.25, 0.5, **0.9**, **1.5**, **2.5**, 5, 10, 30 (ADR-0011's end-to-end p50/p95/p99) | `kind`: `answer`, `prompt` | The first frame of the response to a caller turn; see §2b |
+| Recognition latency (VA-10.2) | `voice_recognition_latency_seconds` | histogram, seconds; buckets 0.05, **0.12**, **0.25**, 0.5, 1, 2, 5, 10 (ADR-0011 hop 4's p50/p95) | `reason`: `ok`, `recognition_cut` | A caller turn takes its final transcript; see §2c |
 
 Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_seconds`, `voice_stt_final_seconds`, `voice_turns_completed_total{outcome}`, `voice_sessions_closed_total{reason}` (the pipeline's view of the end), and the flow-control counters.
 
@@ -64,6 +65,29 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
   - It is measured **inside this process**: from the end-of-speech decision to the frame handed to the media sink. It does **not** include the carrier and network on either side, the jitter buffers, or the caller's device (ADR-0011 hops 2, 3, 9, 10, 11), nor the endpointing delay before the endpoint is confirmed (hop 1).
   - With stand-in providers, as now, its values measure the stand-ins and the machine, never a provider or a real call.
 
+## 2c. Recognition latency: exact boundaries
+
+- **Start:** the same end of speech as §2b. That is the endpoint confirmed, or the recognition deadline when no endpoint was confirmed first, recorded for the recogniser's own turn. It is **read, not consumed**: the response latency still needs it.
+- **End:** the arrival, on the pipeline clock, of the final transcript the turn uses. That is the last final the recogniser delivered for its own turn; a late result stamped for an older turn is dropped (STT-P5) and is never the end. The recogniser closing its results afterwards is not part of it.
+- **Recorded:** once per turn, when the turn takes its final, labelled:
+  - `reason="ok"`: a final in the normal way;
+  - `reason="recognition_cut"`: the deadline cut off a caller still talking, and the final came within the grace.
+- **Not recorded:**
+  - **no end of speech:** a recogniser that finished before any end was confirmed;
+  - **no final:** a timeout at the end of the grace, a recogniser failure, a cancellation or a hang-up;
+  - **a final that arrived before the end of speech,** which has no positive duration. A streaming recogniser can finalise before the endpoint is confirmed; such turns are absent from this histogram rather than recorded as zero.
+
+  Every one of these outcomes is still counted, by reason, in `voice_recognition_seconds`.
+- **How it differs from §2b:** this is the recogniser's share of the caller's wait. §2b is all of it, to the first response frame: recognition, the plan, the model, synthesis and delivery.
+- **Tests:** `voice/recognition_latency_test.go`, fake clock, exact durations:
+  - normal (0.3 s) and delayed (1.2 s) finals;
+  - a final in the grace, and no final in the grace;
+  - a failing recogniser, and a hang-up;
+  - a late result from an older turn;
+  - two finals in one turn;
+  - consecutive turns;
+  - a final before the end of speech.
+
 ## 3. Aggregation
 
 - **Rates:** counters as rates over 5 min for alerting, 1 h for dashboards. Ratios are per turn (`voice_turns_started_total`) or per call (`voicesession_calls_started_total`).
@@ -74,7 +98,7 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
 
 | Hop | Budget p50 / p95 (ADR-0011) | Measured by | Measured value |
 |---|---|---|---|
-| STT final (hop 4) | 120 / 250 ms | `voice_stt_final_seconds` (from the recogniser opening, so it includes the caller's speech) | **None: no provider is active** |
+| STT final (hop 4) | 120 / 250 ms | `voice_recognition_latency_seconds` (end of speech to final, §2c); also `voice_stt_final_seconds` (from the recogniser opening, so it includes the caller's speech) | **None: no provider is active**. Stand-ins only, in tests |
 | Model first token (hop 6) | 250 / 550 ms | `voice_model_first_token_seconds` | **None** |
 | TTS first audio (hop 8) | 90 / 180 ms | `voice_tts_first_audio_seconds` | **None** |
 | Barge-in stop | 20 ms | `voice_barge_in_cancel_seconds` | Stand-ins only, in tests; not a provider measurement |
@@ -82,7 +106,7 @@ Also available: `voicesession_calls_started_total`, `voice_stt_first_partial_sec
 | Session speech first frame | No budget defined | `voice_speech_first_audio_seconds` | Stand-ins only, in tests |
 | Recognition deadline | 30 s + 2 s grace (configured, D1/D4) | `voice_recognition_seconds` | Configuration, not a budget |
 
-`voice_stt_final_seconds` runs from the recogniser opening, so it measures the caller's speaking time plus recognition. ADR-0011's hop 4 is the recognition after the end of speech. The pipeline now records the end of speech (§2b); a recognition-only measure from it to the final is a small follow-up once a real recogniser makes it meaningful.
+`voice_stt_final_seconds` runs from the recogniser opening, so it measures the caller's speaking time plus recognition. ADR-0011's hop 4 is the recognition after the end of speech, which `voice_recognition_latency_seconds` (VA-10.2) measures. It still excludes the endpointing delay before the end of speech is confirmed (hop 1).
 
 ## 5. Alert recommendations for staging (starting thresholds; revisit after measurement)
 
