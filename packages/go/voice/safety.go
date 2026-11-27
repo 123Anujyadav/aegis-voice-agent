@@ -78,24 +78,12 @@ const (
 	zeroWidthJoiner    = 0x200D
 )
 
-// clipText cuts s to at most n bytes, on a character boundary.
-func clipText(s string, n int) string {
-	if len(s) <= n {
-		return s
-	}
-	cut := n
-	for cut > 0 && !utf8.RuneStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
-}
-
 // boundTranscript applies MaxTranscriptChars, reporting whether it cut.
 func (p *Pipeline) boundTranscript(text string) (string, bool) {
 	if p.cfg.MaxTranscriptChars <= 0 || len(text) <= p.cfg.MaxTranscriptChars {
 		return text, false
 	}
-	return clipText(text, p.cfg.MaxTranscriptChars), true
+	return ClipText(text, p.cfg.MaxTranscriptChars), true
 }
 
 // generate starts the model, retrying a generation that FAILED TO START up to
@@ -162,7 +150,7 @@ func (s *synthesisSink) admit(text string) (string, bool, rune) {
 		s.chars += len(text)
 		return text, false, 0
 	}
-	kept := clipText(text, remaining)
+	kept := ClipText(text, remaining)
 	cut := text[len(kept):]
 	if strings.TrimSpace(cut) == "" {
 		s.chars += len(text)

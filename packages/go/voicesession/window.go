@@ -2,6 +2,7 @@ package voicesession
 
 import (
 	rt "github.com/callscreen/callscreen-platform/packages/go/runtime"
+	voice "github.com/callscreen/callscreen-platform/packages/go/voice"
 )
 
 // WindowLimits bound the call's context window. Defaults and their reasons:
@@ -88,17 +89,12 @@ func (w *window) clear() {
 	w.exchanges = nil
 }
 
-// clip truncates to at most n bytes, on a rune boundary.
+// clip truncates to at most n bytes, never inside a user-perceived character.
 func clip(s string, n int) string {
-	if n <= 0 || len(s) <= n {
+	if n <= 0 {
 		return s
 	}
-	cut := n
-	for cut > 0 && !runeStart(s[cut]) {
-		cut--
-	}
-	return s[:cut]
+	// The same cut as the pipeline's bounds: never inside a character, so a
+	// Devanagari syllable is kept whole or dropped whole (VA-8).
+	return voice.ClipText(s, n)
 }
-
-// runeStart reports whether b begins a UTF-8 sequence.
-func runeStart(b byte) bool { return b&0xC0 != 0x80 }
