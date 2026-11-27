@@ -256,6 +256,20 @@ type fakeTTS struct {
 	mu     sync.Mutex
 	faults map[int]string // by stream index, from 0: "crash" | "hang" | "refuse"
 	opened int
+	said   []string // every clause accepted, in order
+}
+
+// spoken returns every clause the voice accepted, in order.
+func (f *fakeTTS) spoken() []string {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]string(nil), f.said...)
+}
+
+func (f *fakeTTS) record(text string) {
+	f.mu.Lock()
+	f.said = append(f.said, text)
+	f.mu.Unlock()
 }
 
 func (f *fakeTTS) openedCount() int {
@@ -281,7 +295,7 @@ func (f *fakeTTS) OpenTTS(_ context.Context, cfg speech.TTSConfig) (speech.TTSSt
 		frames = 2
 	}
 	s := &ttsStream{
-		fault: fault, frames: frames, gap: f.gap, format: cfg.Format,
+		fault: fault, frames: frames, gap: f.gap, format: cfg.Format, record: f.record,
 		chunks: make(chan speech.Chunk, 64), audio: make(chan media.Frame, 64), done: make(chan struct{}),
 	}
 	go s.produce()
@@ -289,6 +303,7 @@ func (f *fakeTTS) OpenTTS(_ context.Context, cfg speech.TTSConfig) (speech.TTSSt
 }
 
 type ttsStream struct {
+	record func(string)
 	fault  string
 	frames int
 	gap    time.Duration
@@ -343,6 +358,7 @@ func (s *ttsStream) Synthesize(c speech.Chunk) error {
 	}
 	select {
 	case s.chunks <- c:
+		s.record(c.Text)
 		return nil
 	case <-s.done:
 		return speech.ErrSpeechSessionClosed
@@ -382,8 +398,24 @@ type fakeGenerator struct {
 	faults map[int]string // by call, from 0: "unavailable" (fails to start) | "midstream" | "stall"
 	calls  int
 
-	mu    sync.Mutex
-	specs []rt.GenerateSpec
+	// clock, when set, keeps the dispatcher's DEFAULT stall check
+	// (MaxChunkGap, 2 s) on this fake clock, so a test advances it exactly.
+	// Unset, the check is off and a stall ends only by the turn timeout.
+	clock *rt.FakeClock
+
+	mu      sync.Mutex
+	specs   []rt.GenerateSpec
+	streams []*tokenStream
+}
+
+// stream returns the token stream of generation i (from 0), or nil.
+func (g *fakeGenerator) stream(i int) *tokenStream {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if i < len(g.streams) {
+		return g.streams[i]
+	}
+	return nil
 }
 
 func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sinks ...rt.Sink) (*rt.Dispatcher, error) {
@@ -397,8 +429,13 @@ func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sink
 	}
 	dcfg := rt.DefaultDispatcherConfig()
 	dcfg.SinkWriteTimeout = 5 * time.Second
-	dcfg.MaxChunkGap = 0
-	d, err := rt.NewDispatcher(dcfg, nil, nil)
+	var clock rt.Clock
+	if g.clock != nil {
+		clock = g.clock
+	} else {
+		dcfg.MaxChunkGap = 0
+	}
+	d, err := rt.NewDispatcher(dcfg, clock, nil)
 	if err != nil {
 		return nil, err
 	}
@@ -419,6 +456,9 @@ func (g *fakeGenerator) Generate(ctx context.Context, spec rt.GenerateSpec, sink
 		// The model sends one token, then nothing, until it is stopped.
 		stream.stallAfter, stream.stop = 1, make(chan struct{})
 	}
+	g.mu.Lock()
+	g.streams = append(g.streams, stream)
+	g.mu.Unlock()
 	go func() { d.Run(ctx, stream) }()
 	return d, nil
 }
@@ -459,6 +499,19 @@ func (s *tokenStream) Recv() (rt.Chunk, error) {
 	c := rt.Chunk{Kind: rt.ChunkText, Text: s.tokens[s.pos], Index: s.pos}
 	s.pos++
 	return c, nil
+}
+
+// stopped reports whether the stream was closed: a stalled model released.
+func (s *tokenStream) stopped() bool {
+	if s.stop == nil {
+		return false
+	}
+	select {
+	case <-s.stop:
+		return true
+	default:
+		return false
+	}
 }
 
 func (s *tokenStream) Close() error {
@@ -510,6 +563,7 @@ type callOpts struct {
 	ttsFaults   map[int]string
 	tokens      []string
 	tokenGap    time.Duration
+	genClock    *rt.FakeClock  // the model's stall check on a fake clock, at its default gap
 	genFaults   map[int]string // by generation call, from 0
 	system      string         // the pipeline's system instruction
 	turnTimeout time.Duration
@@ -585,7 +639,7 @@ func newCall(t *testing.T, o callOpts) *call {
 		carrier = newFakeCarrier()
 		callLeg = carrier
 	}
-	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap, faults: o.genFaults}
+	gen := &fakeGenerator{tokens: o.tokens, gap: o.tokenGap, faults: o.genFaults, clock: o.genClock}
 	s, err := New(Config{
 		Leg: callLeg, Conversation: conv, Prompts: o.prompts, Silence: o.silence,
 		FaultBudget: o.faultBudget, Window: o.window,
