@@ -1,6 +1,7 @@
 # Text-size policy: one unit for every bound (VA-8 §3)
 
-- **Status:** RECOMMENDATION for owner confirmation, 2026-11-27.
+- **Status:** **D5–D7 APPROVED and IMPLEMENTED** (VA-9, 2026-11-27). Every text limit now counts Unicode code points, and the approved numbers are unchanged; see §7. §1–§3 describe the state before VA-9 and the comparison that led to the decision.
+- **Was:** RECOMMENDATION for owner confirmation, 2026-11-27.
   - **Changed now (a defect fix, no change of meaning):** every cut is made at a boundary that splits no user-perceived character (`voice.ClipText`).
   - **Not changed:** the counting unit (bytes), the configuration fields, their defaults and what they mean. Changing the unit changes the meaning of owner-approved limits, so it waits for D5–D7 (§6).
 
@@ -74,7 +75,7 @@ Whatever the unit, the **cut** must keep characters whole; that is now done for 
 - `voicesession/window_test.go`: the window keeps a Hindi side whole or cuts it on a whole character.
 - Mutation check: with the whole-character back-off removed, 19 assertions fail.
 
-## 6. Owner decisions needed
+## 6. Owner decisions (approved 2026-11-27)
 
 | # | Decision | Recommendation |
 |---|---|---|
@@ -83,3 +84,18 @@ Whatever the unit, the **cut** must keep characters whole; that is now done for 
 | **D7** | Accept the cost change for Indic languages under D5 | Accept: about 2–3× today's model tokens for Hindi context at the same limits, still bounded per call and in memory only |
 
 After D5–D7, the change is one commit: `ClipText` gains a code-point bound, the three places that count (`boundTranscript`, `admit`, the window) switch to it, tests are updated, and `PROVIDER-CONTRACTS.md` is corrected.
+
+## 7. As implemented (VA-9)
+
+- **D5, code points everywhere:**
+  - `voice.ClipText(s, maxChars)` counts code points and still cuts only on a whole user-perceived character;
+  - the transcript bound (`boundTranscript`) and the answer bound (`admit`) count code points;
+  - the session's context window counts code points: each side, and the total.
+  - The approved numbers are unchanged: 6 exchanges, 4,000 in all, 1,000 per side. A byte count is no longer a user-facing limit anywhere.
+- **D6, `voice.Config` as the outer ceiling.** `Config.ApplyTextCeiling(pc)` lowers a pipeline's `MaxTranscriptChars` and `MaxResponseChars` to the configuration's, and fills them if the pipeline leaves them unbounded. Text over a limit is cut, never refused. Configuration compatibility is preserved: same fields, same defaults (4,096 and 8,192), same validation (positive). Only the documented meaning changed, from "refused" to "an outer ceiling, cut".
+- **D7.** The cost is accepted; nothing was activated. No model runs, and paid inference stays unauthorised.
+- **Tests:**
+  - `voice/textbound_test.go`: every earlier case restated in code points, with properties checked at every bound.
+  - `TestSafety_AHindiTranscriptWithinItsCharacterLimitIsWhole`: about 700 code points (over 1,000 bytes) reach the engine whole.
+  - `TestConfig_TheTextLimitsAreAnOuterCeiling`.
+  - `voicesession/text_e2e_test.go`: Hindi within 1,000 characters and over 1,000 bytes is whole end to end. Hindi over 1,000 characters is cut to at most 1,000 on a whole character. English and mixed text are whole. The model and the window always hold the same prefix of what was said, with nothing added.

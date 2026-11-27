@@ -1,6 +1,6 @@
 # Recognition deadline: design for owner confirmation (VA-8 §1)
 
-- **Status:** PROPOSED, 2026-11-27. **Not implemented.** The owner suggested 30 seconds as a starting value. It is **not** assumed approved: no code applies a recognition deadline until the owner confirms decisions D1–D4 in §7.
+- **Status:** **APPROVED and IMPLEMENTED** (VA-9, 2026-11-27). The owner approved D1–D4 as recommended in §7, with the additional D2 requirements recorded in §8. §1 describes recognition as it was before VA-9; §8 records what was built and where it differs from §5.
 - **Scope:** `packages/go/voice` (the pipeline) and `packages/go/voicesession` (the call). No frozen module changes, and no provider is involved: every check runs on stand-ins with a fake clock.
 
 ## 1. How recognition works today (as built)
@@ -74,7 +74,7 @@ Option A is recommended. The value is the caller's whole turn, pauses included, 
 - The pipeline returns to `listening`; the session re-arms its silence timer; the next onset opens a new turn with a new recogniser, picked by the router (a tripped breaker moves to another provider).
 - What the caller hears and whether the fault budget is charged are D3.
 
-## 5. Proposed configuration (exact, pending D1–D4)
+## 5. Proposed configuration (as proposed; as built in §8)
 
 ```go
 // packages/go/voice — PipelineConfig
@@ -111,7 +111,7 @@ defaultMaxUtterance = 30 * time.Second // D1 — PENDING OWNER CONFIRMATION
 9. The session counts the outcome in its summary and acts as D3 decides; nothing is logged that contains caller words.
 10. Race-clean under `-race -shuffle=on`, 20 runs.
 
-## 7. Owner decisions needed
+## 7. Owner decisions (approved 2026-11-27)
 
 | # | Decision | Recommendation |
 |---|---|---|
@@ -121,3 +121,49 @@ defaultMaxUtterance = 30 * time.Second // D1 — PENDING OWNER CONFIRMATION
 | **D4** | `RecognitionFinalGrace` | **2 s** (ADR-0011's STT hop is 120/250 ms; 2 s is generous for finalisation without being perceptible as a second dead air) |
 
 After confirmation, implementation is one scoped commit in `voice` (deadline, grace, report, metric, reason code) and one in `voicesession` (configuration, D2/D3 handling, summary), each test-first against §6.
+
+## 8. As implemented (VA-9)
+
+**Configuration, as built:**
+
+| Setting | Where | Value |
+|---|---|---|
+| `PipelineConfig.MaxUtteranceDuration` | `voice` | Zero means no deadline (the pipeline's own default, so no other user changes behaviour); otherwise 5 s to 120 s |
+| The session's default | `voicesession` (`defaultMaxUtterance`) | **30 s** (D1), applied when the configuration leaves it zero; configurable through `Config.Pipeline.MaxUtteranceDuration` |
+| `PipelineConfig.RecognitionFinalGrace` | `voice` (`defaultRecognitionFinalGrace`) | **2 s** (D4) when zero; at most 10 s |
+
+The session needs no field of its own: the pipeline's value is the configuration, and the session supplies the 30 s default, as it already does for the text limits. Negative or out-of-range values are refused by `NewPipeline`.
+
+**Where it differs from §4 and §5:**
+- **When the deadline starts.** The deadline starts when the turn's recogniser is open, just after the speech onset, and before the session is seen transcribing. Anyone who observes a turn transcribing therefore knows its deadline is running. The grace likewise starts before the recogniser is told the audio has ended.
+- **One clock for both timers.** The session's silence timer now runs on the pipeline's clock (`Config.Pipeline.Clock`), like the deadline. They are separate timers and never run at once: silence counts only while the floor is the caller's and nobody is talking, and the deadline only while the caller is talking.
+- **The recogniser ending early.** A recogniser that ends its results after the deadline but without a final is a timeout, like one that never finishes. Before the deadline the same ending is silence, as before.
+
+**Reporting (codes and counts only; no caller words anywhere):**
+
+| Case | TurnReport | Session summary | Metric | Caller hears |
+|---|---|---|---|---|
+| Final within the grace | `completed`, `RecognitionCut: true` | `RecognitionCuts` | `voice_recognition_deadlines_total{reason="recognition_cut"}` | The answer |
+| No final, segments heard | `timeout`, stage `recognise`, `recognition_timeout` | `RecognitionTimeouts` | `{reason="recognition_timeout"}` | AP-1; **not charged** |
+| No final, nothing at all | `timeout`, stage `recognise`, `recognition_no_result` | `RecognitionTimeouts`, `RecognitionNoResults` | `{reason="recognition_no_result"}`, plus `voice_provider_failures_total` and a router failure report | AP-1 and **charged** to the fault budget; beyond it, AP-END and the end of the call |
+| Hang-up or cancellation | `cancelled` | — | — | Nothing; never charged |
+
+**D2: a cut transcript, and the risk it carries.**
+- The words the recogniser heard reach the engine exactly as heard. They are passed as complete (not `Truncated`), held to `MaxTranscriptChars`, and nothing is ever appended. The cut is recorded on the turn report, on the summary and on the metric.
+- **Risk:** a caller cut off at 30 s may not have finished. The engine plans on what was said, so the agent can answer part of a request, or a request whose qualifying clause never arrived (for example, "please don't call me again unless…"). This is the accepted trade-off against asking a caller to repeat a 30-second answer into the same cut (§7, D2). It should be watched through `RecognitionCuts` once real calls run.
+
+**Acceptance criteria (§6) and their tests:**
+
+| # | Test |
+|---|---|
+| 1 | The whole `voice` suite passes with no deadline configured |
+| 2, 8 | `voice/deadline_test.go` `TestDeadline_EndsTheCallersAudioAtTheDeadline`: not at 29.999 s, then at 30 s; later frames reach no recogniser, open no turn and do not fail the call |
+| 3 | `TestDeadline_AFinalWithinTheGraceRunsTheTurnAsComplete`, `TestDeadline_ACutTranscriptStaysWithinItsBound`; `voicesession` `TestDeadlineCall_ACutTurnIsAnsweredOnWhatWasHeard` |
+| 4, 5 | `TestDeadline_NoFinalInTheGraceIsATimeoutAndTheNextTurnIsAnswered` (the grace is exact; partials within it are accepted; late results are rejected; the next turn is answered); `TestDeadline_ARecogniserEndingWithoutAFinalAfterTheDeadlineIsATimeout` |
+| 6 | `TestDeadline_ARecogniserThatProducedNothingHasFailed` |
+| 7 | `TestDeadline_AHangUpIsOnlyAHangUp`; `TestDeadlineCall_AHangUpIsNeverCharged` |
+| 9 | `TestDeadlineCall_NothingRecognisedIsAP1AndCharged`, `…_RepeatedNothingEndsTheCallOnTheBudget`, `…_ARecogniserHearingTheCallerIsNotCharged` |
+| 10 | `-race -shuffle=on`, repeated (see the VA-9 report) |
+| Also | `TestDeadline_ARecogniserIgnoringCancellationIsReleased`, `TestDeadline_ATurnEndingInTimeIsNotCut`, `TestDeadline_TheConfigurationIsValidated`, `TestDeadlineCall_SilenceAndRecognitionAreSeparateTimers`, `TestDeadlineCall_TheDeadlineIsConfigurable` |
+
+**Resources.** At the end of the grace the pipeline closes the stream and stops reading it. A provider that ignores the close cannot hold the turn, the call or any pipeline goroutine. It can only leak its own goroutine, which the port's `Close` contract forbids.

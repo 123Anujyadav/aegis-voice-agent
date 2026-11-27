@@ -45,8 +45,11 @@
   - control characters and the line and paragraph separators U+2028/U+2029 become spaces;
   - every invisible format character (Unicode category Cf) is removed: the bidirectional controls that could spoof a later display (including U+061C), zero-width spaces, the byte-order mark, the soft hyphen, and the tag characters U+E0000–U+E007F that can smuggle hidden text into a model's input;
   - the zero-width non-joiner and joiner (U+200C/U+200D) are **kept**, because Indic scripts need them.
-- **Bounds count bytes:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count UTF-8 bytes. For English that is characters. A visible Hindi character averages about 4.4 bytes, so 1,000 allows about 230 (measured; `TEXT-SIZE-POLICY.md` §2). The session counts each cut transcript (`Summary.TranscriptCuts`).
-- **Cuts keep characters whole** (`voice.ClipText`, VA-8). A cut never splits a Devanagari syllable or any other user-perceived character. It never comes before a vowel sign or other mark, a joiner or an emoji modifier, and never after a ZWJ. It never comes between a virama and the consonant it joins, which applies to the six scripts Unicode 15.1 joins so; a word ending in a virama ends there. The unit (bytes, code points or characters) awaits owner decisions D5–D7 in `TEXT-SIZE-POLICY.md`.
+- **Bounds count characters:** `MaxTranscriptChars` and `MaxResponseChars`, like the context window, count Unicode code points (owner decision D5, VA-9). Bytes, which gave a Hindi caller about a quarter of an English caller's room, are no longer a user-facing limit. The session counts each cut transcript (`Summary.TranscriptCuts`).
+- **The recognition deadline** (VA-9, D1–D4; `RECOGNITION-DEADLINE-DESIGN.md` §8). A caller turn is bounded at 30 s from its recogniser opening. At the deadline the caller's audio ends; the recogniser has a 2 s grace to finalise, and is then closed and never read again.
+  - A final in the grace is answered as complete, recorded as `RecognitionCut`.
+  - No final is a timeout at recognition, followed by AP-1. It is charged to the fault budget only when the recogniser produced nothing.
+- **Cuts keep characters whole** (`voice.ClipText`, VA-8). A cut never splits a Devanagari syllable or any other user-perceived character. It never comes before a vowel sign or other mark, a joiner or an emoji modifier, and never after a ZWJ. It never comes between a virama and the consonant it joins, which applies to the six scripts Unicode 15.1 joins so; a word ending in a virama ends there. The cut counts code points (D5).
 - **Confidence:** passed to the engine; unknown confidence is mapped to 1.0 (G1).
 - **A recogniser that reports a failure:** a failed turn, not silence (G10).
 - **Provider health:** a successful recognition is reported to the router's circuit breaker. Recovery on the next turn comes from the router.
@@ -166,8 +169,7 @@
 
 ### Known gaps, not fixed here
 
-- **No recognition timeout.** `TurnTimeout` starts at the plan; a recogniser that accepts audio but never produces a final holds the turn open until the caller hangs up. **Designed, awaiting owner decisions D1–D4:** `RECOGNITION-DEADLINE-DESIGN.md`.
-- **`voice.Config.MaxTranscriptChars`** (the provider configuration, which refuses) is distinct from `PipelineConfig.MaxTranscriptChars` (which cuts) and is not yet wired. **Recommendation, awaiting D5–D7:** `TEXT-SIZE-POLICY.md` §4.
+- **Closed by VA-9:** the recognition deadline (D1–D4) and one text policy (D5–D6), with `voice.Config`'s limits an outer ceiling applied by `ApplyTextCeiling`. See `RECOGNITION-DEADLINE-DESIGN.md` §8 and `TEXT-SIZE-POLICY.md` §7.
 
 ### Closed by VA-8 (deterministic tests, `voice/races_va8_test.go`)
 
