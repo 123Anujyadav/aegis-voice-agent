@@ -139,7 +139,7 @@
 - **End to end:** p50 ≤ 900 ms, p95 ≤ 1,500 ms, p99 ≤ 2,500 ms.
 - **Barge-in:** 20 ms from detection to the output stopping.
 - **Overlap rules:** recognition runs during endpointing; synthesis starts on the first complete clause while the model is still generating (§5.3, §12).
-- **Local evidence:** only the barge-in abort budget is measured locally, in `voice` tests. **No provider latency has been measured**, because no provider is active. These are budgets, not results.
+- **Local evidence:** only barge-in **orchestration** latency is measured locally, with stand-in providers: detection to the controller returning (`TestBargeIn_MeasuresOrchestrationLatency`), below clock resolution. **The 20 ms end-to-end barge-in budget has not been measured,** since it runs from VAD detection to the outbound frames stopping and includes real detection, `media-relay` and the carrier leg. **No provider latency has been measured**, because no provider is active. These are budgets, not results.
 
 ## 5. What the contract found (VA-7)
 

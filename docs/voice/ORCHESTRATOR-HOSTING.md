@@ -29,10 +29,10 @@
 
 ## 3. What has to be decided first (an ADR, owner and architecture sign-off)
 
-ADRs are immutable once accepted, and changing one needs architecture sign-off (`CODEOWNERS:102`; `ARCHITECTURE_FREEZE.md` §6). So a new ADR is required: "Hosting the voice session orchestrator, and the in-process voice pipeline". It must settle the following.
+ADRs are immutable once accepted, and changing one needs architecture sign-off (`.github/CODEOWNERS:100-101`; `ARCHITECTURE_FREEZE.md` §6). So a new ADR is required: "Hosting the voice session orchestrator, and the in-process voice pipeline". It must settle the following.
 
 1. **In-process AI versus the Python AI tier.**
-   - The C4 view has `session-orchestrator` calling Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network: "Go for the telephony plane, Python for the AI tier" (`c4-container.md:115-120`).
+   - The C4 view has `session-orchestrator` calling Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network: "Go for the telephony plane, Python for the AI tier" (`c4-container.md:116-120`; the gateways themselves at :35-37, :62-72, :147-149).
    - `voicesession` runs Go `voice.Pipeline` in-process, which reaches providers through `speech` and the runtime dispatcher.
    - Either the ADR accepts in-process Go providers for this path, or the pipeline's provider ports are pointed at the gateways. The ports allow both.
 2. **Where VAD and barge-in run.**
@@ -60,10 +60,10 @@ ADRs are immutable once accepted, and changing one needs architecture sign-off (
   - mTLS between services with IRSA identity (`trust-boundaries.md:76`).
   - No service mesh has been chosen.
 - **Authentication:**
-  - The shared middleware does none ("the unverifying AuthMiddleware and RequireRole stubs were removed", `middleware.go:1-4`).
+  - The shared middleware does none ("the unverifying AuthMiddleware and RequireRole stubs were removed", `packages/go/middleware/middleware.go:1-4`).
   - The service exposes only health and readiness, and takes calls from the telephony plane over the internal bus. No external API.
 - **Coverage:**
-  - The critical-module gate is ≥ 90% (`ARCHITECTURE_FREEZE.md:94`).
+  - The critical-module gate is ≥ 90% (`ARCHITECTURE_FREEZE.md:93-96`).
   - `voicesession` is at 81.8%. The gate applies to the service, but the orchestrator logic is in the library, so its tests should be raised to 90% before it is wired.
 - **CI:** the service is already in `go.work`. `voicesession` should join hardening (see [`CI-HARDENING-VOICESESSION.md`](CI-HARDENING-VOICESESSION.md)).
 - **Contracts:** none exist for session orchestration, media streaming or call control (`contracts/proto` holds only common types). The `CallLeg` adapter needs one.

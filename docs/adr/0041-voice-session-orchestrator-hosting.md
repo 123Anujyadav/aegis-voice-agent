@@ -6,6 +6,8 @@
   - ADR-0002 (service shape) and ADR-0005 (VAD in `media-relay`);
   - ADR-0004 (where the carrier's media WebSocket lands: see §5.4);
   - the C4 container view (`docs/architecture/c4-container.md`: the AI tier and live state in Redis).
+- **Also potentially affected (scope to be settled by the review and the owner, not claimed here):** ADR-0005's placement of the recogniser in `asr-gateway` (:14, :76-77); ADR-0006 and ADR-0007, which place generation in `ai-orchestrator` and synthesis in `tts-gateway`; ADR-0011's hop owners (hops 1 and 4–8). See the [review handoff](reviews/0041-human-review-handoff.md) §4.
+- **Frozen decisions:** ADR-0002, 0004, 0005, 0006, 0007 and 0011 are frozen (`ARCHITECTURE_FREEZE.md` §1, §6). This ADR does **not** assume that amending them is permitted. How §6 applies (supersession in part, a fired review trigger, diagrams in the same pull request, invariant sign-off) is an open question for the reviewer and the owner: handoff §3.
 - **Trust boundary B2** (`trust-boundaries.md:74`) is deliberately **not** changed (§5.4).
 - **Related:**
   - ADR-0011 (latency budget), ADR-0012 (privacy), ADR-0017 (voice service wiring);
@@ -18,10 +20,10 @@
   - Telephony arrives through a `CallLeg` port. Call state is in memory for one call.
 - **Nothing hosts it.** `services/go/session-orchestrator` is an empty scaffold ("No runners exist at Phase 2") on Go 1.23.
 - **The architecture documents predate the Go voice stack:**
-  - `c4-container.md:115-120`: "Go for the telephony plane, Python for the AI tier".
-  - The orchestrator calls Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network, and keeps live state in Redis (:52, :92).
+  - `c4-container.md:116-120`: "Go for the telephony plane, Python for the AI tier".
+  - The orchestrator calls Python `asr-gateway`, `ai-orchestrator` and `tts-gateway` over the network (`c4-container.md:35-37`, :62-72, :147-149), and keeps live state in Redis (:52, :92).
   - ADR-0005 (:79-80) puts VAD in `media-relay`.
-  - Carrier media lands in `telephony-gateway` according to `c4-container.md:129-130` and trust boundary B2 (`trust-boundaries.md:74`: "CPaaS → `telephony-gateway` … WSS with mutual auth"), but in `media-relay` according to ADR-0004 (:68-72).
+  - Carrier media lands in `telephony-gateway` according to `c4-container.md:129-130` and trust boundary B2 (`trust-boundaries.md:74`: "CPaaS → `telephony-gateway` … WSS with mutual auth"), but in `media-relay` according to ADR-0004 (:66-69).
 - **The owner prefers `session-orchestrator` as the host** (2026-11-21) and asked for this ADR to settle four questions.
 
 ## 2. Problem statement
@@ -41,7 +43,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
   - nothing records by default (ADR-0012 §5.2);
   - conversation context is per-call and in memory (owner, VA-5).
 - **Draining:** stateful, long-lived sessions drain rather than terminate (`deployment.md:105,118-131`; ADR-0008 C5).
-- **Coverage:** `session-orchestrator` is a critical module with a ≥ 90% coverage gate (`ARCHITECTURE_FREEZE.md:94-95`).
+- **Coverage:** `session-orchestrator` is a critical module with a ≥ 90% coverage gate (`ARCHITECTURE_FREEZE.md:93-96`).
 - **Frozen modules** (`telephony`, `media`, `speech`, `conversation`, …) are not changed.
 
 ## 4. Considered options
@@ -117,7 +119,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 
 - **Internal only:** the only public ingress is `edge-api` plus the CPaaS media exception, which still lands in `telephony-gateway` (B2 unchanged).
 - **mTLS and IRSA** on the call-control stream (`trust-boundaries.md:76`). No service mesh has been chosen; that remains open.
-- **No authentication middleware exists** (`middleware.go:1-4`). The service exposes no external API.
+- **No authentication middleware exists** (`packages/go/middleware/middleware.go:1-4`). The service exposes no external API.
 - **No content leaves the process:** no logs, events or stores carry words or audio (I7, I9, `voicesession` design).
 
 ## 11. Cost impact
@@ -129,7 +131,9 @@ Where does a call's orchestration run, and where do its audio processing, speech
 ## 12. Performance impact
 
 - Removes the network hops between the orchestrator and recognition and synthesis for in-process or local providers.
-- Barge-in stays in-process; the measured abort budget is 20 ms in `voice`.
+- Barge-in stays in-process, beside the output writer.
+- **What has been measured:** only the orchestration step, locally, with stand-in providers: detection to the controller returning (`TestBargeIn_MeasuresOrchestrationLatency` in `voice`; likewise `TestBargeIn_LatencyIsWithinFrozenBudget` in `speech`, `docs/speech/BARGE_IN.md:98-114`). Both are below clock resolution (about 1 ms).
+- **What has not been measured:** the 20 ms budget itself (ADR-0004:205-207, ADR-0011:83: VAD detecting caller speech to the outbound frames stopping), which includes real detection, `media-relay` and the carrier leg. The §16 staging trigger is what would measure it.
 - The orchestration hop (ADR-0011 hop 5) stays within one process.
 
 ## 13. Scalability impact
@@ -143,7 +147,7 @@ Where does a call's orchestration run, and where do its audio processing, speech
 None from production: nothing is deployed.
 
 On acceptance, these steps follow, each separately approved:
-1. Correct the C4 view (AI tier, Redis) and the ADR-0004 (media path) and ADR-0005 (VAD) text by amendment records. B2 needs no change.
+1. Record the change to the C4 view (AI tier, Redis), ADR-0002, ADR-0004 (media path) and ADR-0005 (VAD), plus any further scope the owner settles in O1, in the form `ARCHITECTURE_FREEZE.md` §6 requires. Rule 1 forbids editing an accepted ADR, and rule 4 puts diagram changes in the same pull request. The owner decides the form (O2c); this ADR does not assume "amendment records" are permitted. B2 needs no change.
 2. Upgrade the service to Go 1.25 and add a `Runner` with a fake `CallLeg`.
 3. Move the call-control contract into `contracts/proto`, with code generation.
 4. Build a `media-relay` adapter when telephony is authorised (P1-38, X4 and the carrier choice are blocked).
@@ -154,9 +158,9 @@ On acceptance, these steps follow, each separately approved:
 |---|---|
 | A process crash drops live calls | Draining, PDBs, per-pod session limits; acceptable for screening |
 | Session affinity is mis-routed | The call-control stream is per call and opened by `media-relay` to one pod, which holds it for the call's life |
-| The internal media forward adds latency | Measured as part of hops 2 and 10; the trigger in §16 applies |
+| The internal media forward adds latency | Not yet measured, and ADR-0011 allocates it no hop of its own (hops 2 and 10 belong to the carrier and `telephony-gateway`). To be measured in staging; the trigger in §16 applies |
 | Heavier pods | HPA on sessions; local models only with approval |
-| Architecture drift between docs | This ADR corrects C4, ADR-0004 and ADR-0005 together |
+| Architecture drift between docs | On acceptance, the affected frozen records and diagrams change together, in the form §6 of `ARCHITECTURE_FREEZE.md` requires (§14 step 1) |
 
 ## 16. Future review trigger
 
@@ -170,5 +174,25 @@ Any of:
 
 - `docs/voice/ORCHESTRATOR-HOSTING.md` (the evidence survey, 2026-11-21)
 - `docs/architecture/c4-container.md`, `deployment.md`, `trust-boundaries.md`, `voice-pipeline.md`
-- ADR-0002, 0004, 0005, 0008, 0011, 0012, 0017
+- ADR-0002, 0004, 0005, 0006, 0007, 0008, 0011, 0012, 0017
+- `ARCHITECTURE_FREEZE.md` §3 (invariants) and §6 (changing a frozen decision)
 - `packages/go/voicesession`; `docs/voice/CALL-CONTROL-CONTRACT.md`
+- Review packet: [`reviews/0041-human-review-handoff.md`](reviews/0041-human-review-handoff.md); owner decision record: [`../voice/ADR-0041-O1-O3-DECISION-RECORD.md`](../voice/ADR-0041-O1-O3-DECISION-RECORD.md)
+
+## Approval record
+
+Not recorded: this ADR is **Proposed**. Every field below is required before the status may change, and every row is blank on purpose. The owner's working form, with the decisions, is [`ADR-0041-O1-O3-DECISION-RECORD.md`](../voice/ADR-0041-O1-O3-DECISION-RECORD.md).
+
+| Field                    | Record |
+| ------------------------ | ------ |
+| Decision                 |        |
+| Classification           |        |
+| Version                  |        |
+| Review trigger           |        |
+| Owner decision           |        |
+| Independent human review |        |
+| Invariant sign-offs      |        |
+| Other approvals          |        |
+| AI involvement           | Drafted by Claude Code (AI). The packet corrections (VA-10.5B) are AI-prepared. No AI review counts as the independent human review. |
+| Does not                 |        |
+| Supersedes               |        |
