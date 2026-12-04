@@ -96,7 +96,7 @@ class SignOutAuthenticatorTest {
             onProof()
             "proof-${proofCount.incrementAndGet()}"
         }
-        val client = IdentityClient(server.url("/").toString(), proofs, httpClient = http)
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
         return IdentityAuthenticator(
             client,
             store,

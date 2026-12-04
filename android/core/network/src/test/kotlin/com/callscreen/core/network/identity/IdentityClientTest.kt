@@ -42,7 +42,7 @@ class IdentityClientTest {
     @AfterEach
     fun stop() = server.shutdown()
 
-    private fun origin() = server.url("/").toString().trimEnd('/')
+    private fun origin() = server.ipv4Origin().trimEnd('/')
 
     private fun client(integrity: IntegrityTokens = IntegrityTokens { null }, http: OkHttpClient = IdentityClient.defaultHttpClient()) =
         IdentityClient(origin(), proofSource, integrity, http)

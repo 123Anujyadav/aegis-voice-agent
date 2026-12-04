@@ -85,7 +85,7 @@ class IdentityAuthenticatorTest {
     private fun authenticator(): IdentityAuthenticator {
         val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build()
         val proofs = DeviceProofs { _, _ -> if (keyFails) throw java.security.ProviderException("keystore unavailable") else "proof" }
-        val client = IdentityClient(server.url("/").toString(), proofs, httpClient = http)
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
         return IdentityAuthenticator(
             client, store, nowSeconds = { now }, io = Dispatchers.IO,
             deviceKeyThumbprint = { thumbprint }, operationIds = { op(++operations) },

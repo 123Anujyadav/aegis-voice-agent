@@ -45,7 +45,7 @@ class IdentityClientClockTest {
     fun stop() = server.shutdown()
 
     private fun client(withClock: Boolean = true) =
-        IdentityClient(server.url("/").toString(), proofs, proofClock = if (withClock) clock else null)
+        IdentityClient(server.ipv4Origin(), proofs, proofClock = if (withClock) clock else null)
 
     private fun httpDate(epochSeconds: Long): String =
         SimpleDateFormat("EEE, dd MMM yyyy HH:mm:ss 'GMT'", Locale.US).apply { timeZone = TimeZone.getTimeZone("GMT") }

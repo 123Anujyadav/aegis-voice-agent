@@ -64,7 +64,7 @@ class GoogleSignInAuthenticatorTest {
         // The real factory signs only https URLs; the local fake is plain http on
         // loopback and does not check htu, so the scheme is rewritten for it.
         val proofs = DeviceProofs { method, htu -> device.proof(method, htu.replaceFirst("http://", "https://")) }
-        val client = IdentityClient(server.url("/").toString(), proofs, httpClient = http)
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
         return IdentityAuthenticator(client, store, nowSeconds = { now }, io = Dispatchers.IO, googleNonces = googleNonces)
     }
 
