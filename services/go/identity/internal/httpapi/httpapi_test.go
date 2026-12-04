@@ -670,6 +670,13 @@ func TestHTTP_ErrorMapping(t *testing.T) {
 		{app.ErrTokenIssuanceUnavailable, 503, "ERR_TEMPORARILY_UNAVAILABLE"},
 		{context.DeadlineExceeded, 503, "ERR_TEMPORARILY_UNAVAILABLE"},
 		{app.ErrAccessTokenIssuance, 500, "ERR_INTERNAL"},
+		// Independent AI review of #328, finding 4: the store and recovery
+		// errors, plain and wrapped as the service returns them.
+		{app.ErrRefreshRecoveryUnavailable, 503, "ERR_TEMPORARILY_UNAVAILABLE"},
+		{app.ErrIdentityStoreUnavailable, 503, "ERR_TEMPORARILY_UNAVAILABLE"},
+		{fmt.Errorf("%w: %w", app.ErrAccessTokenIssuance, fmt.Errorf("%w: %w", app.ErrIdentityStoreUnavailable, errors.New("connection reset"))), 503, "ERR_TEMPORARILY_UNAVAILABLE"},
+		{fmt.Errorf("%w: %w", app.ErrAccessTokenIssuance, app.ErrInvalidToken), 401, "ERR_INVALID_TOKEN"},
+		{app.ErrInvalidRefreshOperation, 400, "ERR_INVALID_INPUT"},
 		{errors.New("anything else"), 500, "ERR_INTERNAL"},
 		{nil, 500, "ERR_INTERNAL"},
 	} {

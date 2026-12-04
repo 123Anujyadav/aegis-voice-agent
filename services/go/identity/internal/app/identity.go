@@ -1641,8 +1641,14 @@ func (s *IdentityService) issueBoundAccessToken(ctx context.Context, sessionID s
 		return "", ErrTokenIssuanceUnavailable
 	}
 	stored, err := s.repo.GetSession(ctx, sessionID)
-	if err != nil {
+	if errors.Is(err, ErrInvalidToken) {
+		// A session that vanished since it was checked is a dead session.
 		return "", err
+	}
+	if err != nil {
+		// A store that cannot answer is 503, not 500: the client retries
+		// (independent AI review of #328, finding 1).
+		return "", fmt.Errorf("%w: %w", ErrIdentityStoreUnavailable, err)
 	}
 	if stored.IsRevoked || time.Now().After(stored.ExpiresAt) || stored.DeviceKeyThumbprint == "" {
 		return "", ErrAccessTokenIssuance

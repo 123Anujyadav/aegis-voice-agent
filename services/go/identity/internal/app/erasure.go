@@ -148,7 +148,8 @@ func (s *IdentityService) DeleteAccountWithDeviceProof(ctx context.Context, sess
 		return s.repeatedDeletion(ctx, repo, sessionID, method, proof)
 	}
 	if err != nil {
-		return err
+		// 503, not 500 (independent AI review of #328, finding 1).
+		return fmt.Errorf("%w: %w", ErrIdentityStoreUnavailable, err)
 	}
 	if session.IsRevoked || time.Now().After(session.ExpiresAt) {
 		return ErrInvalidToken
@@ -199,7 +200,7 @@ func (s *IdentityService) repeatedDeletion(ctx context.Context, repo ErasureRepo
 	}
 	thumbprint, found, err := repo.ErasureReceipt(ctx, sessionID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrIdentityStoreUnavailable, err)
 	}
 	if !found || verified.JKT != thumbprint {
 		return ErrInvalidToken
@@ -213,7 +214,7 @@ func (s *IdentityService) repeatedDeletion(ctx context.Context, repo ErasureRepo
 func receiptAnswer(ctx context.Context, repo ErasureRepository, sessionID, jkt string) error {
 	thumbprint, found, err := repo.ErasureReceipt(ctx, sessionID)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrIdentityStoreUnavailable, err)
 	}
 	if !found || thumbprint != jkt {
 		return ErrInvalidToken
