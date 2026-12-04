@@ -617,6 +617,11 @@ func (p *Process) CloseStdin() error {
 // Lines yields the child's stdout, one line at a time. Closed when the child's
 // stdout ends.
 //
+// Every line the child wrote is delivered, even after the child has exited:
+// the reader does not stop when the child does. So a caller that stops
+// reading must call [Process.Stop]; Stop is what releases the reader
+// goroutine (and its pipe) when nobody drains this channel.
+//
 // Closed immediately when RawStdout is set: the bytes go to [Process.Stdout]
 // instead, and a caller reading both would race for them.
 func (p *Process) Lines() <-chan string { return p.stdout }
