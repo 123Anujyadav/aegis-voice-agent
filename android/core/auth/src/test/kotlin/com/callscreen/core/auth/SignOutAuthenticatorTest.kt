@@ -5,7 +5,10 @@ import com.callscreen.core.datastore.session.StoredSessionResult
 import com.callscreen.core.network.identity.DeviceProofs
 import com.callscreen.core.network.identity.IdentityClient
 import com.callscreen.core.network.identity.IdentityError
+import java.io.IOException
 import java.net.InetAddress
+import java.net.InetSocketAddress
+import java.net.Proxy
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
@@ -13,6 +16,10 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.runBlocking
+import okhttp3.Call
+import okhttp3.Connection
+import okhttp3.EventListener
+import okhttp3.Request
 import okhttp3.mockwebserver.Dispatcher
 import okhttp3.mockwebserver.MockResponse
 import okhttp3.mockwebserver.MockWebServer
@@ -83,6 +90,7 @@ class SignOutAuthenticatorTest {
                 callTimeouts += chain.request().url.encodedPath to chain.call().timeout().timeoutNanos() / 1_000_000
                 chain.proceed(chain.request())
             }
+            .eventListener(attemptTrace)
             .build()
         val proofs = DeviceProofs { _, _ ->
             onProof()
@@ -125,8 +133,42 @@ class SignOutAuthenticatorTest {
         return auth
     }
 
+    /**
+     * TEST-ONLY diagnostics (PR #329): what each HTTP attempt did at the
+     * connection level, so a request that never reaches the fake server can
+     * be told apart from an attempt that was never made.
+     */
+    private val trace: MutableList<String> = Collections.synchronizedList(mutableListOf())
+    private val attemptTrace = object : EventListener() {
+        private fun note(call: Call, what: String) {
+            trace += "${call.request().url.encodedPath} $what"
+        }
+        override fun callStart(call: Call) = note(call, "start")
+        override fun connectStart(call: Call, inetSocketAddress: InetSocketAddress, proxy: Proxy) = note(call, "connect")
+        override fun connectionAcquired(call: Call, connection: Connection) =
+            note(call, "acquired local port ${connection.socket().localPort}")
+        override fun requestHeadersEnd(call: Call, request: Request) = note(call, "headers sent")
+        override fun requestBodyEnd(call: Call, byteCount: Long) = note(call, "body sent ($byteCount bytes)")
+        override fun responseHeadersStart(call: Call) = note(call, "response headers")
+        override fun connectionReleased(call: Call, connection: Connection) = note(call, "released")
+        override fun callFailed(call: Call, ioe: IOException) = note(call, "failed ${ioe.javaClass.simpleName}: ${ioe.message}")
+        override fun callEnd(call: Call) = note(call, "end")
+    }
+
     /** The paths and bodies of the next [n] requests. */
-    private fun taken(n: Int) = (1..n).map { server.takeWithin().let { r -> r.path to r.body.readUtf8() } }
+    private fun taken(n: Int) = (1..n).map { i ->
+        try {
+            server.takeWithin().let { r -> r.path to r.body.readUtf8() }
+        } catch (e: AssertionError) {
+            val attempts = synchronized(trace) { trace.joinToString(separator = " | ") }
+            throw AssertionError(
+                "request $i of $n never reached the fake server; server count ${server.requestCount}; " +
+                    "attempt timeouts ${signOutTimeouts()}; waits $waits; proofs ${proofCount.get()}; " +
+                    "client trace: $attempts",
+                e,
+            )
+        }
+    }
 
     private val presented = """{"sessionId":"$sessionId","refreshToken":"$rt1"}"""
 
