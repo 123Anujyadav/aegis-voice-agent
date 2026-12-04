@@ -68,23 +68,24 @@ jobs:
           test -d "${ANDROID_HOME:-}" || { echo "::error::the Android SDK is not preinstalled on this image"; exit 1; }
           echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
 
-      # Every run downloaded every Gradle dependency and the Gradle
-      # distribution from Maven Central and services.gradle.org. Central
-      # rate-limits shared runners: on 2026-12-04 an HTTP 429 on a plain
-      # dependency (gson's POM) failed "Build every module" before anything
-      # compiled. Only downloaded artefacts are cached (modules-2 and the
-      # wrapper distributions), keyed on every build file and the wrapper
-      # properties; build outputs and transforms are not. A miss downloads as
-      # before. The wrapper still verifies its distribution's checksum.
-      - name: Cache Gradle's downloaded dependencies and distribution
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # Maven Central rate-limits shared runners: on 2026-12-04 an HTTP 429 on a
+      # plain dependency (gson's POM) failed "Build every module" before anything
+      # compiled. Only downloaded dependency artefacts (modules-2) are cached.
+      # - Not the wrapper distribution: a restored distribution is used without
+      #   its distributionSha256Sum being checked again.
+      # - Restore-only on every event, from an EXACT key (no prefix restore-key,
+      #   so nothing is carried forward across keys). The cache is saved only
+      #   by a successful push to main (the "Save ..." steps at the end), so a
+      #   pull request can never write what main restores.
+      # - The repository has no Gradle dependency verification yet, so the
+      #   cache trusts what a main build downloaded over TLS; adding
+      #   verification-metadata.xml is tracked separately.
+      - name: Restore Gradle's downloaded dependencies
+        id: gradle-deps
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
-          path: |
-            ~/.gradle/caches/modules-2
-            ~/.gradle/wrapper/dists
+          path: ~/.gradle/caches/modules-2
           key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
-          restore-keys: |
-            gradle-deps-${{ runner.os }}-
 
       - name: Build every module (debug)
         working-directory: android
@@ -116,19 +117,15 @@ jobs:
         run: python3 -m unittest discover -s tools/i18n -v
 
       # Robolectric fetches its Android runtime jars (android-all-instrumented)
-      # from Maven Central on first use, into ~/.m2. Central rate-limits
-      # shared runners: on 2026-12-04 an HTTP 429 failed 46 Robolectric tests
-      # on PR #329 before any test code ran. Caching the jars, keyed on the
-      # version catalogue that pins Robolectric, removes that download from
-      # every run after the first successful one. Restore-only on a miss is
-      # harmless: the jars are then fetched as before.
-      - name: Cache Robolectric's Android runtime jars
-        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+      # from Maven Central on first use, into ~/.m2. On 2026-12-04 an HTTP 429
+      # failed 46 Robolectric tests on PR #329 before any test code ran.
+      # Restore-only, exact key; saved only by a successful push to main.
+      - name: Restore Robolectric's Android runtime jars
+        id: robolectric
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
         with:
           path: ~/.m2/repository/org/robolectric
           key: robolectric-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
-          restore-keys: |
-            robolectric-${{ runner.os }}-
 
       - name: JVM unit tests (debug)
         working-directory: android
@@ -259,3 +256,19 @@ jobs:
             echo "::error::the build accepted a partial upload-key configuration"; exit 1
           fi
           grep -q "Release signing needs all of" "$log" || { cat "$log"; echo "::error::the build failed, but not on the upload-key configuration"; exit 1; }
+
+      # Saved only by a successful push to main: pull requests and merge
+      # groups restore what main wrote and never write it themselves.
+      - name: Save Gradle's downloaded dependencies
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.gradle-deps.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.gradle/caches/modules-2
+          key: ${{ steps.gradle-deps.outputs.cache-primary-key }}
+
+      - name: Save Robolectric's Android runtime jars
+        if: github.event_name == 'push' && github.ref == 'refs/heads/main' && steps.robolectric.outputs.cache-hit != 'true'
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: ${{ steps.robolectric.outputs.cache-primary-key }}
