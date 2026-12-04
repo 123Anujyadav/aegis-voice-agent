@@ -10,6 +10,8 @@ import java.net.InetAddress
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
@@ -42,6 +44,9 @@ private class GatedBlobs : BlobStore {
         if (blockOnWrite != 0 && writes == blockOnWrite) {
             reached.complete(Unit)
             gate.await()
+            // A real write is cancellable: a cancelled caller fails here even if
+            // the gate opened before it suspended (await does not check then).
+            currentCoroutineContext().ensureActive()
         }
         this.bytes = bytes
     }
@@ -50,6 +55,8 @@ private class GatedBlobs : BlobStore {
         if (blockOnClear) {
             reached.complete(Unit)
             gate.await()
+            // Cancellable, as in write().
+            currentCoroutineContext().ensureActive()
         }
         bytes = null
     }
