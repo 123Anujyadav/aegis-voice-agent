@@ -59,17 +59,22 @@ func (s *syncBuf) Write(p []byte) (int, error) { s.mu.Lock(); defer s.mu.Unlock(
 func (s *syncBuf) String() string              { s.mu.Lock(); defer s.mu.Unlock(); return s.b.String() }
 
 type rig struct {
-	h       http.Handler
-	a       *Authenticator
-	signer  *accesstoken.Signer
-	priv    ed25519.PrivateKey
-	device  *ecdsa.PrivateKey
-	clock   *clock
-	replay  *dpop.MemoryReplayStore
-	reached atomic.Int32
-	seen    Principal
-	logs    *syncBuf
-	bodies  []string
+	h      http.Handler
+	a      *Authenticator
+	signer *accesstoken.Signer
+	priv   ed25519.PrivateKey
+	device *ecdsa.PrivateKey
+	clock  *clock
+	replay *dpop.MemoryReplayStore
+	// sessions holds the sessions tokens are issued from (ADR-0038);
+	// addSession registers one: in sessions, or in the database for
+	// openInstances.
+	sessions   *fakeSessions
+	addSession func(subject, jkt string) string
+	reached    atomic.Int32
+	seen       Principal
+	logs       *syncBuf
+	bodies     []string
 }
 
 func writeFile(t *testing.T, name string, data []byte) string {
@@ -113,8 +118,10 @@ func newRig(t *testing.T) *rig {
 	pub, priv, _ := ed25519.GenerateKey(rand.Reader)
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	r := &rig{priv: priv, device: device, clock: &clock{t: now0}, replay: dpop.NewMemoryReplayStore(), logs: &syncBuf{}}
+	r.sessions = newFakeSessions()
+	r.addSession = r.sessions.add
 	r.signer = signerFor(t, priv, kid, issuer, audience, r.clock)
-	a, err := New(validConfig(t, pub), r.replay, r.clock.now, slog.New(slog.NewTextHandler(r.logs, nil)))
+	a, err := New(validConfig(t, pub), r.replay, r.sessions, r.clock.now, slog.New(slog.NewTextHandler(r.logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -132,7 +139,7 @@ func newRig(t *testing.T) *rig {
 func (r *rig) token(t *testing.T) string {
 	t.Helper()
 	jkt, _ := accesstoken.ThumbprintP256(&r.device.PublicKey)
-	tok, err := r.signer.Issue("usr_test", []string{"subscriber"}, jkt)
+	tok, err := r.signer.Issue(r.session("usr_test", jkt), "usr_test", []string{"subscriber"}, jkt)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -255,22 +262,22 @@ func TestAuth_TokenFailures(t *testing.T) {
 	for name, mk := range map[string]func(t *testing.T, r *rig) string{
 		"signed by another key": func(t *testing.T, r *rig) string {
 			jkt, _ := accesstoken.ThumbprintP256(&r.device.PublicKey)
-			tok, _ := signerFor(t, otherPriv, kid, issuer, audience, r.clock).Issue("usr_test", nil, jkt)
+			tok, _ := signerFor(t, otherPriv, kid, issuer, audience, r.clock).Issue(r.session("usr_test", jkt), "usr_test", nil, jkt)
 			return tok
 		},
 		"unknown key id": func(t *testing.T, r *rig) string {
 			jkt, _ := accesstoken.ThumbprintP256(&r.device.PublicKey)
-			tok, _ := signerFor(t, r.priv, "test-key-2", issuer, audience, r.clock).Issue("usr_test", nil, jkt)
+			tok, _ := signerFor(t, r.priv, "test-key-2", issuer, audience, r.clock).Issue(r.session("usr_test", jkt), "usr_test", nil, jkt)
 			return tok
 		},
 		"wrong issuer": func(t *testing.T, r *rig) string {
 			jkt, _ := accesstoken.ThumbprintP256(&r.device.PublicKey)
-			tok, _ := signerFor(t, r.priv, kid, "urn:callscreen:identity:other", audience, r.clock).Issue("usr_test", nil, jkt)
+			tok, _ := signerFor(t, r.priv, kid, "urn:callscreen:identity:other", audience, r.clock).Issue(r.session("usr_test", jkt), "usr_test", nil, jkt)
 			return tok
 		},
 		"wrong audience": func(t *testing.T, r *rig) string {
 			jkt, _ := accesstoken.ThumbprintP256(&r.device.PublicKey)
-			tok, _ := signerFor(t, r.priv, kid, issuer, "urn:callscreen:other:test", r.clock).Issue("usr_test", nil, jkt)
+			tok, _ := signerFor(t, r.priv, kid, issuer, "urn:callscreen:other:test", r.clock).Issue(r.session("usr_test", jkt), "usr_test", nil, jkt)
 			return tok
 		},
 		"expired": func(t *testing.T, r *rig) string {
@@ -434,7 +441,7 @@ func TestAuth_ReplayStoreFailureFailsClosed(t *testing.T) {
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
 	c := &clock{t: now0}
 	logs := &syncBuf{}
-	a, err := New(validConfig(t, pub), failingReplay{}, c.now, slog.New(slog.NewTextHandler(logs, nil)))
+	a, err := New(validConfig(t, pub), failingReplay{}, testSessions, c.now, slog.New(slog.NewTextHandler(logs, nil)))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -513,7 +520,7 @@ func TestConfig_TrustedKeyMissingOrInvalid(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			c := good
 			c.PublicKeyFile = tc.path(t)
-			a, err := New(c, dpop.NewMemoryReplayStore(), nil, nil)
+			a, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil)
 			if a != nil {
 				t.Error("an authenticator was built")
 			}
@@ -524,13 +531,13 @@ func TestConfig_TrustedKeyMissingOrInvalid(t *testing.T) {
 		})
 	}
 	t.Run("no replay store", func(t *testing.T) {
-		_, err := New(good, nil, nil, nil)
+		_, err := New(good, nil, testSessions, nil, nil)
 		wantConfigErr(t, err, "replay store")
 	})
 	t.Run("invalid key id", func(t *testing.T) {
 		c := good
 		c.KeyID = "kid\x01"
-		_, err := New(c, dpop.NewMemoryReplayStore(), nil, nil)
+		_, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil)
 		wantConfigErr(t, err, "verifier")
 	})
 }
@@ -544,13 +551,13 @@ func TestConfig_PublicOriginMustBeCanonicalHTTPS(t *testing.T) {
 	} {
 		c := validConfig(t, pub)
 		c.PublicOrigin = o
-		if _, err := New(c, dpop.NewMemoryReplayStore(), nil, nil); !errors.Is(err, ErrInvalidConfig) {
+		if _, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil); !errors.Is(err, ErrInvalidConfig) {
 			t.Errorf("origin %q accepted", o)
 		}
 	}
 	c := validConfig(t, pub)
 	c.PublicOrigin = "https://edge.example.test:8443"
-	if _, err := New(c, dpop.NewMemoryReplayStore(), nil, nil); err != nil {
+	if _, err := New(c, dpop.NewMemoryReplayStore(), testSessions, nil, nil); err != nil {
 		t.Errorf("an origin with a port was refused: %v", err)
 	}
 }

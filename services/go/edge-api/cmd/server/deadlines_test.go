@@ -50,7 +50,7 @@ func deadlineRig(t *testing.T, store dpop.ReplayStore) (h http.Handler, header f
 		t.Fatalf("(%v, %v)", active, err)
 	}
 	log := slog.New(slog.NewTextHandler(io.Discard, nil))
-	a, err := auth.New(ac, store, nil, log)
+	a, err := auth.New(ac, store, testSessions, nil, log)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -70,7 +70,7 @@ func deadlineRig(t *testing.T, store dpop.ReplayStore) (h http.Handler, header f
 		prod.ServeHTTP(w, r)
 	})
 	header = func() http.Header {
-		tok, err := signer.Issue(meSubject, []string{"subscriber"}, jkt)
+		tok, err := signer.Issue(testSessions.add(meSubject, jkt), meSubject, []string{"subscriber"}, jkt)
 		if err != nil {
 			t.Fatal(err)
 		}

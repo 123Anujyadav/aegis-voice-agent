@@ -38,10 +38,11 @@ import (
 //   - OTP rate-limit rows (keyed by the number's pseudonym, not by subscriber)
 //     and DPoP replay rows: abuse controls that housekeeping deletes within
 //     their window plus a margin (at most about 75 minutes);
-//   - access tokens already issued: edge-api does not consult sessions, so a
-//     token issued before the erasure stays valid until it expires (15
-//     minutes, ADR-0029). It names only the subscriber id; edge-api holds no
-//     subscriber data.
+//   - access tokens already issued: they name their session (sid), and
+//     edge-api refuses a token whose session is gone within its cache bound
+//     (about 5 seconds, ADR-0038). Until then, and in any case until it
+//     expires (15 minutes, ADR-0029), such a token names only the subscriber
+//     id; edge-api holds no subscriber data.
 //
 // A REPEATED request (the client did not see the answer and retries) is
 // answered as success when it presents the erased session's id with a valid
@@ -75,7 +76,7 @@ var ErasureExceptions = []string{
 	"identity_accounts: the erased account id's tombstone (status erased, created and erased times), kept so the id is never reused (INV-ID-7, ADR-0035)",
 	"identity_google_token_replay: SHA-256 hashes of redeemed Google ID tokens, deleted by housekeeping after the token's expiry plus margin",
 	"identity_account_creation_budget: hourly counts only, deleted by housekeeping",
-	"issued access tokens: valid until expiry (at most 15 minutes, ADR-0029)",
+	"issued access tokens: refused by edge-api once their session is gone, within its cache bound (about 5 seconds, ADR-0038); expired within 15 minutes regardless (ADR-0029)",
 }
 
 // SubscriberErasure is one completed erasure: what the repository records and
@@ -117,14 +118,19 @@ func (s *IdentityService) SetAccountDeletionProofVerifier(v *dpop.Verifier) { s.
 
 // DeleteAccountWithDeviceProof erases the account that owns sessionID, after
 // the same checks as a proof-bound refresh (see RefreshTokenWithDeviceProof):
-//  1. A missing session may be one already erased: with a receipt and a valid
-//     proof from the receipt's key, the request succeeds again (idempotent).
-//     Anything else is ErrInvalidToken.
+//  1. A missing session may be one already erased: with a valid proof from the
+//     receipt's key, the request succeeds again (idempotent). The proof is
+//     checked BEFORE the receipt is read, so a request without a valid proof
+//     learns nothing about whether the session was erased. Anything else is
+//     ErrInvalidToken.
 //  2. A revoked or expired session is ErrInvalidToken.
-//  3. A refresh token that is not the current one is refreshMismatch: a
-//     superseded token is reuse and revokes the session.
-//  4. An unenrolled session is ErrSessionNotDeviceBound.
-//  5. The proof must verify, and its key must be the enrolled key.
+//  3. An unenrolled session is ErrSessionNotDeviceBound.
+//  4. PROOF FIRST (R1, owner decision of 2026-11-20): the proof must verify,
+//     and its key must be the enrolled key. A refusal changes nothing,
+//     whatever refresh token came with it.
+//  5. A refresh token that is not the current one is refreshMismatch: a
+//     superseded token, presented with the session's own key, is reuse and
+//     revokes the session (audited once).
 //
 // Only then is anything erased.
 func (s *IdentityService) DeleteAccountWithDeviceProof(ctx context.Context, sessionID, refreshToken, method, proof string) error {
@@ -147,22 +153,16 @@ func (s *IdentityService) DeleteAccountWithDeviceProof(ctx context.Context, sess
 	if session.IsRevoked || time.Now().After(session.ExpiresAt) {
 		return ErrInvalidToken
 	}
-	presentedHash := s.refreshTokenHash(refreshToken)
-	if !equalHash(session.RefreshTokenHash, presentedHash) {
-		return s.refreshMismatch(ctx, sessionID, presentedHash)
-	}
 	if session.DeviceKeyThumbprint == "" {
 		return ErrSessionNotDeviceBound
 	}
-	verified, err := s.deletionProof.Verify(ctx, proof, method)
-	switch {
-	case errors.Is(err, dpop.ErrInvalidProof):
-		return fmt.Errorf("%w: %w", ErrInvalidDeviceProof, err)
-	case err != nil:
+	verified, err := verifySessionProof(ctx, s.deletionProof, session, method, proof)
+	if err != nil {
 		return err
 	}
-	if verified.JKT != session.DeviceKeyThumbprint {
-		return fmt.Errorf("%w: proof key is not the enrolled key", ErrInvalidDeviceProof)
+	presentedHash := s.refreshTokenHash(refreshToken)
+	if !equalHash(session.RefreshTokenHash, presentedHash) {
+		return s.refreshMismatch(ctx, sessionID, presentedHash)
 	}
 
 	now := time.Now()
@@ -190,13 +190,6 @@ func (s *IdentityService) DeleteAccountWithDeviceProof(ctx context.Context, sess
 // repeatedDeletion answers a deletion for a session that no longer exists: a
 // success only if it was erased (a receipt) and the proof is from the same key.
 func (s *IdentityService) repeatedDeletion(ctx context.Context, repo ErasureRepository, sessionID, method, proof string) error {
-	thumbprint, found, err := repo.ErasureReceipt(ctx, sessionID)
-	if err != nil {
-		return err
-	}
-	if !found {
-		return ErrInvalidToken
-	}
 	verified, err := s.deletionProof.Verify(ctx, proof, method)
 	switch {
 	case errors.Is(err, dpop.ErrInvalidProof):
@@ -204,7 +197,11 @@ func (s *IdentityService) repeatedDeletion(ctx context.Context, repo ErasureRepo
 	case err != nil:
 		return err
 	}
-	if verified.JKT != thumbprint {
+	thumbprint, found, err := repo.ErasureReceipt(ctx, sessionID)
+	if err != nil {
+		return err
+	}
+	if !found || verified.JKT != thumbprint {
 		return ErrInvalidToken
 	}
 	return nil

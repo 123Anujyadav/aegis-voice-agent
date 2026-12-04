@@ -551,48 +551,58 @@ func (r *Repository) ReplaceSession(ctx context.Context, s *app.UserSession, exp
 		return err
 	}
 	return inTx(ctx, r.pool, func(tx pgx.Tx) error {
-		var revoked bool
-		var tokenHash, key string
-		err := tx.QueryRow(ctx, `
-			SELECT is_revoked, refresh_token_hash, device_key_thumbprint FROM identity_sessions
-			WHERE session_id = $1 FOR UPDATE`, s.SessionID).Scan(&revoked, &tokenHash, &key)
-		if errors.Is(err, pgx.ErrNoRows) {
-			return app.ErrSessionConflict
-		}
-		if err != nil {
-			return fmt.Errorf("pgstore: locking session: %w", err)
-		}
-		if revoked || subtle.ConstantTimeCompare([]byte(tokenHash), []byte(expectedRefreshTokenHash)) != 1 {
-			return app.ErrSessionConflict
-		}
-		if key != "" && s.DeviceKeyThumbprint != key {
-			return app.ErrDeviceKeyAlreadyEnrolled
-		}
-		if _, err := tx.Exec(ctx, `
-			UPDATE identity_sessions SET subscriber_id = $2, refresh_token_hash = $3, device_id = $4,
-				roles = $5, created_at = $6, expires_at = $7, is_revoked = $8, device_key_thumbprint = $9,
-				integrity_tier = $10
-			WHERE session_id = $1`,
-			s.SessionID, s.SubscriberID, s.RefreshTokenHash, s.DeviceID, s.Roles,
-			us(s.CreatedAt), us(s.ExpiresAt), s.IsRevoked, s.DeviceKeyThumbprint, storedTier(s.IntegrityTier)); err != nil {
-			if ok, g := mapGuard(err); ok {
-				return g
-			}
-			return fmt.Errorf("pgstore: replacing session: %w", err)
-		}
-		// The replaced token is recorded in the same transaction, so a
-		// rotation that commits always leaves its predecessor recognisable as
-		// reuse (SupersededRefreshToken), and one that rolls back leaves none.
-		if s.RefreshTokenHash != expectedRefreshTokenHash {
-			if _, err := tx.Exec(ctx, `
-				INSERT INTO identity_refresh_tokens_superseded (session_id, refresh_token_hash, superseded_at)
-				VALUES ($1, $2, now()) ON CONFLICT DO NOTHING`,
-				s.SessionID, expectedRefreshTokenHash); err != nil {
-				return fmt.Errorf("pgstore: recording the superseded refresh token: %w", err)
-			}
-		}
-		return nil
+		return replaceSessionTx(ctx, tx, s, expectedRefreshTokenHash)
 	})
+}
+
+// replaceSessionTx is ReplaceSession's compare-and-swap inside tx.
+func replaceSessionTx(ctx context.Context, tx pgx.Tx, s *app.UserSession, expectedRefreshTokenHash string) error {
+	var revoked bool
+	var tokenHash, key string
+	err := tx.QueryRow(ctx, `
+		SELECT is_revoked, refresh_token_hash, device_key_thumbprint FROM identity_sessions
+		WHERE session_id = $1 FOR UPDATE`, s.SessionID).Scan(&revoked, &tokenHash, &key)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return app.ErrSessionConflict
+	}
+	if err != nil {
+		return fmt.Errorf("pgstore: locking session: %w", err)
+	}
+	if revoked || subtle.ConstantTimeCompare([]byte(tokenHash), []byte(expectedRefreshTokenHash)) != 1 {
+		return app.ErrSessionConflict
+	}
+	if key != "" && s.DeviceKeyThumbprint != key {
+		return app.ErrDeviceKeyAlreadyEnrolled
+	}
+	if _, err := tx.Exec(ctx, `
+		UPDATE identity_sessions SET subscriber_id = $2, refresh_token_hash = $3, device_id = $4,
+			roles = $5, created_at = $6, expires_at = $7, is_revoked = $8, device_key_thumbprint = $9,
+			integrity_tier = $10
+		WHERE session_id = $1`,
+		s.SessionID, s.SubscriberID, s.RefreshTokenHash, s.DeviceID, s.Roles,
+		us(s.CreatedAt), us(s.ExpiresAt), s.IsRevoked, s.DeviceKeyThumbprint, storedTier(s.IntegrityTier)); err != nil {
+		if ok, g := mapGuard(err); ok {
+			return g
+		}
+		return fmt.Errorf("pgstore: replacing session: %w", err)
+	}
+	// The replaced token is recorded in the same transaction, so a
+	// rotation that commits always leaves its predecessor recognisable as
+	// reuse (SupersededRefreshToken), and one that rolls back leaves none.
+	if s.RefreshTokenHash != expectedRefreshTokenHash {
+		if _, err := tx.Exec(ctx, `
+			INSERT INTO identity_refresh_tokens_superseded (session_id, refresh_token_hash, superseded_at)
+			VALUES ($1, $2, now()) ON CONFLICT DO NOTHING`,
+			s.SessionID, expectedRefreshTokenHash); err != nil {
+			return fmt.Errorf("pgstore: recording the superseded refresh token: %w", err)
+		}
+		// A rotation ends the session's refresh operation (ADR-0039, 0013);
+		// ReplaceSessionRecordingOperation then records the new one.
+		if _, err := tx.Exec(ctx, `DELETE FROM identity_refresh_operations WHERE session_id = $1`, s.SessionID); err != nil {
+			return fmt.Errorf("pgstore: ending the refresh operation: %w", err)
+		}
+	}
+	return nil
 }
 
 // SupersededRefreshToken is one primary-key lookup.

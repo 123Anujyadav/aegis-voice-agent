@@ -19,10 +19,12 @@ import (
 //
 //	GRANT USAGE ON SCHEMA <identity schema> TO <edge role>;
 //	GRANT SELECT, INSERT, UPDATE ON identity_dpop_replay TO <edge role>;
+//	GRANT SELECT ON identity_session_status TO <edge role>;
 //
 // SELECT for Open's table check (and the conflict predicate), INSERT and
 // UPDATE for Reserve's single INSERT ... ON CONFLICT DO UPDATE. No DELETE:
-// edge-api never prunes; identity's housekeeping does. This test creates a
+// edge-api never prunes; identity's housekeeping does. SELECT on the session
+// status view (ADR-0038) only, never on identity_sessions itself. This test creates a
 // throwaway role per case in the disposable database, runs the REAL Open and
 // middleware as that role, and shows that each grant is necessary: without
 // it, startup or every request fails closed.
@@ -77,9 +79,10 @@ func TestPostgres_DocumentedGrantsAreSufficientAndNecessary(t *testing.T) {
 	env := requirePostgres(t, true)
 	usage := `GRANT USAGE ON SCHEMA ` + env.schema + ` TO %s`
 	table := func(privs string) string { return `GRANT ` + privs + ` ON identity_dpop_replay TO %s` }
+	view := `GRANT SELECT ON identity_session_status TO %s`
 
 	t.Run("documented grants: starts, accepts once, refuses the replay", func(t *testing.T) {
-		in := openInstances(t, &pgEnv{admin: env.admin, dsnFile: grantRole(t, env, usage, table("SELECT, INSERT, UPDATE"))}, 2)
+		in := openInstances(t, &pgEnv{admin: env.admin, dsnFile: grantRole(t, env, usage, table("SELECT, INSERT, UPDATE"), view)}, 2)
 		a, b := in.rigs[0], in.rigs[1]
 		tok := a.token(t)
 		p := a.goodProof(t, "GET", tok)
@@ -92,9 +95,30 @@ func TestPostgres_DocumentedGrantsAreSufficientAndNecessary(t *testing.T) {
 		}
 	})
 
+	t.Run("without SELECT on the session status view: startup refused", func(t *testing.T) {
+		pub, _, _ := ed25519.GenerateKey(rand.Reader)
+		cfg := validConfig(t, pub)
+		cfg.DatabaseDSNFile = grantRole(t, env, usage, table("SELECT, INSERT, UPDATE"))
+		cfg.dbTLS = pgshared.AllowPlaintextForDevelopment
+		rt, err := Open(context.Background(), cfg, nil, nil)
+		if rt != nil || !errors.Is(err, pgshared.ErrSessionStatusSchemaMissing) {
+			t.Fatalf("(%v, %v); want ErrSessionStatusSchemaMissing", rt, err)
+		}
+	})
+
+	t.Run("the edge role cannot read identity_sessions itself", func(t *testing.T) {
+		in := openInstances(t, &pgEnv{admin: env.admin, dsnFile: grantRole(t, env, usage, table("SELECT, INSERT, UPDATE"), view)}, 1)
+		var n int
+		err := in.rts[0].pool.QueryRow(context.Background(), `SELECT count(*) FROM identity_sessions`).Scan(&n)
+		var pg *pgconn.PgError
+		if !errors.As(err, &pg) || pg.Code != "42501" {
+			t.Fatalf("reading identity_sessions as the edge role: err = %v, want permission denied", err)
+		}
+	})
+
 	for name, grants := range map[string][]string{
-		"without SELECT":          {usage, table("INSERT, UPDATE")},
-		"without USAGE on schema": {table("SELECT, INSERT, UPDATE")},
+		"without SELECT":          {usage, table("INSERT, UPDATE"), view},
+		"without USAGE on schema": {table("SELECT, INSERT, UPDATE"), view},
 	} {
 		t.Run(name+": startup refused", func(t *testing.T) {
 			pub, _, _ := ed25519.GenerateKey(rand.Reader)
@@ -110,7 +134,7 @@ func TestPostgres_DocumentedGrantsAreSufficientAndNecessary(t *testing.T) {
 
 	for name, privs := range map[string]string{"without INSERT": "SELECT, UPDATE", "without UPDATE": "SELECT, INSERT"} {
 		t.Run(name+": every request fails closed", func(t *testing.T) {
-			in := openInstances(t, &pgEnv{admin: env.admin, dsnFile: grantRole(t, env, usage, table(privs))}, 1)
+			in := openInstances(t, &pgEnv{admin: env.admin, dsnFile: grantRole(t, env, usage, table(privs), view)}, 1)
 			r := in.rigs[0]
 			tok := r.token(t)
 			wantRefused(t, r, r.do(t, "GET", path, auth(tok, r.goodProof(t, "GET", tok))), 503, "ERR_TEMPORARILY_UNAVAILABLE", "")

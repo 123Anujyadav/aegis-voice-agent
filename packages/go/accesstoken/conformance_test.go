@@ -133,7 +133,7 @@ func FuzzVerify(f *testing.F) {
 		f.Fatal(err)
 	}
 	jkt := base64.RawURLEncoding.EncodeToString(make([]byte, 32))
-	good, err := s.Issue("usr_fuzz", []string{"subscriber"}, jkt)
+	good, err := s.Issue(testSID, "usr_fuzz", []string{"subscriber"}, jkt)
 	if err != nil {
 		f.Fatal(err)
 	}

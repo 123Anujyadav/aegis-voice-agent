@@ -1,9 +1,11 @@
 // Package auth is edge-api's authentication boundary: every request to a
 // protected handler must present an access token issued by identity AND a
 // fresh DPoP proof made with the device key that token is bound to (ADR-0010,
-// RFC 9449). Verification is local — a configured public key, no call to
-// identity per request — using the same accesstoken and dpop packages identity
-// issues and checks with.
+// RFC 9449), from a session that is still live (ADR-0038). The token and proof
+// are verified locally — a configured public key, no call to identity per
+// request — using the same accesstoken and dpop packages identity issues and
+// checks with. The session is read from identity's database (session.go), with
+// a positive-only cache of SessionCacheTTL.
 //
 // # Request contract
 //
@@ -31,9 +33,14 @@
 // so a proof accepted by one replica is a replay at every other. The table is
 // created by identity's migrations; Open refuses to start without it.
 //
+// The token's session (its sid) must exist, belong to the token's subject, be
+// bound to the token's key, and be neither revoked nor expired: a revoked
+// session's tokens are refused within SessionCacheTTL (session.go). The view
+// is created by identity's migrations too; Open refuses to start without it.
+//
 // Failures are 401 problem+json with WWW-Authenticate: DPoP (error
-// "invalid_token" or "invalid_dpop_proof"), or 503 if replay protection cannot
-// answer. Nothing from the token, the proof or the key is ever echoed or
+// "invalid_token" or "invalid_dpop_proof"), or 503 if replay protection or the
+// session status cannot answer. Nothing from the token, the proof or the key is ever echoed or
 // logged, and the protected handler is never reached.
 package auth
 
@@ -245,6 +252,8 @@ type Principal struct {
 	// verified against.
 	DeviceKeyThumbprint string
 	TokenID             string
+	// SessionID is the token's sid: the identity session, checked live.
+	SessionID string
 }
 
 type principalKey struct{}
@@ -259,21 +268,26 @@ func PrincipalFrom(ctx context.Context) (Principal, bool) {
 type Authenticator struct {
 	tokens   *accesstoken.Verifier
 	proofs   *dpop.RequestVerifier
+	sessions *sessionChecker
 	origin   string
 	log      *slog.Logger
 	reg      *metrics.Registry
 	outcomes *metrics.Counter
+	checks   *metrics.Counter
 }
 
-// New builds an authenticator from cfg, the trusted key it names, and a replay
-// store. It fails closed on any missing or invalid input, and never echoes the
-// key or the file's path.
-func New(cfg Config, replay dpop.ReplayStore, now func() time.Time, log *slog.Logger) (*Authenticator, error) {
+// New builds an authenticator from cfg, the trusted key it names, a replay
+// store and a session source. It fails closed on any missing or invalid input,
+// and never echoes the key or the file's path.
+func New(cfg Config, replay dpop.ReplayStore, sessions SessionSource, now func() time.Time, log *slog.Logger) (*Authenticator, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
 	}
 	if replay == nil {
 		return nil, fmt.Errorf("%w: a replay store is required", ErrInvalidConfig)
+	}
+	if sessions == nil {
+		return nil, fmt.Errorf("%w: a session source is required", ErrInvalidConfig)
 	}
 	keys, err := cfg.trustedKeys()
 	if err != nil {
@@ -296,8 +310,8 @@ func New(cfg Config, replay dpop.ReplayStore, now func() time.Time, log *slog.Lo
 	}
 	reg := metrics.NewRegistry()
 	return &Authenticator{
-		tokens: tokens, proofs: proofs, origin: cfg.PublicOrigin, log: log,
-		reg: reg, outcomes: reg.Counter(MetricAuthRequests, "outcome"),
+		tokens: tokens, proofs: proofs, sessions: newSessionChecker(sessions, now), origin: cfg.PublicOrigin, log: log,
+		reg: reg, outcomes: reg.Counter(MetricAuthRequests, "outcome"), checks: reg.Counter(MetricSessionChecks, "outcome"),
 	}, nil
 }
 
@@ -368,9 +382,21 @@ func (a *Authenticator) Middleware(next http.Handler) http.Handler {
 			a.refuse(w, r, http.StatusServiceUnavailable, "", "ERR_TEMPORARILY_UNAVAILABLE")
 			return
 		}
+		// ADR-0038: the token's session must still be live. Checked last, so
+		// only a request that proved possession of the key costs a lookup.
+		outcome, err := a.sessions.check(r.Context(), claims.SessionID, claims.Subject, claims.Confirmation.JKT)
+		a.checks.Inc(outcome)
+		switch {
+		case err != nil:
+			a.refuse(w, r, http.StatusServiceUnavailable, "", "ERR_TEMPORARILY_UNAVAILABLE")
+			return
+		case !admitted(outcome):
+			a.refuse(w, r, http.StatusUnauthorized, "invalid_token", "ERR_INVALID_TOKEN")
+			return
+		}
 		ctx := context.WithValue(r.Context(), principalKey{}, Principal{
 			Subject: claims.Subject, Roles: append([]string(nil), claims.Roles...),
-			DeviceKeyThumbprint: claims.Confirmation.JKT, TokenID: claims.ID,
+			DeviceKeyThumbprint: claims.Confirmation.JKT, TokenID: claims.ID, SessionID: claims.SessionID,
 		})
 		a.outcomes.Inc(OutcomeAdmitted)
 		next.ServeHTTP(w, r.WithContext(ctx))
@@ -476,12 +502,13 @@ func (r *Runtime) CheckDatabase(ctx context.Context) error {
 // newPool is the pool constructor, replaceable in tests.
 var newPool = pgshared.NewPool
 
-// Open builds the authenticator on the shared PostgreSQL replay store. Local
-// inputs are validated first — configuration, DSN file, public key — so a
-// local mistake never opens a connection; then the pool is created, pinged and
-// the replay table checked; then New is called with pgshared.ReplayStore. Any
-// failure closes the pool and returns nothing. Errors carry no DSN, credential,
-// path or key material.
+// Open builds the authenticator on the shared PostgreSQL replay store and
+// session status view. Local inputs are validated first — configuration, DSN
+// file, public key — so a local mistake never opens a connection; then the
+// pool is created, pinged, and the replay table and the session status view
+// checked; then New is called with pgshared.ReplayStore and
+// pgshared.SessionStatusStore. Any failure closes the pool and returns
+// nothing. Errors carry no DSN, credential, path or key material.
 func Open(ctx context.Context, cfg Config, now func() time.Time, log *slog.Logger) (*Runtime, error) {
 	if err := cfg.Validate(); err != nil {
 		return nil, err
@@ -507,7 +534,11 @@ func Open(ctx context.Context, cfg Config, now func() time.Time, log *slog.Logge
 		pool.Close()
 		return nil, fmt.Errorf("edge-api auth: replay store: %w", checkReplaySchemaErr)
 	}
-	a, err := New(cfg, pgshared.NewReplayStore(pool), now, log)
+	if checkSessionErr := pgshared.CheckSessionStatusSchema(cctx, pool); checkSessionErr != nil {
+		pool.Close()
+		return nil, fmt.Errorf("edge-api auth: session status: %w", checkSessionErr)
+	}
+	a, err := New(cfg, pgshared.NewReplayStore(pool), pgshared.NewSessionStatusStore(pool), now, log)
 	if err != nil {
 		pool.Close()
 		return nil, err

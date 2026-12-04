@@ -130,7 +130,7 @@ func TestEdgeTrace_RealListenerEmitsEdgeSpans(t *testing.T) {
 	// 2. Authenticated: served, traced, and the route runs under the edge
 	// span (child span, platform trace_id).
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(meSubject, nil, mustJKT(t, device))
+	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(testSessions.add(meSubject, mustJKT(t, device)), meSubject, nil, mustJKT(t, device))
 	dpopProof := proof(t, device, "GET", meOrigin+httpapi.MePath, tok)
 	served := edgeGet(t, base, httpapi.MePath, map[string]string{
 		"Authorization": "DPoP " + tok, "DPoP": dpopProof, "traceparent": forgedTraceparent,
@@ -192,7 +192,7 @@ func TestEdgeTrace_NilTracerAndTheProductionDefaultAreSafe(t *testing.T) {
 	priv := setMeEnv(t)
 	fakeOpen(t)
 	device, _ := ecdsa.GenerateKey(elliptic.P256(), rand.Reader)
-	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(meSubject, nil, mustJKT(t, device))
+	tok, _ := newSigner(t, priv, meIssuer, meAudience, meKID, time.Now).Issue(testSessions.add(meSubject, mustJKT(t, device)), meSubject, nil, mustJKT(t, device))
 
 	var logs bytes.Buffer
 	log := platform.NewLogger(platform.ServiceConfig{Name: serviceName, Version: "test", Environment: "development", Region: "in-south-1", LogLevel: "info", LogFormat: "json"}, &logs, []byte("test-hash-key-at-least-16-bytes"))

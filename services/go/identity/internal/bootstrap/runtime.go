@@ -99,6 +99,9 @@ type ActivationConfig struct {
 	// google is Google sign-in (google.go). LoadActivation sets it; nil is
 	// off. A pointer keeps ActivationConfig comparable.
 	google *GoogleSignInSettings
+	// refreshRecoveryWindow is RefreshRecoveryWindowVariable
+	// (refresh_recovery.go); zero is the service's default (24h).
+	refreshRecoveryWindow time.Duration
 }
 
 // Validate applies SecurityConfig.Validate and the same blank and padding rule
@@ -172,6 +175,11 @@ func LoadActivation() (ActivationConfig, bool, error) {
 	if google.Enabled() {
 		c.google = &google
 	}
+	window, err := resolveRefreshRecoveryWindow(os.LookupEnv)
+	if err != nil {
+		return ActivationConfig{}, true, err
+	}
+	c.refreshRecoveryWindow = window
 	return c, true, nil
 }
 
@@ -423,6 +431,11 @@ func Open(ctx context.Context, cfg ActivationConfig, now func() time.Time) (*Run
 	}); googleErr != nil {
 		pool.Close()
 		return nil, googleErr
+	}
+	// Lost-refresh-response recovery (ADR-0039): the window, when configured.
+	if windowErr := installRefreshRecoveryWindow(svc, cfg.refreshRecoveryWindow); windowErr != nil {
+		pool.Close()
+		return nil, windowErr
 	}
 	// Every security audit event is appended to the durable, append-only log
 	// (migration 0005; ADR-0010 §10, ADR-0012 LEGAL_HOLD). Other auditors, such

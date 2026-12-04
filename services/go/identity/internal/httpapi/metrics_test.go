@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/callscreen/callscreen-platform/packages/go/dpop"
 	"github.com/callscreen/callscreen-platform/services/go/identity/internal/app"
 	"github.com/callscreen/callscreen-platform/services/go/identity/internal/otpdelivery"
 	"github.com/callscreen/callscreen-platform/services/go/identity/internal/routes"
@@ -168,6 +169,8 @@ func TestMetrics_SecurityEventsAreCountedByTypeOnly(t *testing.T) {
 		{Type: app.EventOtpVerificationFailed},
 		{Type: app.EventOtpLockout},
 		{Type: app.EventRefreshTokenReused, SessionID: "sess_secret"},
+		{Type: app.EventRefreshForeignKeyProof, SessionID: "sess_secret"},
+		{Type: app.EventRefreshRecovered, SessionID: "sess_secret"},
 		{Type: app.EventSessionLoggedOut, SessionID: "sess_secret"},
 		{Type: app.EventSessionsRevokedAll, SessionID: "sess_secret"},
 		{Type: "identity.something.new"},
@@ -178,7 +181,7 @@ func TestMetrics_SecurityEventsAreCountedByTypeOnly(t *testing.T) {
 	}
 	for typ, n := range map[string]uint64{
 		string(app.EventOtpVerificationFailed): 2, string(app.EventOtpLockout): 1,
-		string(app.EventRefreshTokenReused): 1, SecurityEventOther: 1,
+		string(app.EventRefreshTokenReused): 1, SecurityEventOther: 1, string(app.EventRefreshForeignKeyProof): 1, string(app.EventRefreshRecovered): 1,
 		string(app.EventSessionLoggedOut): 1, string(app.EventSessionsRevokedAll): 1,
 	} {
 		if got := m.security.Value(typ); got != n {
@@ -375,4 +378,44 @@ func TestMetrics_AuditFailuresAreCountedByType(t *testing.T) {
 	}
 	var none *Metrics
 	none.ObserveAuditFailure(app.EventOtpLockout)
+}
+
+// F1 option E: each refused proof is counted once under its endpoint and its
+// dpop reason, never under anything request-derived; every series is an
+// endpoint and one of dpop's closed reasons; a nil Metrics counts nothing.
+func TestMetrics_ProofRefusalsAreCountedByReason(t *testing.T) {
+	r := newRig(t, true)
+	k := deviceKey(t)
+	other := deviceKey(t)
+	sid, rt := r.enrol(t, k)
+	for _, p := range []string{
+		proof(t, other, other, "m1", "POST", refreshURL, time.Now()),
+		proof(t, k, k, "m2", "POST", refreshURL+"x", time.Now()),
+		proof(t, k, k, "m3", "POST", refreshURL, time.Now().Add(-time.Hour)),
+		"a.b.c",
+	} {
+		if got := r.post(t, routes.Refresh, refreshBody(sid, rt), p); got.code != http.StatusBadRequest {
+			t.Fatalf("refresh: %d %s", got.code, got.raw)
+		}
+	}
+	var counted uint64
+	for _, e := range []string{EndpointOTPRequest, EndpointOTPValidate, EndpointRefresh, EndpointLogout, EndpointRevokeAll, EndpointUnknown} {
+		for _, reason := range dpop.Reasons {
+			counted += r.m.refusals.Value(e, string(reason))
+		}
+	}
+	if total := r.m.refusals.Total(); total != 4 || counted != total {
+		t.Fatalf("refusals total = %d, in the closed vocabulary = %d, want 4 and 4", total, counted)
+	}
+	for _, reason := range []dpop.Reason{dpop.ReasonWrongKey, dpop.ReasonURL, dpop.ReasonStale, dpop.ReasonMalformed} {
+		if got := r.m.refusals.Value(EndpointRefresh, string(reason)); got != 1 {
+			t.Errorf("refusals{refresh,%s} = %d, want 1", reason, got)
+		}
+	}
+	// The session is untouched: the next proof by its key refreshes.
+	if got := r.post(t, routes.Refresh, refreshBody(sid, rt), proof(t, k, k, "m5", "POST", refreshURL, time.Now())); got.code != 200 {
+		t.Fatalf("refresh after refusals: %d %s", got.code, got.raw)
+	}
+	var none *Metrics
+	none.proofRefused(httptest.NewRequest("POST", routes.Refresh, http.NoBody), dpop.ErrKeyMismatch)
 }

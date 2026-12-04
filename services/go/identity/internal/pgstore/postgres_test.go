@@ -308,12 +308,43 @@ func TestMigrations_ChainIsContiguousAndScoped(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(chain) != 12 {
-		t.Fatalf("chain has %d steps, want 12", len(chain))
+	if len(chain) != 14 {
+		t.Fatalf("chain has %d steps, want 14", len(chain))
 	}
 	for i, step := range chain {
 		if step.Version != i+1 {
 			t.Fatalf("step %d is version %d: the chain is not contiguous", i, step.Version)
+		}
+	}
+
+	// 0013 creates the refresh operation records (ADR-0039), one table of its
+	// own that goes with its session, holding keyed hashes only, and touches
+	// no existing table or row.
+	if chain[12].Name != "0013_refresh_operations.sql" {
+		t.Errorf("step 13 is %q", chain[12].Name)
+	}
+	var code13 []string
+	for _, line := range strings.Split(chain[12].SQL, "\n") {
+		if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "--") {
+			code13 = append(code13, l)
+		}
+	}
+	v13 := strings.Join(code13, " ")
+	if strings.Count(v13, ";") != 1 || !strings.HasPrefix(v13, "CREATE TABLE identity_refresh_operations (") {
+		t.Errorf("0013 is not exactly one CREATE TABLE of its own: %q", v13)
+	}
+	for _, want := range []string{
+		"REFERENCES identity_sessions (session_id) ON DELETE CASCADE",
+		"CHECK (operation_hash ~ '^[0-9a-f]{64}$')", "CHECK (start_token_hash ~ '^[0-9a-f]{64}$')",
+		"CHECK (device_key_thumbprint <> '')", "NOT NULL DEFAULT FALSE",
+	} {
+		if !strings.Contains(v13, want) {
+			t.Errorf("0013 lacks %q", want)
+		}
+	}
+	for _, forbidden := range []string{"DELETE FROM", "UPDATE IDENTITY", "INSERT INTO", "TRUNCATE", "DROP ", "ALTER TABLE"} {
+		if strings.Contains(strings.ToUpper(v13), forbidden) {
+			t.Errorf("0013 contains %q", forbidden)
 		}
 	}
 
@@ -549,6 +580,28 @@ func TestMigrations_ReplayTableMatchesTheSharedStore(t *testing.T) {
 	}
 	if !strings.Contains(chain[0].SQL, pgshared.ReplayTableDDL) {
 		t.Error("migration 0001 no longer creates identity_dpop_replay exactly as pgshared.ReplayTableDDL states")
+	}
+}
+
+// edge-api reads session status through a view (ADR-0038). Migration 0014 is
+// exactly pgshared.SessionStatusViewDDL and nothing else: one view, five
+// columns, no table touched.
+func TestMigrations_SessionStatusViewMatchesTheSharedStore(t *testing.T) {
+	chain, err := Migrations()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if chain[13].Name != "0014_session_status_view.sql" {
+		t.Fatalf("step 14 is %q", chain[13].Name)
+	}
+	var code []string
+	for _, line := range strings.Split(chain[13].SQL, "\n") {
+		if l := strings.TrimSpace(line); l != "" && !strings.HasPrefix(l, "--") {
+			code = append(code, line)
+		}
+	}
+	if got := strings.Join(code, "\n"); got != pgshared.SessionStatusViewDDL {
+		t.Errorf("0014 = %q, want exactly pgshared.SessionStatusViewDDL", got)
 	}
 }
 

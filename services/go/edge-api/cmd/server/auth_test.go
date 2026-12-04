@@ -60,7 +60,7 @@ func fakeOpen(t *testing.T) *[]*fakeRuntime {
 	var made []*fakeRuntime
 	orig := openAuth
 	openAuth = func(_ context.Context, cfg auth.Config, log *slog.Logger) (authRuntime, error) {
-		a, err := auth.New(cfg, dpop.NewMemoryReplayStore(), nil, log)
+		a, err := auth.New(cfg, dpop.NewMemoryReplayStore(), testSessions, nil, log)
 		if err != nil {
 			return nil, err
 		}
@@ -238,7 +238,7 @@ func TestConfigureAuth_RoutesAreServedOnlyBehindAuthentication(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a, err := auth.New(ac, dpop.NewMemoryReplayStore(), nil, quiet)
+	a, err := auth.New(ac, dpop.NewMemoryReplayStore(), testSessions, nil, quiet)
 	if err != nil {
 		t.Fatal(err)
 	}

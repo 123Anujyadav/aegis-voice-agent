@@ -250,18 +250,17 @@ func TestToken_EnrolledRefreshWithoutProofFailsClosed(t *testing.T) {
 		}
 	})
 
-	t.Run("reuse still revokes", func(t *testing.T) {
+	// R1 (independent review L3): without a proof, a superseded token on an
+	// enrolled session is refused, and revokes nothing.
+	t.Run("a stale token without a proof revokes nothing", func(t *testing.T) {
 		r := newMemEnrollRig(t)
 		sess, _, _ := r.enrolOK(ctx, t, "req_a", "j1")
 		markSuperseded(r.repo, sess.SessionID, "rt_stolen")
-		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, "rt_stolen"); !errors.Is(err, ErrTokenReused) {
-			t.Fatalf("stale token on an enrolled session: err = %v, want ErrTokenReused", err)
+		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, "rt_stolen"); !errors.Is(err, ErrDeviceProofRequired) {
+			t.Fatalf("stale token on an enrolled session: err = %v, want ErrDeviceProofRequired", err)
 		}
-		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); !stored.IsRevoked {
-			t.Error("reuse did not revoke the enrolled session")
-		}
-		if _, _, err := r.svc.RefreshToken(ctx, sess.SessionID, sess.RefreshToken); !errors.Is(err, ErrInvalidToken) {
-			t.Errorf("after revocation: err = %v, want ErrInvalidToken", err)
+		if stored, _ := r.repo.GetSession(ctx, sess.SessionID); stored.IsRevoked {
+			t.Error("a stale token without a proof revoked the enrolled session")
 		}
 	})
 
@@ -277,8 +276,11 @@ func TestToken_EnrolledRefreshWithoutProofFailsClosed(t *testing.T) {
 	})
 }
 
-// 11: the token carries exactly the profile's claims — no MSISDN, tenant, code,
-// refresh token or session id.
+// 11: the token carries exactly the profile's claims — no MSISDN, tenant, code
+// or refresh token. Since ADR-0038 (owner direction of 2026-11-20) it carries
+// the session id as sid, so edge-api can refuse it once the session is revoked;
+// a session id is not a credential (refresh, logout and deletion also need the
+// refresh token and a proof by the device key).
 func TestToken_CarriesNoSensitiveData(t *testing.T) {
 	r := newMemEnrollRig(t)
 	sess, token, _ := r.enrolOK(context.Background(), t, "req_a", "j1")
@@ -292,7 +294,7 @@ func TestToken_CarriesNoSensitiveData(t *testing.T) {
 	for k := range claims {
 		keys = append(keys, k)
 	}
-	want := map[string]bool{"iss": true, "aud": true, "sub": true, "iat": true, "nbf": true, "exp": true, "jti": true, "cnf": true, "roles": true}
+	want := map[string]bool{"iss": true, "aud": true, "sub": true, "sid": true, "iat": true, "nbf": true, "exp": true, "jti": true, "cnf": true, "roles": true}
 	for _, k := range keys {
 		if !want[k] {
 			t.Errorf("unexpected claim %q", k)
@@ -301,12 +303,15 @@ func TestToken_CarriesNoSensitiveData(t *testing.T) {
 	if len(keys) != len(want) {
 		t.Errorf("claims = %v, want exactly %d", keys, len(want))
 	}
+	if string(claims["sid"]) != `"`+sess.SessionID+`"` {
+		t.Errorf("sid = %s, want the session's id", claims["sid"])
+	}
 
 	whole := token + string(payload)
 	for what, v := range map[string]string{
 		"MSISDN": rlMSISDN, "MSISDN digits": strings.TrimPrefix(rlMSISDN, "+"),
 		"tenant": "ten_in_south", "tenant claim": "tenant", "msisdn claim": "msisdn",
-		"OTP code": testOtpCode, "refresh token": sess.RefreshToken, "session id": sess.SessionID,
+		"OTP code": testOtpCode, "refresh token": sess.RefreshToken,
 	} {
 		if strings.Contains(whole, v) {
 			t.Errorf("the token carries the %s", what)

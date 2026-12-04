@@ -15,11 +15,10 @@ import (
 // does: the session id, its refresh token, and a DPoP proof whose htu is the
 // endpoint's own URL.
 //
-// PROOF FIRST. Unlike refresh and account deletion, which treat a superseded
-// refresh token as reuse before they look at the proof (refreshMismatch;
-// docs/phase19/REFRESH-TOKEN-THREAT-ANALYSIS.md §3, kept as it is: decision
-// R1 of 2026-11-14), these endpoints verify the proof and require the
-// session's own enrolled key BEFORE anything else can change. A missing,
+// PROOF FIRST. These endpoints verify the proof and require the session's own
+// enrolled key BEFORE anything else can change. (Refresh and account deletion
+// do the same since R1, owner decision of 2026-11-20; before it they treated a
+// superseded refresh token as reuse before looking at the proof.) A missing,
 // invalid, replayed, wrong-key or wrong-endpoint proof revokes nothing,
 // whatever refresh token comes with it. Only an authenticated request meets
 // refreshMismatch, so reuse found here revokes the one session, as refresh
@@ -37,9 +36,10 @@ import (
 // SESSIONS ONLY. Neither endpoint deletes or changes a sign-in method (a
 // Google identity and any other): the account signs in again as before.
 //
-// ACCESS TOKENS ALREADY ISSUED stay valid until they expire, at most 15
-// minutes (ADR-0029; O17): edge-api does not consult sessions. Refresh is
-// refused at once, so no new access token is issued.
+// ACCESS TOKENS ALREADY ISSUED name their session (sid). edge-api refuses them
+// once the session is revoked, within its cache bound (about 5 seconds;
+// ADR-0038, which closes O17). Refresh is refused at once, so no new access
+// token is issued.
 
 // Sign-out audit events. Each names only the session that asked (SessionID).
 const (

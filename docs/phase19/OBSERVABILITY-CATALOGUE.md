@@ -26,18 +26,20 @@ Every name is subsystem-prefixed (ADR-0013), and **every label has a closed voca
 | Metric | Type | Labels | Values | Meaning |
 |---|---|---|---|---|
 | `identity_auth_requests_total` | counter | `endpoint`, `outcome` | endpoint: `otp_request`, `otp_validate`, `token_refresh`, `account_delete`, `account_deletion_code`, `account_deletion_confirm` (an unknown path counts as `unknown` and is not labelled with the path). Outcome: `success`, or the response's problem code lower-cased without `ERR_` (e.g. `invalid_otp`, `rate_limited`) | Every response the API decides (line 26) |
-| `identity_security_events_total` | counter | `type` | `identity.otp.verification_failed`, `identity.otp.lockout`, `identity.refresh.token_reused`, `identity.device.enrolled`, `identity.device.reenrolled`, `identity.integrity.restricted`, `identity.integrity.rejected`, `identity.account.deleted`; anything else is `other` | The security audit events, counted once each (line 33) |
+| `identity_security_events_total` | counter | `type` | `identity.otp.verification_failed`, `identity.otp.lockout`, `identity.refresh.token_reused`, `identity.refresh.foreign_key_proof` (added 2026-11-20, F1), `identity.refresh.recovered` (added 2026-11-20, ADR-0039), `identity.device.enrolled`, `identity.device.reenrolled`, `identity.integrity.restricted`, `identity.integrity.rejected`, `identity.account.deleted`; anything else is `other` | The security audit events, counted once each (line 33) |
 | `identity_security_audit_failures_total` | counter | `type` | As above | Audit events that were **not** recorded. The code says any non-zero rate "should page" (line 40) |
 | `identity_play_integrity_outcomes_total` | counter | `outcome` | Verification outcomes | No verifier is configured, so every call would be `unavailable` (line 51) |
 | `identity_play_integrity_restrictions_total` | counter | `reason` | Restriction reasons | Why a verdict was restricted (line 52) |
 | `identity_otp_deliveries_total` | counter | `provider`, `outcome` | provider: a validated short name, else `other`. Outcome: `delivered`, `failed`, `timeout`, `abandoned` (`otpdelivery.Outcome`) | OTP send attempts per provider (line 59). **Hooked since 2026-11-12** (`bootstrap.Runtime.ObserveOtpDeliveries`, installed when the HTTP API is registered): the mock and any real provider |
 | `identity_deletion_code_deliveries_total` | counter | `provider`, `outcome` | As above | Account-deletion code sends, apart from sign-in (line 65). No provider is configured |
+| `identity_dpop_proof_refusals_total` | counter | `endpoint`, `reason` | endpoint: as `identity_auth_requests_total`. Reason: `dpop.Reasons` (`malformed`, `signature`, `method`, `url`, `access_token_binding`, `wrong_key`, `stale`, `future`, `replayed`, `other`) | Each refused DPoP proof, by why (added 2026-11-20, F1 option E). `url` across the board means a canonical-URL mismatch; `stale`/`future` mean device clocks; `wrong_key` means a token presented with another key's proof |
 
 ### edge-api (`services/go/edge-api/internal/auth/metrics.go`)
 
 | Metric | Type | Labels | Values | Meaning |
 |---|---|---|---|---|
 | `edge_api_auth_requests_total` | counter | `outcome` | `admitted`, `unauthenticated`, `invalid_token`, `invalid_dpop_proof`, `unavailable` (an unknown refusal code counts as `unavailable`, the fail-closed reading) | Every request the authenticator decided (line 14) |
+| `edge_api_session_checks_total` | counter | `outcome` | `live`, `cached`, `revoked`, `expired`, `unknown`, `mismatch`, `unavailable` | Each session check of a request whose token and proof verified (ADR-0038, added 2026-11-20; `internal/auth/session.go`). A refused session is also counted as `invalid_token` above, `unavailable` as `unavailable` |
 
 ### telephony-gateway (`services/go/telephony-gateway/internal/app/metrics.go`; the owner-held fence)
 

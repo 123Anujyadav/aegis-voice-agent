@@ -35,13 +35,20 @@
 //	      Integrity-Token header, or a token the verifier rejected),
 //	  429 ERR_RATE_LIMITED (+ Retry-After)
 //
-//	POST /v1/token/refresh    DPoP: <proof>   {"sessionId": "...", "refreshToken": "..."}
+//	POST /v1/token/refresh    DPoP: <proof>   {"sessionId": "...", "refreshToken": "...", "operationId": "..."}
+//	  operationId is optional: 32 lowercase hex characters, the same for every
+//	  retry of one refresh (ADR-0039). A retry after a lost response presents
+//	  the token the operation started with, from the same key, and gets NEW
+//	  tokens; without it, a retry after a lost response is reuse
 //	  200 {"accessToken": "...", "tokenType": "DPoP", "expiresIn": 900,
 //	       "refreshToken": "..."}
+//	  400 ERR_INVALID_INPUT (including a malformed operationId),
 //	  400 ERR_INVALID_DPOP_PROOF (as above, and a proof by another key),
 //	  400 ERR_INVALID_INTEGRITY_TOKEN (as above; nothing rotates),
 //	  401 ERR_INVALID_TOKEN (unknown, expired, revoked or reused refresh token
 //	      — reuse also revokes the session — or a session with no device key)
+//	  503 ERR_TEMPORARILY_UNAVAILABLE also when the operation cannot be
+//	      recorded or read: nothing rotates and nothing is revoked
 //
 //	POST /v1/account/delete   DPoP: <proof>   {"sessionId": "...", "refreshToken": "..."}
 //	  204 (no body): the account that owns the session is erased (app/erasure.go);
@@ -371,11 +378,13 @@ func (h *handler) refresh(w http.ResponseWriter, r *http.Request) {
 	var body struct {
 		SessionID    string `json:"sessionId"`
 		RefreshToken string `json:"refreshToken"`
+		OperationID  string `json:"operationId"`
 	}
 	if !h.decode(w, r, &body) {
 		return
 	}
-	if !sessionIDPattern.MatchString(body.SessionID) || !refreshTokenPattern.MatchString(body.RefreshToken) {
+	if !sessionIDPattern.MatchString(body.SessionID) || !refreshTokenPattern.MatchString(body.RefreshToken) ||
+		(body.OperationID != "" && !app.ValidRefreshOperationID(body.OperationID)) {
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_INPUT")
 		return
 	}
@@ -387,7 +396,10 @@ func (h *handler) refresh(w http.ResponseWriter, r *http.Request) {
 	if !ok {
 		return
 	}
-	access, refresh, err := h.svc.RefreshTokenWithDeviceProofAndIntegrity(r.Context(), body.SessionID, body.RefreshToken, r.Method, proof, integrity)
+	access, refresh, err := h.svc.RefreshDevice(r.Context(), app.DeviceRefresh{
+		SessionID: body.SessionID, RefreshToken: body.RefreshToken, Method: r.Method, Proof: proof,
+		IntegrityToken: integrity, OperationID: body.OperationID,
+	})
 	if err != nil || access == "" || refresh == "" {
 		h.fail(w, r, err)
 		return
@@ -617,9 +629,10 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 		h.problem(w, r, http.StatusUnauthorized, "ERR_SIGN_IN_REFUSED")
 	case errors.Is(err, app.ErrGoogleSignInUnavailable):
 		h.problem(w, r, http.StatusServiceUnavailable, "ERR_SIGN_IN_UNAVAILABLE")
-	case errors.Is(err, app.ErrMalformedGoogleSignIn):
+	case errors.Is(err, app.ErrMalformedGoogleSignIn), errors.Is(err, app.ErrInvalidRefreshOperation):
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_INPUT")
 	case errors.Is(err, app.ErrInvalidDeviceProof):
+		h.m.proofRefused(r, err)
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_DPOP_PROOF")
 	case errors.Is(err, app.ErrPlayIntegrityFailed):
 		h.problem(w, r, http.StatusBadRequest, "ERR_INVALID_INTEGRITY_TOKEN")
@@ -641,6 +654,7 @@ func (h *handler) fail(w http.ResponseWriter, r *http.Request, err error) {
 		errors.Is(err, app.ErrDeviceRefreshUnavailable), errors.Is(err, app.ErrTokenIssuanceUnavailable),
 		errors.Is(err, app.ErrAccountDeletionUnavailable),
 		errors.Is(err, app.ErrSignOutUnavailable), errors.Is(err, app.ErrSignOutContended),
+		errors.Is(err, app.ErrRefreshRecoveryUnavailable), errors.Is(err, app.ErrIdentityStoreUnavailable),
 		errors.Is(err, context.DeadlineExceeded):
 		h.problem(w, r, http.StatusServiceUnavailable, "ERR_TEMPORARILY_UNAVAILABLE")
 	default:

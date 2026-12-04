@@ -260,6 +260,35 @@ func TestBuild_InvalidURLs(t *testing.T) {
 			wantInvalid(t, err, "must be https")
 		})
 	}
+	// F1: the app's htu has a lower-case host and no default port (OkHttp
+	// normalises both), so a canonical URL written otherwise could never match
+	// a proof. Refused at startup, for both endpoints.
+	for name, mutate := range map[string]func(*SecurityConfig){
+		"enrolment upper-case host": func(c *SecurityConfig) {
+			c.EnrollmentCanonicalURL = "https://Identity.example.test/v1/otp/validate"
+		},
+		"refresh upper-case host": func(c *SecurityConfig) {
+			c.RefreshCanonicalURL = "https://IDENTITY.EXAMPLE.TEST/v1/token/refresh"
+		},
+		"enrolment explicit :443": func(c *SecurityConfig) {
+			c.EnrollmentCanonicalURL = "https://identity.example.test:443/v1/otp/validate"
+		},
+		"both explicit :443": func(c *SecurityConfig) {
+			c.EnrollmentCanonicalURL = "https://identity.example.test:443/v1/otp/validate"
+			c.RefreshCanonicalURL = "https://identity.example.test:443/v1/token/refresh"
+		},
+		"refresh empty port": func(c *SecurityConfig) { c.RefreshCanonicalURL = "https://identity.example.test:/v1/token/refresh" },
+		"enrolment trailing-dot host": func(c *SecurityConfig) {
+			c.EnrollmentCanonicalURL = "https://identity.example.test./v1/otp/validate"
+		},
+	} {
+		t.Run(name, func(t *testing.T) {
+			c := validConfig(path)
+			mutate(&c)
+			_, err := Build(c, validDeps())
+			wantInvalid(t, err, "lower-case host and no explicit default port")
+		})
+	}
 	for name, mutate := range map[string]func(*SecurityConfig){
 		"another host": func(c *SecurityConfig) { c.RefreshCanonicalURL = "https://auth.example.test/v1/token/refresh" },
 		"another port": func(c *SecurityConfig) {

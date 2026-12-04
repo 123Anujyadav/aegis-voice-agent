@@ -380,6 +380,11 @@ type IdentityRepository interface {
 	// It is what makes refresh-token rotation single-use: a read-compare-
 	// SaveSession sequence let two refreshes of one token both succeed, and
 	// let a rotation overwrite a revocation that landed after the read.
+	//
+	// A swap that changes the refresh token also deletes the session's refresh
+	// operation record (ADR-0039, RefreshOperationRepository), in the same
+	// transaction: any rotation ends the operation, so an old operation id
+	// can never recover after the phone has moved on.
 	ReplaceSession(ctx context.Context, session *UserSession, expectedRefreshTokenHash string) error
 	// SupersededRefreshToken reports whether refreshTokenHash is a refresh
 	// token the session once held and has rotated away from: the evidence
@@ -448,6 +453,9 @@ type MemoryIdentityRepository struct {
 	// asked (session_signout_memory.go), created on first use; one goes with
 	// its session.
 	revocations map[string]sessionRevocationRecord
+	// refreshOps are the sessions' latest refresh operations (ADR-0039,
+	// refresh_recovery.go), created on first use; one goes with its session.
+	refreshOps map[string]RefreshOperation
 }
 
 // otpRateState is one MSISDN's rate-limit state: the times of its OTP requests
@@ -816,6 +824,47 @@ func (m *MemoryIdentityRepository) ReplaceSession(ctx context.Context, session *
 	}
 	m.mu.Lock()
 	defer m.mu.Unlock()
+	return m.replaceSessionLocked(session, expectedRefreshTokenHash)
+}
+
+// ReplaceSessionRecordingOperation implements RefreshOperationRepository: the
+// swap and the record change under one write lock.
+func (m *MemoryIdentityRepository) ReplaceSessionRecordingOperation(_ context.Context, session *UserSession, expectedRefreshTokenHash string, op *RefreshOperation) error {
+	if err := CheckStorableSession(session); err != nil {
+		return err
+	}
+	if err := CheckStorableRefreshOperation(session, op); err != nil {
+		return err
+	}
+	m.mu.Lock()
+	defer m.mu.Unlock()
+	if err := m.replaceSessionLocked(session, expectedRefreshTokenHash); err != nil {
+		return err
+	}
+	if op == nil {
+		return nil
+	}
+	if m.refreshOps == nil {
+		m.refreshOps = map[string]RefreshOperation{}
+	}
+	m.refreshOps[session.SessionID] = *op
+	return nil
+}
+
+// RefreshOperation implements RefreshOperationRepository.
+func (m *MemoryIdentityRepository) RefreshOperation(_ context.Context, sessionID string) (*RefreshOperation, error) {
+	m.mu.RLock()
+	defer m.mu.RUnlock()
+	op, ok := m.refreshOps[sessionID]
+	if !ok {
+		return nil, nil
+	}
+	return &op, nil
+}
+
+// replaceSessionLocked is ReplaceSession's compare-and-swap. The caller holds
+// the write lock.
+func (m *MemoryIdentityRepository) replaceSessionLocked(session *UserSession, expectedRefreshTokenHash string) error {
 	stored, exists := m.sessions[session.SessionID]
 	if !exists || stored.IsRevoked || !equalHash(stored.RefreshTokenHash, expectedRefreshTokenHash) {
 		return ErrSessionConflict
@@ -829,6 +878,9 @@ func (m *MemoryIdentityRepository) ReplaceSession(ctx context.Context, session *
 			m.superseded[session.SessionID] = map[string]struct{}{}
 		}
 		m.superseded[session.SessionID][expectedRefreshTokenHash] = struct{}{}
+		// A rotation ends the session's refresh operation (ADR-0039);
+		// ReplaceSessionRecordingOperation then records the new one.
+		delete(m.refreshOps, session.SessionID)
 	}
 	return nil
 }
@@ -901,9 +953,17 @@ const (
 	EventOtpLockout SecurityEventType = "identity.otp.lockout"
 	// EventRefreshTokenReused records a refresh token presented after it was
 	// rotated away: the exfiltration alarm (ADR-0010 §6, §9). The session
-	// family is revoked; the event is emitted whether or not the revocation
-	// succeeded, because the reuse happened either way.
+	// family is revoked. On the proof-bound endpoints it is raised only when
+	// the token came with a valid proof from the session's own key (R1, owner
+	// decision of 2026-11-20), once per revocation; it is still emitted when
+	// the revocation failed, because the reuse happened either way.
 	EventRefreshTokenReused SecurityEventType = "identity.refresh.token_reused"
+	// EventRefreshForeignKeyProof records a refresh that presented the
+	// session's CURRENT refresh token with a valid DPoP proof from a key other
+	// than the session's (F1 option E, owner decision of 2026-11-20): the token
+	// left the device without its key. The request is refused and nothing
+	// changes; the event is the monitoring signal.
+	EventRefreshForeignKeyProof SecurityEventType = "identity.refresh.foreign_key_proof"
 	// EventDeviceEnrolled records a device-key enrolment: a verified code
 	// that created a device-bound session (ADR-0010 §10 "audit logging for
 	// enrolment").
@@ -1043,6 +1103,9 @@ type IdentityService struct {
 	// configured with its own endpoint's canonical URL. Nil — the default —
 	// means proof-bound refresh is not configured and is refused.
 	refreshProof *dpop.Verifier
+	// refreshRecoveryWindow is how long a refresh operation can be recovered
+	// (ADR-0039); zero is DefaultRefreshRecoveryWindow.
+	refreshRecoveryWindow time.Duration
 	// deletionProof verifies device-key proofs for account deletion (htu:
 	// the deletion URL). Nil, the default, means deletion is not configured
 	// and is refused (erasure.go).
@@ -1499,16 +1562,6 @@ func (s *IdentityService) ValidateOtpWithDeviceProofAndIntegrity(ctx context.Con
 	return session, token, nil
 }
 
-// acceptRefreshProof is step 5's tail: the verified proof's key must be the
-// session's enrolled key, and then, with a token, integrity is re-assessed
-// (ADR-0031 D31.4) onto session for the compare-and-swap to write.
-func (s *IdentityService) acceptRefreshProof(ctx context.Context, session *UserSession, verified *dpop.Verified, integrityToken, proof string) error {
-	if verified.JKT != session.DeviceKeyThumbprint {
-		return fmt.Errorf("%w: proof key is not the enrolled key", ErrInvalidDeviceProof)
-	}
-	return s.reassessIntegrity(ctx, session, integrityToken, proof, verified.JKT)
-}
-
 // refreshMismatch answers a refresh token that is not the session's current
 // one.
 //
@@ -1519,8 +1572,17 @@ func (s *IdentityService) acceptRefreshProof(ctx context.Context, session *UserS
 // any mismatch let anyone who knew a session id revoke it by sending any string
 // (docs/phase19/REFRESH-TOKEN-THREAT-ANALYSIS.md §3).
 //
-// If the store cannot say, the mismatch is treated as reuse: revoking is the
-// safe failure, and an attacker cannot make the store fail.
+// If the store cannot say, the store's error is returned and NOTHING is
+// revoked or audited (R1, owner decision of 2026-11-20). Treating a store fault
+// as reuse let a request with any never-held token, timed so the lookup failed,
+// raise a false theft alarm; and every proof-bound caller reaches this only
+// after the request's DPoP proof and key were verified, so a transient store
+// fault is not evidence of theft.
+//
+// The revocation is conditional where the repository supports it
+// (SessionRevocationRepository.RevokeSessionOnce): only the request that
+// actually revoked the session audits the reuse, so concurrent presentations of
+// one superseded token raise the alarm once.
 //
 // ErrTokenReused says the family was revoked. When the store refused the
 // revocation that is untrue (the session is still live for whoever holds its
@@ -1528,15 +1590,45 @@ func (s *IdentityService) acceptRefreshProof(ctx context.Context, session *UserS
 // with errors.Is; a successful revocation returns the sentinel itself.
 func (s *IdentityService) refreshMismatch(ctx context.Context, sessionID, presentedHash string) error {
 	superseded, err := s.repo.SupersededRefreshToken(ctx, sessionID, presentedHash)
-	if err == nil && !superseded {
+	if err != nil {
+		return fmt.Errorf("%w: checking the presented refresh token: %w", ErrIdentityStoreUnavailable, err)
+	}
+	if !superseded {
 		return ErrInvalidToken
 	}
-	revokeErr := s.repo.RevokeSession(ctx, sessionID)
-	s.audit(SecurityEvent{Type: EventRefreshTokenReused, At: time.Now(), SessionID: sessionID})
+	revoked := true
+	var revokeErr error
+	if once, ok := s.repo.(SessionRevocationRepository); ok {
+		revoked, revokeErr = once.RevokeSessionOnce(ctx, sessionID)
+	} else {
+		revokeErr = s.repo.RevokeSession(ctx, sessionID)
+	}
 	if revokeErr != nil {
+		s.audit(SecurityEvent{Type: EventRefreshTokenReused, At: time.Now(), SessionID: sessionID})
 		return fmt.Errorf("%w: revoking the session failed: %w", ErrTokenReused, revokeErr)
 	}
+	if revoked {
+		s.audit(SecurityEvent{Type: EventRefreshTokenReused, At: time.Now(), SessionID: sessionID})
+	}
 	return ErrTokenReused
+}
+
+// verifySessionProof is the proof-first check shared by refresh and deletion
+// (R1): the proof must verify (its jti is then reserved) and its key must be the
+// session's enrolled key. A refusal changes nothing; a replay store that cannot
+// answer fails closed with its own error.
+func verifySessionProof(ctx context.Context, verifier *dpop.Verifier, session *UserSession, method, proof string) (*dpop.Verified, error) {
+	verified, err := verifier.Verify(ctx, proof, method)
+	switch {
+	case errors.Is(err, dpop.ErrInvalidProof):
+		return nil, fmt.Errorf("%w: %w", ErrInvalidDeviceProof, err)
+	case err != nil:
+		return nil, err
+	}
+	if verified.JKT != session.DeviceKeyThumbprint {
+		return nil, fmt.Errorf("%w: %w", ErrInvalidDeviceProof, dpop.ErrKeyMismatch)
+	}
+	return verified, nil
 }
 
 // issueBoundAccessToken signs an access token for the STORED session. Subject,
@@ -1555,7 +1647,7 @@ func (s *IdentityService) issueBoundAccessToken(ctx context.Context, sessionID s
 	if stored.IsRevoked || time.Now().After(stored.ExpiresAt) || stored.DeviceKeyThumbprint == "" {
 		return "", ErrAccessTokenIssuance
 	}
-	return s.accessTokens.Issue(stored.SubscriberID, stored.Roles, stored.DeviceKeyThumbprint)
+	return s.accessTokens.Issue(stored.SessionID, stored.SubscriberID, stored.Roles, stored.DeviceKeyThumbprint)
 }
 
 // wrongCode handles a code that is WRONG for a live, unexhausted, unexpired
@@ -1861,21 +1953,21 @@ func (s *IdentityService) RefreshToken(ctx context.Context, sessionID, oldRefres
 		return "", "", ErrInvalidToken
 	}
 
+	// A DEVICE-BOUND SESSION IS NOT REFRESHED ON THE REFRESH TOKEN ALONE. Its
+	// access tokens carry cnf.jkt, and ADR-0010 binds refresh to the device
+	// key, so a refresh must prove possession of the enrolled key — through
+	// RefreshTokenWithDeviceProof, never this method. It runs BEFORE the reuse
+	// check (R1; independent review L3): without a proof, a superseded token
+	// is not evidence of theft and must not revoke the session.
+	if session.DeviceKeyThumbprint != "" {
+		return "", "", ErrDeviceProofRequired
+	}
+
 	// Compared as keyed hashes, in constant time: the store holds no raw
 	// token to compare against.
 	presentedHash := s.refreshTokenHash(oldRefreshToken)
 	if !equalHash(session.RefreshTokenHash, presentedHash) {
 		return "", "", s.refreshMismatch(ctx, sessionID, presentedHash)
-	}
-
-	// A DEVICE-BOUND SESSION IS NOT REFRESHED ON THE REFRESH TOKEN ALONE. Its
-	// access tokens carry cnf.jkt, and ADR-0010 binds refresh to the device
-	// key, so a refresh must prove possession of the enrolled key — through
-	// RefreshTokenWithDeviceProof, never this method. It runs AFTER the reuse
-	// check, so a stale token still revokes, and BEFORE rotation, so the token
-	// presented stays valid for the proof-bound refresh.
-	if session.DeviceKeyThumbprint != "" {
-		return "", "", ErrDeviceProofRequired
 	}
 
 	newRefreshToken := s.generateSecureToken()
@@ -1932,17 +2024,22 @@ func (s *IdentityService) RefreshToken(ctx context.Context, sessionID, oldRefres
 //  1. Verifier and signer configured, else refused before anything is read.
 //  2. Session missing, revoked or expired: ErrInvalidToken, exactly as
 //     RefreshToken answers.
-//  3. A refresh token that is not the current one is answered by
-//     refreshMismatch, exactly as RefreshToken does: a token the session once
-//     held is reuse and revokes it; one it never held is refused without
-//     revoking. This runs BEFORE the proof, so a superseded token revokes
-//     whatever proof accompanies it.
-//  4. An unenrolled session is refused: there is no key to prove.
-//  5. The proof is verified and its jti reserved; then its key must be the
-//     enrolled one. Any failure here returns without rotating or revoking, so
-//     the presented refresh token stays valid — but a proof that passed
-//     verification is spent, even if a later step fails, and must not be
-//     resent.
+//  3. An unenrolled session is refused: there is no key to prove.
+//  4. PROOF FIRST (R1, owner decision of 2026-11-20): the proof is verified and
+//     its jti reserved; then its key must be the enrolled one. Any failure
+//     returns without rotating, revoking or auditing, whatever refresh token
+//     came with it. A proof that passed verification is spent, even if a
+//     later step fails, and must not be resent.
+//  5. Only now is the refresh token compared. One that is not the current one
+//     is first offered to recovery (ADR-0039, RefreshDevice): only a retry of
+//     the session's latest operation, by its key, with exactly its starting
+//     token, within the window, recovers. Anything else is answered by
+//     refreshMismatch: a token the session once held, presented with the
+//     session's own key, is reuse and revokes it (audited once); one it never
+//     held is refused without revoking. With a token, Play Integrity is
+//     re-assessed (ADR-0031 D31.4) only after the refresh token is known to be
+//     current or recovering, so a superseded or unknown token spends no
+//     assessment.
 //  6. The access token is signed from the STORED session, BEFORE rotating. A
 //     signing failure therefore rotates nothing.
 //  7. The rotation is the same compare-and-swap RefreshToken uses. Only if it
@@ -1963,40 +2060,53 @@ func (s *IdentityService) RefreshTokenWithDeviceProof(ctx context.Context, sessi
 // ErrPlayIntegrityFailed, and nothing rotates. Without a token the session
 // keeps its tier.
 func (s *IdentityService) RefreshTokenWithDeviceProofAndIntegrity(ctx context.Context, sessionID, oldRefreshToken, method, proof, integrityToken string) (string, string, error) {
-	if s.refreshProof == nil {
-		return "", "", ErrDeviceRefreshUnavailable
-	}
-	if s.accessTokens == nil {
-		return "", "", ErrTokenIssuanceUnavailable
-	}
+	return s.RefreshDevice(ctx, DeviceRefresh{
+		SessionID: sessionID, RefreshToken: oldRefreshToken, Method: method, Proof: proof, IntegrityToken: integrityToken,
+	})
+}
 
-	session, err := s.repo.GetSession(ctx, sessionID)
-	if err != nil || session.IsRevoked {
-		return "", "", ErrInvalidToken
+// RefreshDevice is RefreshTokenWithDeviceProofAndIntegrity with an optional
+// refresh operation id (ADR-0039, refresh_recovery.go).
+//
+// With an id, a refresh of the current token records the operation (keyed
+// hashes of the id and of the token presented, the proof's key, the time) in
+// the same transaction as the rotation. A retry of that operation after a lost
+// response presents the token it started with, now superseded: it recovers,
+// rotating the session's CURRENT token to a new one (no earlier token is ever
+// returned), and is audited as EventRefreshRecovered. The
+// next refresh with the delivered tokens replaces it, and from then on the old
+// token is plain reuse. Without an id, a refresh deletes the session's record.
+//
+// Recovery is ONE-SHOT: the record is kept, marked Recovered, and a further
+// retry of the same operation is refused (ErrInvalidToken) without revoking.
+//
+// A store that cannot record or read the operation answers
+// ErrRefreshRecoveryUnavailable and changes nothing; it is never reuse.
+func (s *IdentityService) RefreshDevice(ctx context.Context, req DeviceRefresh) (string, string, error) {
+	sessionID, oldRefreshToken := req.SessionID, req.RefreshToken
+	session, err := s.refreshableSession(ctx, req)
+	if err != nil {
+		return "", "", err
 	}
-	if time.Now().After(session.ExpiresAt) {
-		return "", "", ErrInvalidToken
+	verified, err := verifySessionProof(ctx, s.refreshProof, session, req.Method, req.Proof)
+	if err != nil {
+		// The session's CURRENT refresh token, with a valid proof from another
+		// key, means the token left the device without its key (F1 option E):
+		// recorded, and refused like any wrong-key proof. Nothing changes.
+		if errors.Is(err, dpop.ErrKeyMismatch) && equalHash(session.RefreshTokenHash, s.refreshTokenHash(oldRefreshToken)) {
+			s.audit(SecurityEvent{Type: EventRefreshForeignKeyProof, At: time.Now(), SessionID: sessionID})
+		}
+		return "", "", err
 	}
 	// Compared as keyed hashes, in constant time: the store holds no raw
 	// token to compare against.
 	presentedHash := s.refreshTokenHash(oldRefreshToken)
-	if !equalHash(session.RefreshTokenHash, presentedHash) {
-		return "", "", s.refreshMismatch(ctx, sessionID, presentedHash)
-	}
-	if session.DeviceKeyThumbprint == "" {
-		return "", "", ErrSessionNotDeviceBound
-	}
-
-	verified, err := s.refreshProof.Verify(ctx, proof, method)
-	switch {
-	case errors.Is(err, dpop.ErrInvalidProof):
-		return "", "", fmt.Errorf("%w: %w", ErrInvalidDeviceProof, err)
-	case err != nil:
-		// The replay store could not answer: fail closed.
+	op, recovering, err := s.refreshOperation(ctx, session, req.OperationID, presentedHash, verified.JKT)
+	if err != nil {
 		return "", "", err
 	}
-	if perr := s.acceptRefreshProof(ctx, session, verified, integrityToken, proof); perr != nil {
-		return "", "", perr
+	if ierr := s.reassessIntegrity(ctx, session, req.IntegrityToken, req.Proof, verified.JKT); ierr != nil {
+		return "", "", ierr
 	}
 
 	accessToken, err := s.issueBoundAccessToken(ctx, sessionID)
@@ -2004,15 +2114,54 @@ func (s *IdentityService) RefreshTokenWithDeviceProofAndIntegrity(ctx context.Co
 		return "", "", fmt.Errorf("%w: %w", ErrAccessTokenIssuance, err)
 	}
 
+	// The swap compares against the session's CURRENT token: the presented
+	// one, or for a recovery the token the lost response carried (and the
+	// record is kept, marked Recovered, so recovery happens once). Losing it
+	// (a concurrent refresh or recovery) is ErrInvalidToken with no
+	// revocation.
+	expected := session.RefreshTokenHash
 	newRefreshToken := s.generateSecureToken()
 	session.RefreshTokenHash = s.refreshTokenHash(newRefreshToken)
-	if err := s.repo.ReplaceSession(ctx, session, presentedHash); err != nil {
-		if errors.Is(err, ErrSessionConflict) {
-			return "", "", ErrInvalidToken
-		}
+	if err := s.recordingSwap(ctx, session, expected, op, req.OperationID != ""); err != nil {
 		return "", "", err
 	}
+	if recovering {
+		s.audit(SecurityEvent{Type: EventRefreshRecovered, At: s.now(), SessionID: sessionID})
+	}
 	return accessToken, newRefreshToken, nil
+}
+
+// refreshableSession is RefreshDevice's steps 1-3: a well-formed operation id,
+// the verifier and signer configured, then the stored session live and
+// enrolled, and a store that keeps operation records when an id is sent.
+func (s *IdentityService) refreshableSession(ctx context.Context, req DeviceRefresh) (*UserSession, error) {
+	if req.OperationID != "" && !ValidRefreshOperationID(req.OperationID) {
+		return nil, ErrInvalidRefreshOperation
+	}
+	if s.refreshProof == nil {
+		return nil, ErrDeviceRefreshUnavailable
+	}
+	if s.accessTokens == nil {
+		return nil, ErrTokenIssuanceUnavailable
+	}
+	session, err := s.repo.GetSession(ctx, req.SessionID)
+	switch {
+	case errors.Is(err, ErrInvalidToken):
+		return nil, ErrInvalidToken
+	case err != nil:
+		// A store that cannot answer is not a dead session (independent
+		// review M2): 503, so the phone keeps its session and retries.
+		return nil, fmt.Errorf("%w: reading the session: %w", ErrIdentityStoreUnavailable, err)
+	case session.IsRevoked || time.Now().After(session.ExpiresAt):
+		return nil, ErrInvalidToken
+	}
+	if session.DeviceKeyThumbprint == "" {
+		return nil, ErrSessionNotDeviceBound
+	}
+	if _, ok := s.repo.(RefreshOperationRepository); req.OperationID != "" && !ok {
+		return nil, ErrRefreshRecoveryUnavailable
+	}
+	return session, nil
 }
 
 func (s *IdentityService) hashString(input string) string {

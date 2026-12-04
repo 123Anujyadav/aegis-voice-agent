@@ -26,6 +26,7 @@ func TestSecurityAuditLog_Postgres_AppendsEvents(t *testing.T) {
 		{Type: app.EventOtpLockout, At: at, RequestID: auditReq, LockedUntil: at.Add(15 * time.Minute)},
 		{Type: app.EventRefreshTokenReused, At: at, SessionID: auditSess},
 		{Type: app.EventDeviceEnrolled, At: at, SessionID: auditSess},
+		{Type: app.EventRefreshForeignKeyProof, At: at, SessionID: auditSess},
 	} {
 		if err := log.Record(e); err != nil {
 			t.Fatalf("%s: %v", e.Type, err)
@@ -33,8 +34,8 @@ func TestSecurityAuditLog_Postgres_AppendsEvents(t *testing.T) {
 	}
 	var n int
 	var lockedUntil time.Time
-	if err := env.poolB.QueryRow(ctx, `SELECT count(*) FROM identity_security_audit`).Scan(&n); err != nil || n != 4 {
-		t.Fatalf("rows = (%d, %v), want 4", n, err)
+	if err := env.poolB.QueryRow(ctx, `SELECT count(*) FROM identity_security_audit`).Scan(&n); err != nil || n != 5 {
+		t.Fatalf("rows = (%d, %v), want 5", n, err)
 	}
 	if err := env.poolB.QueryRow(ctx, `SELECT locked_until FROM identity_security_audit WHERE event_type = $1`,
 		string(app.EventOtpLockout)).Scan(&lockedUntil); err != nil || !lockedUntil.Equal(at.Add(15*time.Minute)) {

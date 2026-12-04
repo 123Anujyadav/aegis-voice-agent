@@ -13,6 +13,11 @@ import "github.com/callscreen/callscreen-platform/packages/go/metrics"
 // costs the same at any rate and needs no request detail.
 const MetricAuthRequests = "edge_api_auth_requests_total"
 
+// MetricSessionChecks counts each session check (ADR-0038) by outcome: live,
+// cached, revoked, expired, unknown, mismatch or unavailable (session.go). Only
+// requests whose token and proof verified are checked.
+const MetricSessionChecks = "edge_api_session_checks_total"
+
 // Outcomes recorded under the "outcome" label. The vocabulary is closed: one
 // value per decision Middleware can make, so the label cannot grow without
 // bound and carries nothing from the request.
