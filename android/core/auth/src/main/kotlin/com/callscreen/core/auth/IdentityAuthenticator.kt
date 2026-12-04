@@ -15,6 +15,7 @@ import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.NonCancellable
 import kotlinx.coroutines.sync.Mutex
 import kotlinx.coroutines.sync.withLock
 import kotlinx.coroutines.withContext
@@ -302,13 +303,13 @@ public class IdentityAuthenticator(
             when (val result = client.deleteAccount(stored.sessionId, stored.refreshToken)) {
                 is IdentityResult.Success -> {
                     // Erased on the server: a session left behind only fails its next refresh.
-                    runCatching { store.clear() }
+                    clearDurably()
                     session.value = SessionState.SignedOut(SessionEndCause.ACCOUNT_DELETED)
                     runCatching { onAccountDeleted() }
                     AccountDeletionOutcome.Deleted
                 }
                 is IdentityResult.Failure -> if (result.error == IdentityError.SessionEnded) {
-                    runCatching { store.clear() }
+                    clearDurably()
                     session.value = SessionState.SignedOut(SessionEndCause.SESSION_ENDED)
                     AccountDeletionOutcome.SessionEnded
                 } else {
@@ -403,7 +404,7 @@ public class IdentityAuthenticator(
                     // Unresolved: the stored token may be superseded, and sending it
                     // would be reuse. This phone is signed out anyway (Q2), unconfirmed.
                     is Settled.Unresolved -> {
-                        runCatching { store.clear() }
+                        clearDurably()
                         return@withContext SignOutOutcome.SignedOut(serverConfirmed = false)
                     }
                     // Confirmed only when identity said the session had ended.
@@ -412,7 +413,7 @@ public class IdentityAuthenticator(
                 val result = withSignOutRetry(start) { timeout -> client.logout(stored.sessionId, stored.refreshToken, timeout) }
                 val confirmed = result is IdentityResult.Success ||
                     (result is IdentityResult.Failure && result.error == IdentityError.SessionEnded)
-                runCatching { store.clear() }
+                clearDurably()
                 SignOutOutcome.SignedOut(confirmed)
             }
             // Published from the caller's context, as before A2, still under the lock.
@@ -450,11 +451,11 @@ public class IdentityAuthenticator(
                 }
                 when (val result = withSignOutRetry(start) { timeout -> client.revokeAll(stored.sessionId, stored.refreshToken, timeout) }) {
                     is IdentityResult.Success -> {
-                        runCatching { store.clear() }
+                        clearDurably()
                         RevokeAllOutcome.SignedOutEverywhere
                     }
                     is IdentityResult.Failure -> if (result.error == IdentityError.SessionEnded) {
-                        runCatching { store.clear() }
+                        clearDurably()
                         RevokeAllOutcome.SessionEnded
                     } else {
                         RevokeAllOutcome.Failed(result.error)
@@ -631,18 +632,36 @@ public class IdentityAuthenticator(
      * refresh token may already be superseded, and presenting it again would
      * be reuse.
      */
-    private suspend fun persist(session: StoredSession): Boolean = try {
-        store.write(session)
-        true
-    } catch (e: CancellationException) {
-        throw e
-    } catch (e: Exception) {
-        runCatching { store.clear() }
+    private suspend fun persist(session: StoredSession): Boolean = withContext(NonCancellable) {
+        // NonCancellable (independent AI review of #329, finding 1): this runs
+        // after the server has rotated the tokens. If a cancelled caller
+        // (a closed screen's scope) interrupted the write, the old, now
+        // superseded refresh token would stay stored, and presenting it again
+        // is reuse: the session revoked and a false theft alarm.
+        try {
+            store.write(session)
+            true
+        } catch (e: Exception) {
+            clearDurably()
+            false
+        }
+    }
+
+    /**
+     * Clears the stored session even if the caller has been cancelled, trying
+     * twice. True when a clear succeeded. A clear that keeps failing is
+     * reported, never swallowed silently by a cancellation (independent AI
+     * review of #329, findings 1 and 4).
+     */
+    private suspend fun clearDurably(): Boolean = withContext(NonCancellable) {
+        repeat(CLEAR_ATTEMPTS) {
+            if (runCatching { store.clear() }.isSuccess) return@withContext true
+        }
         false
     }
 
     private suspend fun signedOut(reason: SignedOutReason): AuthState {
-        runCatching { store.clear() }
+        clearDurably()
         session.value = SessionState.SignedOut(SessionEndCause.of(reason))
         return AuthState.SignedOut(reason)
     }
@@ -661,6 +680,9 @@ public class IdentityAuthenticator(
         public const val REFRESH_MARGIN_SECONDS: Long = 60
 
         private const val SERVER_ERROR = 500
+
+        /** How many times a local clear is tried before it is reported as failed. */
+        private const val CLEAR_ATTEMPTS = 2
 
         private val OPERATION_ID = Regex("^[0-9a-f]{32}$")
 

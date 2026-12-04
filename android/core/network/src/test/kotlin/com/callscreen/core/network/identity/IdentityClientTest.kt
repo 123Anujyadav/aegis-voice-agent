@@ -669,6 +669,23 @@ class IdentityClientTest {
         assertEquals(0, server.requestCount, "a timed-out call was sent once its lookup ended")
     }
 
+    @Test
+    @DisplayName("a 503 with Retry-After: 0 is answered, never resent: the same proof and token go out once")
+    fun aRetryAfterZeroIsNotResent() {
+        // Independent AI review of #329, finding 2: OkHttp's follow-up logic
+        // resends the identical request on a 503 with Retry-After: 0, whatever
+        // retryOnConnectionFailure says, unless the body is one-shot.
+        server.enqueue(
+            MockResponse().setResponseCode(503).setHeader("Retry-After", "0")
+                .setHeader("Content-Type", "application/problem+json").setBody("""{"code":"ERR_TEMPORARILY_UNAVAILABLE"}"""),
+        )
+        server.enqueue(MockResponse().setResponseCode(204)) // what a resend would be given
+        val result = client().logout(sessionId, refreshToken)
+        assertTrue(result is IdentityResult.Failure, "a resent request reached the 204: $result")
+        Thread.sleep(300) // a resend would arrive at once
+        assertEquals(1, server.requestCount, "the identical request was sent more than once")
+    }
+
     /** logout and revokeAll with a per-request timeout, by route. */
     private val signOutTimeouts: List<Pair<String, (IdentityClient, String, String, Long) -> IdentityResult<Unit>>> = listOf(
         "/v1/session/logout" to { c, s, t, ms -> c.logout(s, t, ms) },
