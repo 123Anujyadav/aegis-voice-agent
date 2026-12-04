@@ -26,26 +26,19 @@ import (
 // inside 64 random hex characters cannot be mistaken for a leak.
 var saRequestIDs = regexp.MustCompile(`req_[0-9a-f]{64}`)
 
-// saVolatile are the server-generated fields every problem body and log line
-// carries: RFC 3339 timestamps (a nanosecond fraction is nine random-looking
-// digits) and correlation ids ("corr_" plus 26 Crockford base32 characters,
-// packages/go/middleware). A code's six digits can occur by chance inside
-// either: a hardening run on 2026-11-22 failed on
-// "timestamp":"2026-11-22T23:42:19.341301246Z" carrying the code 130124.
-// They are masked only when they match these exact formats, so a secret
-// written into such a field in any other shape is still caught.
-var saVolatile = []*regexp.Regexp{
-	regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})`),
-	regexp.MustCompile(`corr_[0-9A-HJKMNP-TV-Z]{26}`),
-}
+// saTimestamps are RFC 3339 timestamps, which every problem body carries: a
+// nanosecond fraction is nine random-looking digits, and a code's six digits
+// can occur in it by chance (a hardening run on 2026-11-22 failed on
+// "2026-11-22T23:42:19.341301246Z" carrying the code 130124). A timestamp is
+// masked only when it matches this exact format AND is not glued to another
+// digit on either side, so a code written right next to a timestamp
+// ("code=132026-11-22T...", "...+05:301234") is still caught.
+var saTimestamps = regexp.MustCompile(`(^|[^0-9])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})([^0-9]|$)`)
 
-// saMask removes request ids and the volatile fields before a scan.
+// saMask removes request ids and the timestamps before a scan.
 func saMask(s string) string {
 	s = saRequestIDs.ReplaceAllString(s, "req_<masked>")
-	for _, re := range saVolatile {
-		s = re.ReplaceAllString(s, "<volatile>")
-	}
-	return s
+	return saTimestamps.ReplaceAllString(s, "${1}<timestamp>${2}")
 }
 
 // failingDeletionSender is a provider that refuses, quoting the number as a
@@ -192,32 +185,35 @@ func TestSecurityAssurance_DeletionEndpointsLeakNoNumberOrCode(t *testing.T) {
 	}
 }
 
-// TestSecurityAssurance_MaskHidesOnlyTheExactVolatileFormats pins saMask: the
-// exact timestamp and correlation-id formats are masked, and a code in any
-// other shape, including a malformed timestamp or id, is still visible.
-func TestSecurityAssurance_MaskHidesOnlyTheExactVolatileFormats(t *testing.T) {
+// TestSecurityAssurance_MaskHidesOnlyTheExactTimestamps pins saMask: a
+// well-formed timestamp standing on its own is masked; a code next to one, in
+// any other shape, or inside a correlation id is still visible.
+func TestSecurityAssurance_MaskHidesOnlyTheExactTimestamps(t *testing.T) {
 	t.Parallel()
 	const code = "130124"
 	masked := []string{
 		`{"timestamp":"2026-11-22T23:42:19.341301246Z"}`,
 		`time=2026-11-22T23:42:19.341301246+05:30 msg=ok`,
-		`{"traceId":"corr_1301240000000000000000000Z"}`,
+		`2026-11-22T23:42:19.341301246Z`,
 	}
 	for _, s := range masked {
 		if strings.Contains(saMask(s), code) {
-			t.Errorf("an exact volatile field was not masked: %s -> %s", s, saMask(s))
+			t.Errorf("a well-formed timestamp was not masked: %s -> %s", s, saMask(s))
 		}
 	}
-	visible := []string{
-		`{"detail":"code 130124"}`,
-		`{"timestamp":"130124"}`,
-		`{"timestamp":"2026-11-22 130124"}`,
-		`{"traceId":"corr_130124"}`,
-		`{"traceId":"corr_130124ILOU00000000000000"}`,
+	visible := []struct{ text, secret string }{
+		{`{"detail":"code 130124"}`, code},
+		{`{"timestamp":"130124"}`, code},
+		{`{"timestamp":"2026-11-22 130124"}`, code},
+		{`code=1301242026-11-22T23:42:19Z`, code},
+		{`code=132026-11-22T23:42:19Z`, "132026"},
+		{`2026-11-22T23:42:19+05:30130124`, code},
+		{`2026-11-22T23:42:19+05:301234`, "301234"},
+		{`{"traceId":"corr_1301240000000000000000000Z"}`, code},
 	}
-	for _, s := range visible {
-		if !strings.Contains(saMask(s), code) {
-			t.Errorf("a secret outside the exact formats was masked: %s -> %s", s, saMask(s))
+	for _, v := range visible {
+		if !strings.Contains(saMask(v.text), v.secret) {
+			t.Errorf("a secret outside a standalone timestamp was masked: %s -> %s", v.text, saMask(v.text))
 		}
 	}
 }
