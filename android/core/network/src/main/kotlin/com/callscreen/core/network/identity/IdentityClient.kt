@@ -14,11 +14,14 @@ import okhttp3.Callback
 import okhttp3.CertificatePinner
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
+import okhttp3.MediaType
 import okhttp3.MediaType.Companion.toMediaType
 import okhttp3.OkHttpClient
 import okhttp3.Request
+import okhttp3.RequestBody
 import okhttp3.RequestBody.Companion.toRequestBody
 import okhttp3.Response
+import okio.BufferedSink
 
 /**
  * The identity HTTP client. Blocking: call it off the main thread.
@@ -285,7 +288,7 @@ public class IdentityClient(
     ): Pair<IdentityResult<T>, Long?> {
         val request = Request.Builder()
             .url(origin + route)
-            .post(body.toRequestBody(JSON))
+            .post(OneShotBody(body.toRequestBody(JSON)))
             .header("Accept", "application/json, application/problem+json")
             .apply {
                 if (proof != null) {
@@ -479,3 +482,21 @@ private data class RefreshResponse(
 
 @Serializable
 private data class ProblemBody(val code: String? = null)
+
+/**
+ * A request body OkHttp must never send twice (independent AI review of #329,
+ * finding 2). retryOnConnectionFailure(false) does not stop OkHttp's
+ * RetryAndFollowUpInterceptor from resending the identical request on a 503
+ * with "Retry-After: 0", or on a 421: it would re-send the same DPoP proof,
+ * refresh token, Google ID token or OTP. A one-shot body makes OkHttp return
+ * that response instead; every retry this client makes signs a fresh proof.
+ */
+private class OneShotBody(private val delegate: RequestBody) : RequestBody() {
+    override fun contentType(): MediaType? = delegate.contentType()
+
+    override fun contentLength(): Long = delegate.contentLength()
+
+    override fun isOneShot(): Boolean = true
+
+    override fun writeTo(sink: BufferedSink): Unit = delegate.writeTo(sink)
+}
