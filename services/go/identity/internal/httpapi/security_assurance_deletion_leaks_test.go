@@ -26,6 +26,21 @@ import (
 // inside 64 random hex characters cannot be mistaken for a leak.
 var saRequestIDs = regexp.MustCompile(`req_[0-9a-f]{64}`)
 
+// saTimestamps are RFC 3339 timestamps, which every problem body carries: a
+// nanosecond fraction is nine random-looking digits, and a code's six digits
+// can occur in it by chance (a hardening run on 2026-11-22 failed on
+// "2026-11-22T23:42:19.341301246Z" carrying the code 130124). A timestamp is
+// masked only when it matches this exact format AND is not glued to another
+// digit on either side, so a code written right next to a timestamp
+// ("code=132026-11-22T...", "...+05:301234") is still caught.
+var saTimestamps = regexp.MustCompile(`(^|[^0-9])\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})([^0-9]|$)`)
+
+// saMask removes request ids and the timestamps before a scan.
+func saMask(s string) string {
+	s = saRequestIDs.ReplaceAllString(s, "req_<masked>")
+	return saTimestamps.ReplaceAllString(s, "${1}<timestamp>${2}")
+}
+
 // failingDeletionSender is a provider that refuses, quoting the number as a
 // careless provider error might.
 type failingDeletionSender struct{ calls chan string }
@@ -57,7 +72,7 @@ func (s *saSweep) note(got resp) resp {
 func (s *saSweep) check(logs string) {
 	s.t.Helper()
 	for i, got := range s.seen {
-		body := saRequestIDs.ReplaceAllString(got.raw, "req_<masked>")
+		body := saMask(got.raw)
 		var hdr strings.Builder
 		for k, vs := range got.hdr {
 			fmt.Fprintf(&hdr, "%s: %s\n", k, strings.Join(vs, ","))
@@ -71,8 +86,9 @@ func (s *saSweep) check(logs string) {
 			}
 		}
 	}
+	masked := saMask(logs)
 	for _, sec := range s.secrets {
-		if strings.Contains(logs, sec) {
+		if strings.Contains(masked, sec) {
 			s.t.Errorf("the log carries %q", sec)
 		}
 	}
@@ -166,5 +182,38 @@ func TestSecurityAssurance_DeletionEndpointsLeakNoNumberOrCode(t *testing.T) {
 	s.check(r.logs.String() + r2.logs.String() + r3.logs.String())
 	if r2.sender.code(msisdn) == "" || r3.sender.code(msisdn) == "" {
 		t.Fatal("the enrolments did not run as expected")
+	}
+}
+
+// TestSecurityAssurance_MaskHidesOnlyTheExactTimestamps pins saMask: a
+// well-formed timestamp standing on its own is masked; a code next to one, in
+// any other shape, or inside a correlation id is still visible.
+func TestSecurityAssurance_MaskHidesOnlyTheExactTimestamps(t *testing.T) {
+	t.Parallel()
+	const code = "130124"
+	masked := []string{
+		`{"timestamp":"2026-11-22T23:42:19.341301246Z"}`,
+		`time=2026-11-22T23:42:19.341301246+05:30 msg=ok`,
+		`2026-11-22T23:42:19.341301246Z`,
+	}
+	for _, s := range masked {
+		if strings.Contains(saMask(s), code) {
+			t.Errorf("a well-formed timestamp was not masked: %s -> %s", s, saMask(s))
+		}
+	}
+	visible := []struct{ text, secret string }{
+		{`{"detail":"code 130124"}`, code},
+		{`{"timestamp":"130124"}`, code},
+		{`{"timestamp":"2026-11-22 130124"}`, code},
+		{`code=1301242026-11-22T23:42:19Z`, code},
+		{`code=132026-11-22T23:42:19Z`, "132026"},
+		{`2026-11-22T23:42:19+05:30130124`, code},
+		{`2026-11-22T23:42:19+05:301234`, "301234"},
+		{`{"traceId":"corr_1301240000000000000000000Z"}`, code},
+	}
+	for _, v := range visible {
+		if !strings.Contains(saMask(v.text), v.secret) {
+			t.Errorf("a secret outside a standalone timestamp was masked: %s -> %s", v.text, saMask(v.text))
+		}
 	}
 }
