@@ -26,6 +26,28 @@ import (
 // inside 64 random hex characters cannot be mistaken for a leak.
 var saRequestIDs = regexp.MustCompile(`req_[0-9a-f]{64}`)
 
+// saVolatile are the server-generated fields every problem body and log line
+// carries: RFC 3339 timestamps (a nanosecond fraction is nine random-looking
+// digits) and correlation ids ("corr_" plus 26 Crockford base32 characters,
+// packages/go/middleware). A code's six digits can occur by chance inside
+// either: a hardening run on 2026-11-22 failed on
+// "timestamp":"2026-11-22T23:42:19.341301246Z" carrying the code 130124.
+// They are masked only when they match these exact formats, so a secret
+// written into such a field in any other shape is still caught.
+var saVolatile = []*regexp.Regexp{
+	regexp.MustCompile(`\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d{1,9})?(?:Z|[+-]\d{2}:\d{2})`),
+	regexp.MustCompile(`corr_[0-9A-HJKMNP-TV-Z]{26}`),
+}
+
+// saMask removes request ids and the volatile fields before a scan.
+func saMask(s string) string {
+	s = saRequestIDs.ReplaceAllString(s, "req_<masked>")
+	for _, re := range saVolatile {
+		s = re.ReplaceAllString(s, "<volatile>")
+	}
+	return s
+}
+
 // failingDeletionSender is a provider that refuses, quoting the number as a
 // careless provider error might.
 type failingDeletionSender struct{ calls chan string }
@@ -57,7 +79,7 @@ func (s *saSweep) note(got resp) resp {
 func (s *saSweep) check(logs string) {
 	s.t.Helper()
 	for i, got := range s.seen {
-		body := saRequestIDs.ReplaceAllString(got.raw, "req_<masked>")
+		body := saMask(got.raw)
 		var hdr strings.Builder
 		for k, vs := range got.hdr {
 			fmt.Fprintf(&hdr, "%s: %s\n", k, strings.Join(vs, ","))
@@ -71,8 +93,9 @@ func (s *saSweep) check(logs string) {
 			}
 		}
 	}
+	masked := saMask(logs)
 	for _, sec := range s.secrets {
-		if strings.Contains(logs, sec) {
+		if strings.Contains(masked, sec) {
 			s.t.Errorf("the log carries %q", sec)
 		}
 	}
@@ -166,5 +189,35 @@ func TestSecurityAssurance_DeletionEndpointsLeakNoNumberOrCode(t *testing.T) {
 	s.check(r.logs.String() + r2.logs.String() + r3.logs.String())
 	if r2.sender.code(msisdn) == "" || r3.sender.code(msisdn) == "" {
 		t.Fatal("the enrolments did not run as expected")
+	}
+}
+
+// TestSecurityAssurance_MaskHidesOnlyTheExactVolatileFormats pins saMask: the
+// exact timestamp and correlation-id formats are masked, and a code in any
+// other shape, including a malformed timestamp or id, is still visible.
+func TestSecurityAssurance_MaskHidesOnlyTheExactVolatileFormats(t *testing.T) {
+	t.Parallel()
+	const code = "130124"
+	masked := []string{
+		`{"timestamp":"2026-11-22T23:42:19.341301246Z"}`,
+		`time=2026-11-22T23:42:19.341301246+05:30 msg=ok`,
+		`{"traceId":"corr_1301240000000000000000000Z"}`,
+	}
+	for _, s := range masked {
+		if strings.Contains(saMask(s), code) {
+			t.Errorf("an exact volatile field was not masked: %s -> %s", s, saMask(s))
+		}
+	}
+	visible := []string{
+		`{"detail":"code 130124"}`,
+		`{"timestamp":"130124"}`,
+		`{"timestamp":"2026-11-22 130124"}`,
+		`{"traceId":"corr_130124"}`,
+		`{"traceId":"corr_130124ILOU00000000000000"}`,
+	}
+	for _, s := range visible {
+		if !strings.Contains(saMask(s), code) {
+			t.Errorf("a secret outside the exact formats was masked: %s -> %s", s, saMask(s))
+		}
 	}
 }
