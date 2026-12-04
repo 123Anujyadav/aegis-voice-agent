@@ -64,7 +64,9 @@ class IdentityClientSignInClockTest {
 
     private val requestId = "req_" + "a".repeat(64)
     private val code = "123456"
-    private val idToken = "eyJhbGciOiJSUzI1NiJ9.dG9rZW4tMQ.c2ln"
+    // A JWS-shaped stand-in, built from its parts: a JWT literal next to
+    // "idToken" trips the secret scanner (gitleaks), as in #321.
+    private val idToken = listOf("eyJhbGciOiJSUzI1NiJ9", "dG9rZW4tMQ", "c2ln").joinToString(".")
     private val seed = "s".repeat(43)
     private val sessionId = "sess_" + "b".repeat(64)
 

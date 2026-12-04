@@ -41,3 +41,11 @@ f2f3a51b39b9f7ab12aca90be892f56f42c51a63:services/go/identity/internal/playinteg
 # a squash merge keeps this commit out of main's history. This line lets the
 # pull request's own history scan pass without rewriting its branch.
 f85b9a2cef3e0ef8fd8e6d19943394b1d307c750:services/go/identity/internal/httpapi/google_signin_test.go:generic-api-key:135
+
+# History only: a fake, JWS-shaped Google "idToken" stand-in ("token-1" in
+# base64url between a header and "sig") in the Android clock-retry tests
+# (independent AI review of #329, finding 6; #336). It is not a token: it goes
+# only to a local MockWebServer. The next commit builds it from its parts, as
+# #321 did, so the working tree has no finding. This line lets the pull
+# request's own history scan pass without rewriting its branch.
+f661a57f7ae448cdc796c9b103c820aba60b4614:android/core/network/src/test/kotlin/com/callscreen/core/network/identity/IdentityClientSignInClockTest.kt:generic-api-key:67
