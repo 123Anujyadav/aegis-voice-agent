@@ -97,6 +97,21 @@ jobs:
       - name: Translation worksheet tool tests
         run: python3 -m unittest discover -s tools/i18n -v
 
+      # Robolectric fetches its Android runtime jars (android-all-instrumented)
+      # from Maven Central on first use, into ~/.m2. Central rate-limits
+      # shared runners: on 2026-12-04 an HTTP 429 failed 46 Robolectric tests
+      # on PR #329 before any test code ran. Caching the jars, keyed on the
+      # version catalogue that pins Robolectric, removes that download from
+      # every run after the first successful one. Restore-only on a miss is
+      # harmless: the jars are then fetched as before.
+      - name: Cache Robolectric's Android runtime jars
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: ~/.m2/repository/org/robolectric
+          key: robolectric-${{ runner.os }}-${{ hashFiles('android/gradle/libs.versions.toml') }}
+          restore-keys: |
+            robolectric-${{ runner.os }}-
+
       - name: JVM unit tests (debug)
         working-directory: android
         run: ./gradlew --no-daemon --stacktrace testDebugUnitTest
