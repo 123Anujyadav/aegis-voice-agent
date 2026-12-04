@@ -400,20 +400,31 @@ jobs:
   # The fuzz targets existed, but plain `go test` runs only their seed corpus:
   # nothing ever fuzzed. These parse what an attacker sends on every request:
   # a DPoP proof and an access token (the sign-in and session path), and the
-  # W3C traceparent header. 45 seconds each on a pull request, 5 minutes
-  # nightly. A crashing input is kept as an artifact (testdata/fuzz) so it can
-  # be added to the seed corpus with the fix.
+  # W3C traceparent header. A crashing input is kept as an artifact
+  # (testdata/fuzz) so it can be added to the seed corpus with the fix.
+  #
+  # EXPERIMENT (owner approval required before this replaces the gate): a
+  # fixed number of executions instead of a fixed time.
+  # - Same volume: each count is the median that target reached in 45 s
+  #   over 14 passing CI runs (accesstoken 3.94M, dpop 2.80M, traceparent
+  #   2.59M; the nightly counts are about 6.7 times that, matching 5 min).
+  # - Never less on a slow runner: in 45 s, volume varied from 1.27M to 5.10M
+  #   for accesstoken, depending on the runner.
+  # - It avoids Go's fuzz-coordinator race at the -fuzztime deadline, which
+  #   reported "context deadline exceeded" with no crasher (2 of 61 runs):
+  #   with "Nx" there is no deadline, and the coordinator stops on its limit.
+  # - Wall time now varies with the runner, hence the longer job timeout.
   fuzz:
     name: Fuzz (${{ matrix.target.name }})
     runs-on: ubuntu-24.04
-    timeout-minutes: 20
+    timeout-minutes: 45
     strategy:
       fail-fast: false
       matrix:
         target:
-          - { name: dpop, dir: packages/go/dpop, func: FuzzVerify }
-          - { name: accesstoken, dir: packages/go/accesstoken, func: FuzzVerify }
-          - { name: traceparent, dir: packages/go/telemetry, func: FuzzParseTraceparent }
+          - { name: dpop, dir: packages/go/dpop, func: FuzzVerify, pr: 2800000x, nightly: 18700000x }
+          - { name: accesstoken, dir: packages/go/accesstoken, func: FuzzVerify, pr: 4000000x, nightly: 26500000x }
+          - { name: traceparent, dir: packages/go/telemetry, func: FuzzParseTraceparent, pr: 2600000x, nightly: 17300000x }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -428,7 +439,7 @@ jobs:
         working-directory: ${{ matrix.target.dir }}
         env:
           FUZZ_FUNC: ${{ matrix.target.func }}
-          FUZZ_TIME: ${{ github.event_name == 'schedule' && '5m' || '45s' }}
+          FUZZ_TIME: ${{ github.event_name == 'schedule' && matrix.target.nightly || matrix.target.pr }}
         run: go test -run='^$' -fuzz="^${FUZZ_FUNC}\$" -fuzztime="${FUZZ_TIME}" .
 
       - name: Keep a crashing input
