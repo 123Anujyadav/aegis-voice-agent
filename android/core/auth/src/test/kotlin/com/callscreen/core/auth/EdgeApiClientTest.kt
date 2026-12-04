@@ -100,7 +100,7 @@ class EdgeApiClientTest {
         signedIn()
         edge.enqueue(me())
         assertEquals(EdgeResult.Success(EdgeIdentity("usr_1", "jkt_1")), client().me())
-        val sent = edge.takeRequest()
+        val sent = edge.takeWithin()
         assertEquals("GET", sent.method)
         assertEquals("/v1/me", sent.path)
         assertEquals("DPoP access-1", sent.getHeader("Authorization"))
@@ -127,8 +127,8 @@ class EdgeApiClientTest {
         assertEquals(EdgeResult.Success(EdgeIdentity("usr_1", "jkt_1")), client().me())
         assertEquals(1, identity.requestCount)
         assertEquals(2, edge.requestCount)
-        edge.takeRequest()
-        assertEquals("DPoP access-2", edge.takeRequest().getHeader("Authorization"))
+        edge.takeWithin()
+        assertEquals("DPoP access-2", edge.takeWithin().getHeader("Authorization"))
         assertEquals(listOf("access-1", "access-2"), signed.map { it.third })
     }
 

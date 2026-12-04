@@ -100,7 +100,7 @@ class GoogleSignInAuthenticatorTest {
         assertEquals(SessionState.SignedIn, auth.sessionState.value)
         assertTrue(store.read() is StoredSessionResult.Present)
 
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("/v1/auth/google", sent.path)
         val fields = body(sent.body.readUtf8())
         val seed = requireNotNull(fields["nonceSeed"]).jsonPrimitive.content
@@ -165,7 +165,7 @@ class GoogleSignInAuthenticatorTest {
             assertEquals(StoredSessionResult.Absent, store.read(), "$outcome stored a session")
         }
         assertEquals(cases.size, server.requestCount, "a sign-in was resent")
-        val sent = (1..cases.size).map { body(server.takeRequest().body.readUtf8()) }
+        val sent = (1..cases.size).map { body(server.takeWithin().body.readUtf8()) }
         val tokensSent = sent.map { requireNotNull(it["idToken"]).jsonPrimitive.content }
         val seedsSent = sent.map { requireNotNull(it["nonceSeed"]).jsonPrimitive.content }
         assertEquals(tokensSent.size, tokensSent.toSet().size, "an ID token was sent twice")
@@ -196,7 +196,7 @@ class GoogleSignInAuthenticatorTest {
         }
         assertEquals(GoogleSignInOutcome.AlreadySignedIn, auth.signInWithGoogle(google))
         assertEquals(1, server.requestCount)
-        assertEquals("/v1/otp/validate", server.takeRequest().path, "the Google token was sent")
+        assertEquals("/v1/otp/validate", server.takeWithin().path, "the Google token was sent")
     }
 
     @Test

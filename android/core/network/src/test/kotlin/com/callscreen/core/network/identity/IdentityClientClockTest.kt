@@ -68,8 +68,8 @@ class IdentityClientClockTest {
         assertEquals(listOf(device, server0), iats, "the retry must carry a fresh proof dated by server time")
         assertEquals(600, clock.offsetSeconds)
         assertEquals(2, server.requestCount)
-        assertEquals("proof-$device", server.takeRequest().getHeader("DPoP"))
-        assertEquals("proof-$server0", server.takeRequest().getHeader("DPoP"))
+        assertEquals("proof-$device", server.takeWithin().getHeader("DPoP"))
+        assertEquals("proof-$server0", server.takeWithin().getHeader("DPoP"))
     }
 
     @Test
@@ -128,10 +128,10 @@ class IdentityClientClockTest {
         val op = "0123456789abcdef0123456789abcdef"
         server.enqueue(ok(refreshed))
         assertTrue(client().refresh(sessionId, refreshToken, op) is IdentityResult.Success)
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$refreshToken","operationId":"$op"}""", server.takeRequest().body.readUtf8())
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$refreshToken","operationId":"$op"}""", server.takeWithin().body.readUtf8())
         server.enqueue(ok(refreshed))
         assertTrue(client().refresh(sessionId, refreshToken) is IdentityResult.Success)
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$refreshToken"}""", server.takeRequest().body.readUtf8())
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$refreshToken"}""", server.takeWithin().body.readUtf8())
         for (bad in listOf("", "0123", op.uppercase(), op + "0", "g" + op.drop(1))) {
             assertEquals(IdentityResult.Failure(IdentityError.InvalidInput), client().refresh(sessionId, refreshToken, bad), bad)
         }

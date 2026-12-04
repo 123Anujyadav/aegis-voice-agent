@@ -63,7 +63,7 @@ class IdentityClientTest {
         server.enqueue(json(202, """{"requestId":"$requestId","expiresInSeconds":300}"""))
         val result = client().requestOtp("+919876543210")
         assertEquals(IdentityResult.Success(OtpChallenge(requestId, 300)), result)
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("POST", sent.method)
         assertEquals("/v1/otp/request", sent.path)
         assertEquals("""{"msisdn":"+919876543210"}""", sent.body.readUtf8())
@@ -84,7 +84,7 @@ class IdentityClientTest {
         assertEquals(900L, tokens.expiresInSeconds)
         assertEquals(sessionId, tokens.sessionId)
 
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("/v1/otp/validate", sent.path)
         assertEquals(listOf("POST" to origin() + "/v1/otp/validate"), proofs)
         assertEquals("proof-1", sent.getHeader("DPoP"))
@@ -98,7 +98,7 @@ class IdentityClientTest {
     fun enrolWithoutIntegrity() {
         server.enqueue(json(200, enrolled))
         client().enrol(requestId, "123456")
-        assertNull(server.takeRequest().getHeader("Integrity-Token"))
+        assertNull(server.takeWithin().getHeader("Integrity-Token"))
     }
 
     private val refreshed = """{"accessToken":"a.b.c","tokenType":"DPoP","expiresIn":900,"refreshToken":"${"d".repeat(64)}"}"""
@@ -107,7 +107,7 @@ class IdentityClientTest {
     private fun refreshSends(client: IdentityClient): String? {
         server.enqueue(json(200, refreshed))
         client.refresh(sessionId, refreshToken)
-        return server.takeRequest().getHeader("Integrity-Token")
+        return server.takeWithin().getHeader("Integrity-Token")
     }
 
     @Test
@@ -130,7 +130,7 @@ class IdentityClientTest {
         now += 60
         server.enqueue(json(200, enrolled))
         client.enrol(requestId, "123456")
-        assertEquals("integrity-token", server.takeRequest().getHeader("Integrity-Token"))
+        assertEquals("integrity-token", server.takeWithin().getHeader("Integrity-Token"))
         now += 60
         assertNull(refreshSends(client), "a minute after enrolment: not due")
         assertEquals(3, asked)
@@ -166,7 +166,7 @@ class IdentityClientTest {
         val tokens = (result as IdentityResult.Success).value
         assertEquals("d".repeat(64), tokens.refreshToken)
         assertNull(tokens.sessionId)
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("/v1/token/refresh", sent.path)
         assertEquals(listOf("POST" to origin() + "/v1/token/refresh"), proofs)
         assertEquals("""{"sessionId":"$sessionId","refreshToken":"$refreshToken"}""", sent.body.readUtf8())
@@ -277,7 +277,7 @@ class IdentityClientTest {
         val result = client(integrity = { integrityAsked = true; "integrity-token" }).deleteAccount(sessionId, refreshToken)
         assertEquals(IdentityResult.Success(Unit), result)
 
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("POST", sent.method)
         assertEquals("/v1/account/delete", sent.path)
         assertEquals(listOf("POST" to origin() + "/v1/account/delete"), proofs)
@@ -349,7 +349,7 @@ class IdentityClientTest {
         assertEquals(IdentityResult.Success(Unit), client.deleteAccount(sessionId, refreshToken))
         assertEquals(IdentityResult.Failure(IdentityError.Network), client.deleteAccount(sessionId, refreshToken))
         assertEquals(2, server.requestCount, "the request was resent")
-        assertEquals(listOf("proof-1", "proof-2"), (1..2).map { server.takeRequest().getHeader("DPoP") })
+        assertEquals(listOf("proof-1", "proof-2"), (1..2).map { server.takeWithin().getHeader("DPoP") })
         assertFalse(IdentityClient.defaultHttpClient().retryOnConnectionFailure)
     }
 
@@ -402,7 +402,7 @@ class IdentityClientTest {
         assertEquals(900L, tokens.expiresInSeconds)
         assertEquals(sessionId, tokens.sessionId)
 
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("POST", sent.method)
         assertEquals("/v1/auth/google", sent.path)
         assertTrue(sent.getHeader("Content-Type")!!.startsWith("application/json"))
@@ -423,14 +423,14 @@ class IdentityClientTest {
         now += 60
         server.enqueue(json(200, enrolled))
         client.signInWithGoogle(idToken, nonceSeed)
-        assertEquals("integrity-token", server.takeRequest().getHeader("Integrity-Token"), "a sign-in issues a session: always due")
+        assertEquals("integrity-token", server.takeWithin().getHeader("Integrity-Token"), "a sign-in issues a session: always due")
         assertEquals(2, asked)
         now += 60
         assertNull(refreshSends(client), "a minute after a sign-in, a refresh is not due")
 
         server.enqueue(json(200, enrolled))
         client().signInWithGoogle(idToken, nonceSeed)
-        assertNull(server.takeRequest().getHeader("Integrity-Token"))
+        assertNull(server.takeWithin().getHeader("Integrity-Token"))
     }
 
     @Test
@@ -523,7 +523,7 @@ class IdentityClientTest {
             val result = call(client(integrity = { integrityAsked = true; "integrity-token" }), sessionId, refreshToken)
             assertEquals(IdentityResult.Success(Unit), result, route)
 
-            val sent = server.takeRequest()
+            val sent = server.takeWithin()
             assertEquals("POST", sent.method)
             assertEquals(route, sent.path)
             assertEquals(listOf("POST" to origin() + route), proofs, "the proof must name $route")
@@ -556,7 +556,7 @@ class IdentityClientTest {
             }
             assertEquals(cases.size, server.requestCount - before, "$route: a redirect must not be followed")
             assertEquals(cases.size, proofs.size, "$route: every attempt signs its own proof")
-            repeat(cases.size) { server.takeRequest() }
+            repeat(cases.size) { server.takeWithin() }
         }
     }
 
@@ -620,7 +620,7 @@ class IdentityClientTest {
             val (result, took) = timed { call(client(), sessionId, refreshToken, 300L) }
             assertEquals(IdentityResult.Failure(IdentityError.Network), result, route)
             assertTrue(took < 2_500, "$route: the call ran ${took} ms past a 300 ms timeout")
-            assertEquals(route, server.takeRequest().path)
+            assertEquals(route, server.takeWithin().path)
         }
     }
 
@@ -630,7 +630,7 @@ class IdentityClientTest {
         for ((route, call) in signOutTimeouts) {
             server.enqueue(MockResponse().setResponseCode(204).setHeadersDelay(200, TimeUnit.MILLISECONDS))
             assertEquals(IdentityResult.Success(Unit), call(client(), sessionId, refreshToken, 5_000L), route)
-            server.takeRequest()
+            server.takeWithin()
         }
     }
 
@@ -643,7 +643,7 @@ class IdentityClientTest {
             val (result, took) = timed { call(client(http = short), sessionId, refreshToken, 60_000L) }
             assertEquals(IdentityResult.Failure(IdentityError.Network), result, route)
             assertTrue(took < 2_500, "$route: a 60 s request timeout outlived the client's 300 ms call timeout (${took} ms)")
-            server.takeRequest()
+            server.takeWithin()
         }
     }
 

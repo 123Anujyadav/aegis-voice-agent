@@ -153,8 +153,8 @@ class IdentityAuthenticatorTest {
         server.enqueue(refreshed())
         val state = auth.accessToken()
         assertTrue(state is AuthState.Authenticated && state.accessToken == "access-2", "$state")
-        server.takeRequest()
-        val sent = server.takeRequest()
+        server.takeWithin()
+        val sent = server.takeWithin()
         assertEquals("/v1/token/refresh", sent.path)
         // ADR-0039: every refresh names its operation; the id is cleared once new tokens are stored.
         assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1","operationId":"${op(1)}"}""", sent.body.readUtf8())
@@ -245,12 +245,12 @@ class IdentityAuthenticatorTest {
         val pending = (stored() as StoredSessionResult.Present).session
         assertEquals(op(1), pending.refreshOperationId)
         assertEquals(rt1, pending.refreshToken, "the starting token must be kept for the retry")
-        server.takeRequest()
-        val first = server.takeRequest().body.readUtf8()
+        server.takeWithin()
+        val first = server.takeWithin().body.readUtf8()
         // A new authenticator: what a process restart sees.
         server.enqueue(refreshed())
         assertTrue(authenticator().accessToken() is AuthState.Authenticated)
-        val retry = server.takeRequest().body.readUtf8()
+        val retry = server.takeWithin().body.readUtf8()
         assertEquals(first, retry, "the retry must present the same token and operation id")
         assertTrue(retry.contains(""""operationId":"${op(1)}""""))
         val done = (stored() as StoredSessionResult.Present).session
@@ -260,7 +260,7 @@ class IdentityAuthenticatorTest {
         now += 10_000
         server.enqueue(refreshed(refresh = "3".repeat(64)))
         assertTrue(authenticator().accessToken() is AuthState.Authenticated)
-        assertTrue(server.takeRequest().body.readUtf8().contains(""""operationId":"${op(2)}""""))
+        assertTrue(server.takeWithin().body.readUtf8().contains(""""operationId":"${op(2)}""""))
     }
 
     @Test
@@ -274,11 +274,11 @@ class IdentityAuthenticatorTest {
         server.enqueue(refreshed())
         server.enqueue(MockResponse().setResponseCode(204))
         assertEquals(AccountDeletionOutcome.Deleted, authenticator().deleteAccount())
-        repeat(2) { server.takeRequest() } // enrolment, the lost refresh
-        val settle = server.takeRequest()
+        repeat(2) { server.takeWithin() } // enrolment, the lost refresh
+        val settle = server.takeWithin()
         assertEquals("/v1/token/refresh", settle.path)
         assertTrue(settle.body.readUtf8().contains(""""operationId":"${op(1)}""""))
-        val delete = server.takeRequest()
+        val delete = server.takeWithin()
         assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", delete.body.readUtf8())
     }
 
@@ -289,7 +289,7 @@ class IdentityAuthenticatorTest {
         now += 10_000
         server.enqueue(refreshed().setBodyDelay(2, TimeUnit.SECONDS))
         assertEquals(AuthState.Unavailable(IdentityError.Network), authenticator().accessToken())
-        repeat(2) { server.takeRequest() } // enrolment, the lost refresh
+        repeat(2) { server.takeWithin() } // enrolment, the lost refresh
     }
 
     @Test
@@ -298,13 +298,13 @@ class IdentityAuthenticatorTest {
         server.enqueue(enrolled())
         val auth = authenticator()
         auth.enrol(requestId, "123456")
-        server.takeRequest()
+        server.takeWithin()
         now += 10_000
         server.enqueue(problem(400, "ERR_MALFORMED_BODY"))
         server.enqueue(refreshed())
         assertTrue(auth.accessToken() is AuthState.Authenticated)
-        assertTrue(server.takeRequest().body.readUtf8().contains("operationId"))
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeRequest().body.readUtf8())
+        assertTrue(server.takeWithin().body.readUtf8().contains("operationId"))
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeWithin().body.readUtf8())
         assertEquals(rt2, (stored() as StoredSessionResult.Present).session.refreshToken)
     }
 
@@ -332,13 +332,13 @@ class IdentityAuthenticatorTest {
         server.enqueue(enrolled())
         val auth = authenticator()
         auth.enrol(requestId, "123456")
-        server.takeRequest()
+        server.takeWithin()
         now += 10_000
         blobs.failWrites = true
         server.enqueue(problem(503, "ERR_TEMPORARILY_UNAVAILABLE"))
         assertEquals(AuthState.Unavailable(IdentityError.TemporarilyUnavailable), auth.accessToken())
         blobs.failWrites = false
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeRequest().body.readUtf8())
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeWithin().body.readUtf8())
         assertEquals(rt1, (stored() as StoredSessionResult.Present).session.refreshToken)
     }
 
@@ -350,8 +350,8 @@ class IdentityAuthenticatorTest {
         server.enqueue(MockResponse().setResponseCode(204))
         val auth = authenticator()
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), auth.signOut())
-        assertTrue(server.takeRequest().body.readUtf8().contains(op(1)))
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", server.takeRequest().body.readUtf8())
+        assertTrue(server.takeWithin().body.readUtf8().contains(op(1)))
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt2"}""", server.takeWithin().body.readUtf8())
         assertEquals(out(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE), auth.sessionState.value)
     }
 
@@ -362,7 +362,7 @@ class IdentityAuthenticatorTest {
         server.enqueue(problem(503, "ERR_TEMPORARILY_UNAVAILABLE"))
         val auth = authenticator()
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), auth.signOut())
-        assertEquals("/v1/token/refresh", server.takeRequest().path)
+        assertEquals("/v1/token/refresh", server.takeWithin().path)
         assertEquals(3, server.requestCount, "a logout was sent with a possibly superseded token")
         assertEquals(StoredSessionResult.Absent, stored())
         assertEquals(out(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED), auth.sessionState.value)
@@ -374,7 +374,7 @@ class IdentityAuthenticatorTest {
         pendingRefresh()
         server.enqueue(problem(401, "ERR_INVALID_TOKEN"))
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), authenticator().signOut())
-        server.takeRequest()
+        server.takeWithin()
         pendingRefresh()
         server.enqueue(refreshed())
         blobs.failWrites = true
@@ -459,7 +459,7 @@ class IdentityAuthenticatorTest {
 
     private suspend fun signedIn(): IdentityAuthenticator {
         server.enqueue(enrolled())
-        return authenticator().also { it.enrol(requestId, "123456"); server.takeRequest() }
+        return authenticator().also { it.enrol(requestId, "123456"); server.takeWithin() }
     }
 
     @Test
@@ -469,7 +469,7 @@ class IdentityAuthenticatorTest {
         assertTrue(auth.isSignedIn())
         server.enqueue(MockResponse().setResponseCode(204))
         assertEquals(AccountDeletionOutcome.Deleted, auth.deleteAccount())
-        val sent = server.takeRequest()
+        val sent = server.takeWithin()
         assertEquals("/v1/account/delete", sent.path)
         assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", sent.body.readUtf8())
         assertEquals(StoredSessionResult.Absent, stored())
@@ -495,8 +495,8 @@ class IdentityAuthenticatorTest {
         // The retry presents the same, still current, refresh token.
         server.enqueue(MockResponse().setResponseCode(204))
         assertEquals(AccountDeletionOutcome.Deleted, auth.deleteAccount())
-        repeat(failures.size) { server.takeRequest() }
-        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeRequest().body.readUtf8())
+        repeat(failures.size) { server.takeWithin() }
+        assertEquals("""{"sessionId":"$sessionId","refreshToken":"$rt1"}""", server.takeWithin().body.readUtf8())
     }
 
     @Test
@@ -526,7 +526,7 @@ class IdentityAuthenticatorTest {
         val deletion = async(Dispatchers.Default) { auth.deleteAccount() }
         refresh.await()
         assertEquals(AccountDeletionOutcome.Deleted, deletion.await())
-        val sent = (1 until server.requestCount).map { server.takeRequest() }
+        val sent = (1 until server.requestCount).map { server.takeWithin() }
         val presented = sent.single { it.path == "/v1/account/delete" }.body.readUtf8()
         // Refresh first: deletion presents the rotated token. Deletion first: refresh finds no session and sends nothing.
         val expected = if (sent.any { it.path == "/v1/token/refresh" }) rt2 else rt1

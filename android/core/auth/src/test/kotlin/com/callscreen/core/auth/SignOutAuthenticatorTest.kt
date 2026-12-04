@@ -121,12 +121,12 @@ class SignOutAuthenticatorTest {
         )
         val auth = authenticator(hook, retry, readTimeoutMillis)
         assertEquals(EnrolOutcome.Enrolled, auth.enrol(requestId, "123456"))
-        server.takeRequest()
+        server.takeWithin()
         return auth
     }
 
     /** The paths and bodies of the next [n] requests. */
-    private fun taken(n: Int) = (1..n).map { server.takeRequest().let { r -> r.path to r.body.readUtf8() } }
+    private fun taken(n: Int) = (1..n).map { server.takeWithin().let { r -> r.path to r.body.readUtf8() } }
 
     private val presented = """{"sessionId":"$sessionId","refreshToken":"$rt1"}"""
 
@@ -379,7 +379,7 @@ class SignOutAuthenticatorTest {
             refresh.await()
             signOut.await()
             // The enrolment was already taken by signedIn(); the rest are this round's.
-            val sent = (1 until server.requestCount).map { server.takeRequest() }
+            val sent = (1 until server.requestCount).map { server.takeWithin() }
             val signOutBody = sent.single { it.path == route }.body.readUtf8()
             // Refresh first: the sign-out presents the rotated token. Sign-out first: refresh finds no session.
             val expected = if (sent.any { it.path == "/v1/token/refresh" }) rt2 else rt1

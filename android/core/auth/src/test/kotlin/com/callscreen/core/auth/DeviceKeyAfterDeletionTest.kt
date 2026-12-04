@@ -99,7 +99,7 @@ class DeviceKeyAfterDeletionTest {
     private fun problem(status: Int, code: String) = MockResponse().setResponseCode(status)
         .setHeader("Content-Type", "application/problem+json").setBody("""{"code":"$code"}""")
 
-    private fun signerOfNextRequest(): String = server.takeRequest().getHeader("DPoP")!!.removePrefix("proof-by-")
+    private fun signerOfNextRequest(): String = server.takeWithin().getHeader("DPoP")!!.removePrefix("proof-by-")
 
     private suspend fun signIn(auth: IdentityAuthenticator): String {
         server.enqueue(enrolled())
