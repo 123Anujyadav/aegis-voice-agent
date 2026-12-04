@@ -73,6 +73,8 @@ The packet for the independent reviewer is [`docs/adr/reviews/0041-human-review-
 - invariants I6, I9 and I2, ADR-0012, relay security, and shutdown;
 - the verdict record, as a review file or a GitHub pull-request review.
 
+The drafter's evidence (E1–E4), its three findings and an AI-prepared analysis of R1–R4, the freeze paths and O1–O3 are in [`ADR-0041-TECHNICAL-EVIDENCE.md`](ADR-0041-TECHNICAL-EVIDENCE.md).
+
 It answers none of the questions on the reviewer's behalf. Giving a reviewer access to the branch (pushed 2026-12-04, draft pull request #327) needs the owner's approval.
 
 ## 6. Owner decision record (to complete after the review)

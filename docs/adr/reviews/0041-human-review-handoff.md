@@ -37,12 +37,22 @@
   - `voice` and `voicesession`: call flows, faults, recovery, races;
   - the `providerconformance` integration profile;
   - VA-8 race tests (`voice/races_va8_test.go`).
+- **VA-10.6 evidence tests**, run in CI, with their results and limits in [`ADR-0041-TECHNICAL-EVIDENCE.md`](../../voice/ADR-0041-TECHNICAL-EVIDENCE.md) (AI-prepared; not a review):
+  - **E1:** barge-in with the real voice-activity detector inside the pipeline;
+  - **E2:** a static no-disk-write guard;
+  - **E3:** one failing call next to a healthy call in one `Manager`;
+  - **E4:** per-call footprint.
+- **Three findings from producing that evidence**, each also in that document:
+  - a Go panic in any call ends every call on the pod;
+  - the `whispercli` adapter buffers caller audio, and its transcript, in temporary files;
+  - the call-control contract has no way to discard agent audio already handed downstream.
 
 **Limits the reviewer must weigh:**
 1. **No real speech-recognition, language-model or speech-synthesis provider has ever run.** Every test uses deterministic stand-ins; real-provider tests are behind an opt-in that CI never sets (`docs/voice/TEST-SAFETY.md`).
-2. **Barge-in: only the orchestration step has been measured, locally, with stand-in providers.**
+2. **Barge-in: only the in-process part has been measured, locally, with stand-in providers.**
    - What it covers: detection to the controller returning. `TestBargeIn_MeasuresOrchestrationLatency` in `voice` measures it, as does `TestBargeIn_LatencyIsWithinFrozenBudget` in `speech` (`docs/speech/BARGE_IN.md:98-114`).
    - The result: below clock resolution, about 1 ms.
+   - E1 adds the real detector: 40 ms onset (upstream of the budget) and no interrupted frame reaching the in-process sink.
    - **The 20 ms end-to-end budget has NOT been measured.** That budget runs from VAD detecting caller speech to the outbound frames stopping (ADR-0004:205-207, ADR-0011:59 and :83), and includes real detection, `media-relay` and the carrier leg.
 3. **The internal relay hop (`telephony-gateway` → `media-relay`) is unmeasured,** and ADR-0011's hop table (:90-102) allocates it no hop of its own.
 4. **No staging validation exists.** Staging P1-38 is NO-GO.
@@ -92,7 +102,8 @@ The reviewer should decide which of these ADR-0041 actually changes. The owner t
    - :114-133, the deployment property that matters most (termination grace, :121).
 6. `docs/voice/SESSION-SERVICE-DESIGN.md` §5 (service shutdown with live calls, :86-102).
 7. `docs/voice/ADR-0041-DECISION-SUMMARY.md` §3 (the conflicting documents) and `docs/voice/PROVIDER-CONTRACTS.md` (§4 latency budgets).
-8. Draft pull request #327 and its CI results (§2).
+8. `docs/voice/ADR-0041-TECHNICAL-EVIDENCE.md` §1: the drafter's evidence and findings, to weigh rather than adopt. Its §2–§4 are AI-prepared opinion addressed to the owner: read them, if at all, after forming your own view.
+9. Draft pull request #327 and its CI results (§2).
 
 ## 6. The four decisions and the questions for the reviewer
 
@@ -106,7 +117,8 @@ The reviewer should decide which of these ADR-0041 actually changes. The owner t
   2. Can a provider failure (a crashing local model binary, a memory leak) take down unrelated calls in the same pod? Is the child-process isolation for local binaries (`voice/providers/process`) sufficient?
   3. Is "a gateway can be a provider later" a real way back, or does it hide a migration cost?
   4. Which of ADR-0005, 0006, 0007 and 0011 does R1 actually change (§4)?
-  5. Should an I9-style rule ("never writes audio to disk") now bind `session-orchestrator`, including crash dumps and profiles (§7)?
+  5. Should an I9-style rule ("never writes audio to disk") now bind `session-orchestrator`, including crash dumps and profiles (§7)? Note that the `whispercli` adapter writes temporary audio and transcript files today (E2).
+  6. No code in `voice` or `voicesession` recovers a Go panic, so a panic in any one call ends every call on the pod; provider faults are contained (E3). Should panics be contained per call, and at what risk?
 
 ### R2. Speech detection and barge-in run in the orchestrator
 
@@ -117,6 +129,7 @@ The reviewer should decide which of these ADR-0041 actually changes. The owner t
   1. Is the 20 ms budget (VAD detection to the outbound frames stopping) credible only with detection beside the writer, as the ADR argues, or would a network hop from `media-relay` meet it?
   2. Does removing VAD from `media-relay` lose anything it needed VAD for, for example silence suppression on the internal bus?
   3. Is ADR-0041 §16's staging trigger (barge-in above 20 ms p95) an adequate safeguard while the budget is unmeasured?
+  4. The orchestrator stops its own output at once (E1), but the draft call-control contract has no event to discard agent audio already queued in `media-relay`'s egress (hop 9) or the carrier. Does ADR-0004 §12's "outbound frame stream stopping" refer to the orchestrator's stream or to what the caller hears? Is a "clear output" event required?
 
 ### R3. Live call state in process memory only, never Redis
 

@@ -5,7 +5,8 @@
 // NINE FIRST-PARTY DEPENDENCIES, NO THIRD-PARTY ONES.
 //
 // providerconformance is for tests only: its realprovider package is the gate
-// and guard for tests that could reach a real provider (VA-10.2).
+// and guard for tests that could reach a real provider (VA-10.2), and its
+// diskguard package is the static no-disk-write check (VA-10.6).
 //
 // This module orchestrates the layers below it into a working voice turn:
 // media frames in, audio intelligence signals, recognition, a conversation

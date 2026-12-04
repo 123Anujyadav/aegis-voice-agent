@@ -13,7 +13,7 @@
 //
 // DEPENDENCIES: voice, conversation, runtime, media, and what those pull in;
 // providerconformance for tests only (its standard-library realprovider gate,
-// VA-10.2). No HTTP, no provider SDK, no model runtime, no database, no
+// VA-10.2, and diskguard check, VA-10.6). No HTTP, no provider SDK, no model runtime, no database, no
 // third-party module.
 // =============================================================================
 
