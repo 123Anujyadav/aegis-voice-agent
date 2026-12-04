@@ -68,6 +68,24 @@ jobs:
           test -d "${ANDROID_HOME:-}" || { echo "::error::the Android SDK is not preinstalled on this image"; exit 1; }
           echo "JAVA_HOME=${JAVA_HOME_17_X64}" >> "$GITHUB_ENV"
 
+      # Every run downloaded every Gradle dependency and the Gradle
+      # distribution from Maven Central and services.gradle.org. Central
+      # rate-limits shared runners: on 2026-12-04 an HTTP 429 on a plain
+      # dependency (gson's POM) failed "Build every module" before anything
+      # compiled. Only downloaded artefacts are cached (modules-2 and the
+      # wrapper distributions), keyed on every build file and the wrapper
+      # properties; build outputs and transforms are not. A miss downloads as
+      # before. The wrapper still verifies its distribution's checksum.
+      - name: Cache Gradle's downloaded dependencies and distribution
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ~/.gradle/caches/modules-2
+            ~/.gradle/wrapper/dists
+          key: gradle-deps-${{ runner.os }}-${{ hashFiles('android/**/*.gradle.kts', 'android/gradle/libs.versions.toml', 'android/gradle/wrapper/gradle-wrapper.properties') }}
+          restore-keys: |
+            gradle-deps-${{ runner.os }}-
+
       - name: Build every module (debug)
         working-directory: android
         run: ./gradlew --no-daemon --stacktrace assembleDebug
