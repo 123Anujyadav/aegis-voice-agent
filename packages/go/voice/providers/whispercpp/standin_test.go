@@ -54,6 +54,10 @@ func main() {
 	case "crash":
 		fmt.Fprintln(os.Stderr, "error: failed to load model")
 		os.Exit(3)
+	case "many":
+		for i := 0; i < 300; i++ {
+			fmt.Printf("[00:00:00.000 --> 00:00:01.000]  stand-in line %d\n", i)
+		}
 	}
 }
 `
@@ -222,4 +226,56 @@ func TestStandIn_TheChildDoesNotSeeTheParentsSecrets(t *testing.T) {
 	if err := s.Close(); err != nil {
 		t.Errorf("Close: %v", err)
 	}
+}
+
+// THE TRANSCRIPT SURVIVES THE ENGINE EXITING FIRST (VA-10a).
+//
+// The stand-in prints its transcript and exits, as whisper.cpp does at the
+// end of the audio. The process reader used to drop lines it had not yet
+// handed over once the child was reaped: under load the transcript was lost
+// (46 of 1,000 runs of the test above, reproduced). Here the engine exits
+// before anything is read, with more lines than the adapter and the process
+// buffer between them, so the old loss is certain; every line must arrive.
+func TestStandIn_TheTranscriptSurvivesTheEngineExitingFirst(t *testing.T) {
+	s := openStandIn(t, "many")
+	for i := 0; i < 50; i++ {
+		if err := s.Write(media.Frame{Format: media.PCM16Mono16k(), Payload: make([]byte, 640)}); err != nil {
+			t.Fatalf("Write: %v", err)
+		}
+	}
+	if err := s.CloseSend(); err != nil {
+		t.Fatalf("CloseSend: %v", err)
+	}
+	select {
+	case <-s.proc.Exited():
+	case <-time.After(10 * time.Second):
+		t.Fatal("the engine did not exit")
+	}
+
+	var segs []speech.TranscriptSegment
+	deadline := time.After(10 * time.Second)
+	for done := false; !done; {
+		select {
+		case seg, ok := <-s.Results():
+			if !ok {
+				done = true
+				continue
+			}
+			segs = append(segs, seg)
+		case <-deadline:
+			t.Fatalf("Results did not close; %d segments so far", len(segs))
+		}
+	}
+	if len(segs) != 300 {
+		t.Fatalf("%d of the engine's 300 transcript lines arrived", len(segs))
+	}
+	for i, seg := range segs {
+		if want := fmt.Sprintf("stand-in line %d", i); seg.Text != want {
+			t.Fatalf("segment %d is %q, want %q", i, seg.Text, want)
+		}
+	}
+	if err := s.Err(); err != nil {
+		t.Errorf("a clean run reported %v", err)
+	}
+	_ = s.Close()
 }

@@ -52,7 +52,11 @@ var (
 	ErrUnavailable = errors.New("whispercpp: unavailable")
 
 	// ErrClosed is returned by an operation on a closed stream.
-	ErrClosed = errors.New("whispercpp: stream is closed")
+	//
+	// It is also the port's speech.ErrSpeechSessionClosed (VA-7, PROVIDER-CONTRACTS.md
+	// STT-P2 / TTS-P3): the pipeline drops a frame or a clause that reaches a
+	// stream closed under it, and fails the call on any other error.
+	ErrClosed = fmt.Errorf("whispercpp: stream is closed: %w", speech.ErrSpeechSessionClosed)
 
 	// ErrFormat is returned for audio the binary cannot accept.
 	ErrFormat = errors.New("whispercpp: unsupported audio format")
@@ -354,9 +358,12 @@ var _ speech.STTStream = (*stream)(nil)
 // the child immediately and never retained.
 func (s *stream) Write(f media.Frame) error {
 	s.mu.Lock()
-	closed := s.closed
+	closed := s.closed || s.sentSend
 	s.mu.Unlock()
 
+	// After CloseSend the audio has ended: a late frame (the caller still
+	// talking past the endpoint or the recognition deadline) is refused as the
+	// closed session it is (STT-P2), never written to the child's closed stdin.
 	if closed {
 		return ErrClosed
 	}

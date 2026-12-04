@@ -66,7 +66,8 @@ const (
 	// OutcomeFailed is a turn that ended on a fault.
 	OutcomeFailed TurnOutcome = "failed"
 
-	// OutcomeTimeout is a turn that exceeded TurnTimeout.
+	// OutcomeTimeout is a turn that exceeded TurnTimeout: the timeout reclaimed
+	// it, whatever stage it had reached.
 	OutcomeTimeout TurnOutcome = "timeout"
 )
 
@@ -146,12 +147,25 @@ const (
 	ReasonExitNonZero   = "exit_non_zero"
 
 	// Turn outcomes.
-	ReasonBargeIn           = "barge_in"
-	ReasonGovernanceDeny    = "governance_denied"
-	ReasonTurnTimeout       = "turn_timeout"
-	ReasonEmptyTranscript   = "empty_transcript"
+	ReasonBargeIn         = "barge_in"
+	ReasonGovernanceDeny  = "governance_denied"
+	ReasonTurnTimeout     = "turn_timeout"
+	ReasonEmptyTranscript = "empty_transcript"
+	// ReasonNoResponse is a turn the conversation engine planned something
+	// other than a spoken response for (G10).
+	ReasonNoResponse        = "no_response"
 	ReasonTranscriptTooLong = "transcript_too_long"
 	ReasonResponseTooLong   = "response_too_long"
+
+	// The recognition deadline (VA-9). A caller still talking at
+	// MaxUtteranceDuration is cut (recognition_cut) and the turn goes on with
+	// what was heard. No final within the grace is a timeout: the recogniser
+	// heard something but did not finish (recognition_timeout), or produced
+	// nothing at all (recognition_no_result), which is the recogniser's
+	// failure.
+	ReasonRecognitionCut      = "recognition_cut"
+	ReasonRecognitionTimeout  = "recognition_timeout"
+	ReasonRecognitionNoResult = "recognition_no_result"
 
 	// Governance outcomes.
 	ReasonAllowed = "allowed"
@@ -170,7 +184,8 @@ func allReasonCodes() []string {
 		ReasonInvalidOutput, ReasonCancelled, ReasonRestarted,
 		ReasonStartFailed, ReasonStopFailed, ReasonExitNonZero,
 		ReasonBargeIn, ReasonGovernanceDeny, ReasonTurnTimeout,
-		ReasonEmptyTranscript, ReasonTranscriptTooLong, ReasonResponseTooLong,
+		ReasonEmptyTranscript, ReasonNoResponse, ReasonTranscriptTooLong, ReasonResponseTooLong,
+		ReasonRecognitionCut, ReasonRecognitionTimeout, ReasonRecognitionNoResult,
 		ReasonAllowed, ReasonDenied,
 		ReasonQueueFull, ReasonStaleChunk,
 	}

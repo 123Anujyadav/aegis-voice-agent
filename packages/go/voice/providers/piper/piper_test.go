@@ -15,6 +15,7 @@ import (
 	"time"
 
 	media "github.com/callscreen/callscreen-platform/packages/go/media"
+	realprovider "github.com/callscreen/callscreen-platform/packages/go/providerconformance/realprovider"
 	speech "github.com/callscreen/callscreen-platform/packages/go/speech"
 	"github.com/callscreen/callscreen-platform/packages/go/voice/providers/process"
 )
@@ -73,6 +74,7 @@ func main() {
 		envFile      string
 		heartbeat    string
 		bytesPerLine = 1920
+		startDelay   string
 	)
 
 	next := func(i *int) string {
@@ -101,9 +103,18 @@ func main() {
 			envFile = next(&i)
 		case "--heartbeat":
 			heartbeat = next(&i)
+		case "--start-delay-ms":
+			startDelay = next(&i)
 		case "--bytes-per-line":
 			bytesPerLine, _ = strconv.Atoi(next(&i))
 		}
+	}
+
+	// An engine slow to start: a model loading from a cold disk, or a machine
+	// too busy to schedule it. Nothing is read or written until it is up.
+	if startDelay != "" {
+		ms, _ := strconv.Atoi(startDelay)
+		time.Sleep(time.Duration(ms) * time.Millisecond)
 	}
 
 	// Recording argv and env is how the tests inspect what the adapter passed
@@ -483,6 +494,9 @@ func TestAdapter_MissingVoiceConfigurationIsCaughtAtStartup(t *testing.T) {
 // runtime is missing, the reason and the remedy appear in the test log rather
 // than being discovered in an end-to-end run.
 func TestAdapter_RealRuntimeAvailability(t *testing.T) {
+	// It only looks for the binary and never starts it, but a real runtime is
+	// a real runtime: gated with the rest (VA-10.1).
+	realprovider.Require(t, "a lookup of the real piper runtime on this machine")
 	t.Parallel()
 
 	binary, err := exec.LookPath("piper")
@@ -1048,6 +1062,16 @@ func TestStream_CloseIsIdempotent(t *testing.T) {
 	t.Parallel()
 
 	s := openStream(t, testConfig(t))
+	// The engine is up and reading before it is closed (VA-10.2). OpenTTS
+	// returns as soon as the child is launched, so a Close straight after it
+	// raced the child's own start-up, and the 500 ms stop budget then had to
+	// cover a process starting as well as one exiting: measured, the child had
+	// not reached its first line in any of 1,080 diagnostic runs, and under
+	// load (48 CPU burners, -cpu=1) the stop timed out once in 300. A clean
+	// exit is what this asserts; closing during start-up is its own test,
+	// below. What remains: a running child's own exit could still pass 500 ms
+	// under extreme load (none in 1,000 loaded runs after this change).
+	engineUp(t, s)
 
 	if err := s.Close(); err != nil {
 		t.Fatalf("first Close: %v", err)
@@ -1058,6 +1082,62 @@ func TestStream_CloseIsIdempotent(t *testing.T) {
 	}
 	if err := s.Close(); err != nil {
 		t.Errorf("third Close must be a no-op, got %v", err)
+	}
+}
+
+// engineUp waits until the stand-in engine is running and reading its input:
+// one clause in, its first frame out.
+func engineUp(t *testing.T, s speech.TTSStream) {
+	t.Helper()
+	if err := s.Synthesize(speech.Chunk{Sequence: 0, Text: "Hello there."}); err != nil {
+		t.Fatalf("Synthesize: %v", err)
+	}
+	select {
+	case _, ok := <-s.Audio():
+		if !ok {
+			t.Fatal("the audio ended before the engine spoke")
+		}
+	case <-time.After(10 * time.Second):
+		t.Fatal("the engine never spoke; it did not start")
+	}
+}
+
+// CLOSING AN ENGINE STILL STARTING (VA-10.2): the case the idempotency test
+// used to hit by accident under load, made certain. An engine that has not
+// begun to read cannot see the end of its input; it is killed at the stop
+// timeout, which Close reports, and it is reaped, not orphaned. Closing again
+// is a no-op, and the audio ends.
+func TestStream_CloseDuringEngineStartUpKillsItAndStaysIdempotent(t *testing.T) {
+	t.Parallel()
+
+	// Five seconds against a 500 ms stop timeout: the kill is certain however
+	// busy the machine, rather than a race with the engine waking up.
+	s := openStream(t, testConfig(t, "--start-delay-ms", "5000")).(*stream)
+
+	err := s.Close()
+	if !errors.Is(err, process.ErrStopTimeout) {
+		t.Fatalf("Close during start-up: %v, want the stop timeout reported", err)
+	}
+	if !s.proc.Killed() {
+		t.Error("an engine that could not see the end of its input was not killed")
+	}
+	select {
+	case <-s.proc.Exited():
+	default:
+		t.Error("Close returned with the engine not yet reaped: an orphan")
+	}
+	for i := 2; i <= 3; i++ {
+		if err := s.Close(); err != nil {
+			t.Errorf("Close %d must be a no-op, got %v", i, err)
+		}
+	}
+	select {
+	case _, ok := <-s.Audio():
+		if ok {
+			t.Error("audio arrived from an engine closed before it started")
+		}
+	case <-time.After(5 * time.Second):
+		t.Error("the audio did not end after Close")
 	}
 }
 

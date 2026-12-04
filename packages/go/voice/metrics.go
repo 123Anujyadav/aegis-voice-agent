@@ -66,10 +66,36 @@ type VoiceMetrics struct {
 	ProviderUp       *Gauge
 
 	// Flow control.
-	QueueDepth         *Gauge   // the deepest queue currently held
-	Backpressure       *Counter // stage
-	DroppedChunks      *Counter // stage, reason
+	QueueDepth    *Gauge   // the deepest queue currently held
+	Backpressure  *Counter // stage
+	DroppedChunks *Counter // stage, reason
+	// RecognitionDeadlines counts turns the recognition deadline reached, by
+	// how they ended: cut, timeout or no result (VA-9). Codes, never words.
+	RecognitionDeadlines *Counter // reason
+
+	// RecognitionSeconds is how long each caller turn's recognition took, from
+	// its recogniser opening to its end, by how it ended (VA-10c).
+	RecognitionSeconds *Histogram // reason
+	// RecognitionGraceExpiries counts recognisers abandoned at the end of
+	// their grace, still not finished (VA-10c).
+	RecognitionGraceExpiries *Counter
+	// TranscriptsCut counts caller transcripts cut to MaxTranscriptChars
+	// (VA-10c). Cuts by the recognition deadline are RecognitionDeadlines.
+	TranscriptsCut     *Counter
 	StaleChunksBlocked *Counter // the barge-in correctness counter
+
+	// SpeechFirstAudio is session speech's first-frame latency: from the
+	// speech taking the floor to its first frame the media sink accepted, by
+	// voice and by how the speech ended (VA-10.1).
+	SpeechFirstAudio *Histogram // provider, outcome
+	// ResponseLatency is the caller-perceived latency: from the end of the
+	// caller's speech to the first frame of the response that answers it, by
+	// kind: answer or prompt (VA-10.1, latency.go).
+	ResponseLatency *Histogram // kind
+	// RecognitionLatency is the recogniser's share of that wait: from the end
+	// of the caller's speech to the final transcript the turn uses, by reason:
+	// ok or recognition_cut (VA-10.2, latency.go).
+	RecognitionLatency *Histogram // reason
 
 	// Governance.
 	GovernanceDecisions *Counter // outcome
@@ -114,8 +140,10 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.STTFirstPartial = m.reg.Histogram("voice_stt_first_partial_seconds",
 		providerSecs, "provider")
 	m.STTFinal = m.reg.Histogram("voice_stt_final_seconds", providerSecs, "provider")
+	// By tier, not provider: the runtime picks the provider within a tier and
+	// does not report it on the stream.
 	m.ModelFirstToken = m.reg.Histogram("voice_model_first_token_seconds",
-		firstTokenSecs, "provider")
+		firstTokenSecs, "tier")
 	m.TTSFirstAudio = m.reg.Histogram("voice_tts_first_audio_seconds",
 		providerSecs, "provider")
 	m.TurnLatency = m.reg.Histogram("voice_turn_seconds", turnSecs)
@@ -134,6 +162,22 @@ func NewVoiceMetrics() *VoiceMetrics {
 	m.QueueDepth = m.reg.Gauge("voice_queue_depth")
 	m.Backpressure = m.reg.Counter("voice_backpressure_total", "stage")
 	m.DroppedChunks = m.reg.Counter("voice_dropped_chunks_total", "stage", "reason")
+	m.RecognitionDeadlines = m.reg.Counter("voice_recognition_deadlines_total", "reason")
+	// Up to the 30 s deadline and its 2 s grace, and beyond for an unbounded
+	// configuration. The 30 and 32 edges are the approved deadline and grace.
+	recognitionSecs := []float64{0.5, 1, 2, 5, 10, 15, 20, 30, 32, 45, 60, 120}
+	m.RecognitionSeconds = m.reg.Histogram("voice_recognition_seconds", recognitionSecs, "reason")
+	m.RecognitionGraceExpiries = m.reg.Counter("voice_recognition_grace_expiries_total")
+	m.TranscriptsCut = m.reg.Counter("voice_transcripts_cut_total")
+	m.SpeechFirstAudio = m.reg.Histogram("voice_speech_first_audio_seconds", providerSecs, "provider", "outcome")
+	// THE 0.9, 1.5 AND 2.5 EDGES ARE ADR-0011's END-TO-END p50, p95 AND p99
+	// BUDGETS, there to compare against, not results.
+	responseSecs := []float64{0.25, 0.5, 0.9, 1.5, 2.5, 5, 10, 30}
+	m.ResponseLatency = m.reg.Histogram("voice_response_latency_seconds", responseSecs, "kind")
+	// THE 0.12 AND 0.25 EDGES ARE ADR-0011 hop 4's p50 AND p95 (STT), budgets
+	// to compare against, not results.
+	recognitionLatencySecs := []float64{0.05, 0.12, 0.25, 0.5, 1, 2, 5, 10}
+	m.RecognitionLatency = m.reg.Histogram("voice_recognition_latency_seconds", recognitionLatencySecs, "reason")
 	m.StaleChunksBlocked = m.reg.Counter("voice_stale_chunks_blocked_total")
 
 	m.GovernanceDecisions = m.reg.Counter("voice_governance_decisions_total", "outcome")

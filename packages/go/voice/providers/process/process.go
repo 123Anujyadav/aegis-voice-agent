@@ -80,6 +80,9 @@ var (
 	// ErrExited is returned when the child is gone.
 	ErrExited = errors.New("process: exited")
 
+	// ErrStdinClosed is a write after CloseStdin: input has ended.
+	ErrStdinClosed = errors.New("process: stdin is closed")
+
 	// ErrReadinessTimeout is returned when the child did not become ready.
 	ErrReadinessTimeout = errors.New("process: readiness timeout")
 
@@ -237,6 +240,11 @@ type Process struct {
 	// exited is closed when the child is gone, and exitErr records why.
 	exited chan struct{}
 
+	// quit is closed by Stop: the consumer is done with the child's output.
+	// Only it, never the child's exit, releases a reader blocked on a full
+	// line buffer (VA-10a).
+	quit chan struct{}
+
 	// stderrDone is closed when the drain goroutine has copied everything the
 	// child ever wrote. See [Process.Exited] for why the two are sequenced.
 	stderrDone chan struct{}
@@ -262,6 +270,7 @@ func New(cfg Config) (*Process, error) {
 		cfg:        cfg,
 		stdout:     make(chan string, stdoutBuffer),
 		exited:     make(chan struct{}),
+		quit:       make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		stderr:     newRing(cfg.MaxStderrBytes),
 	}, nil
@@ -463,9 +472,18 @@ func (p *Process) pumpStdout(r io.ReadCloser, ready chan<- error) {
 			continue
 		}
 
+		// EVERY LINE IS DELIVERED, EVEN AFTER THE CHILD HAS GONE (VA-10a).
+		//
+		// This used to give up on the child's exit. A send into a buffer with
+		// room and a closed exited channel are both ready, and select picks
+		// either: a recogniser that printed its transcript and exited lost it
+		// whenever this goroutine was slower than the reaper — 46 runs in
+		// 1,000 under load — and always once the buffer was full. What the
+		// child wrote is still in the pipe after it is gone, and the reader
+		// stops only when the consumer says so, through Stop.
 		select {
 		case p.stdout <- line:
-		case <-p.exited:
+		case <-p.quit:
 			return
 		}
 	}
@@ -575,6 +593,9 @@ func (p *Process) Write(b []byte) (int, error) {
 		return 0, ErrNotStarted
 	case stopped:
 		return 0, ErrExited
+	case stdin == nil:
+		// CloseStdin has run. Writing to the nil pipe would panic.
+		return 0, ErrStdinClosed
 	}
 
 	select {
@@ -699,6 +720,10 @@ func (p *Process) Stop(ctx context.Context) error {
 	cmd, stdin := p.cmd, p.stdin
 	p.stdin = nil
 	p.mu.Unlock()
+
+	// The consumer is done with the output: a reader blocked on a full
+	// buffer is released, so the join below cannot wait on it.
+	close(p.quit)
 
 	// Ask nicely: closing stdin is how a filter program is told to finish.
 	if stdin != nil {

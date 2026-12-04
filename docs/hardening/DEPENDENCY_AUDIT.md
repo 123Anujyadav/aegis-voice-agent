@@ -148,6 +148,10 @@ leaning on the workspace.
 
 Removed when the repository is published. No action.
 
+*2026-11-27 (VA-10.3):* until VA-10.3, no workflow actually proved this, except
+`speech-google.yml` for its one module. pr-go's `module-independence` job now
+does, for every module; see §17.
+
 ---
 
 ## 6. Supply-chain risk assessment
@@ -619,3 +623,16 @@ file (`NOTICE.txt`).
   - go-oidc then checks the audience and the claims of that one verified token. Its own key fetching is not used.
 - **NOTICE:** go-oidc ships a `NOTICE` file (CoreOS copyright). Apache-2.0 requires it to accompany redistributions. This is section 12's open item: how third-party notices reach artefacts.
 - **Not activated:** Google sign-in is off unless its five variables are set. Production use needs identity egress to `www.googleapis.com`, a network-policy change that is not part of G2.
+
+## 17. Go module independence in CI (VA-10.3, 2026-11-27)
+
+- **The check:** every Go module must resolve, and be tidy, on its own `go.mod`. `tools/ci/check_go_modules.py` runs `GOWORK=off go mod tidy -diff` in every module it finds in the tree. It also checks that:
+  - each module is in `go.work` or a listed exception;
+  - every first-party requirement has a relative `replace` pointing at the right module.
+- **First-party paths are never fetched:** they are marked private, and version-control fetches for them are disabled.
+- **CI:** pr-go's `module-independence` job.
+- **Found:** five modules whose `go.mod` had drifted from their imports since the repository was first committed. Each was corrected by tidy (`3fb4415`), and no dependency versions changed: the changes only remove unused first-party requirements or correct direct and indirect markers. The review fix then removed seven first-party replaces for modules outside each module's graph, which tidy does not remove.
+- **VA-10.4:**
+  - the same job also runs `go build` and `go vet` in every module with `GOWORK=off`; all 53 pass, and none needs special treatment;
+  - the Taskfile's Go tasks use the same module list, replacing a hand-kept list of 11.
+- **Details:** the full inventory, rules and limits are in [GO_MODULE_INDEPENDENCE.md](GO_MODULE_INDEPENDENCE.md).

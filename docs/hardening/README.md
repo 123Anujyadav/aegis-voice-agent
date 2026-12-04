@@ -21,6 +21,7 @@ changes, no redesign.
 | 8 | [OBSERVABILITY_AUDIT.md](OBSERVABILITY_AUDIT.md) | Metrics, logging, tracing, correlation IDs |
 | 9 | [CICD_READINESS_REPORT.md](CICD_READINESS_REPORT.md) | Three blocking CI defects, and the workflow that has never run |
 | 10 | [FINAL_PRODUCTION_READINESS_REPORT.md](FINAL_PRODUCTION_READINESS_REPORT.md) | **Readiness across all five dimensions, and what to do next** |
+| 11 | [GO_MODULE_INDEPENDENCE.md](GO_MODULE_INDEPENDENCE.md) | Every Go module resolves and is tidy on its own `go.mod` (VA-10.3, added later) |
 
 ---
 

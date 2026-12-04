@@ -32,6 +32,9 @@ var allowedLabelNames = map[string]bool{
 	"from":     true,
 	"to":       true,
 	"stage":    true,
+	// "tier" is runtime.ModelTier's String: five fixed values, of which a
+	// pipeline accepts only fast, balanced and deep (VA-10c).
+	"tier": true,
 }
 
 // labelNamesOf mirrors the declarations in NewVoiceMetrics.
@@ -42,27 +45,34 @@ func labelNamesOf(t *testing.T, name string) []string {
 	t.Helper()
 
 	byName := map[string][]string{
-		"voice_sessions_opened_total":      {"reason"},
-		"voice_sessions_closed_total":      {"reason"},
-		"voice_turns_started_total":        nil,
-		"voice_turns_completed_total":      {"outcome"},
-		"voice_state_transitions_total":    {"from", "to"},
-		"voice_invalid_transitions_total":  {"from", "to"},
-		"voice_stt_first_partial_seconds":  {"provider"},
-		"voice_stt_final_seconds":          {"provider"},
-		"voice_model_first_token_seconds":  {"provider"},
-		"voice_tts_first_audio_seconds":    {"provider"},
-		"voice_turn_seconds":               nil,
-		"voice_barge_in_cancel_seconds":    nil,
-		"voice_provider_calls_total":       {"provider", "kind", "outcome"},
-		"voice_provider_failures_total":    {"provider", "kind", "reason"},
-		"voice_provider_switches_total":    {"kind"},
-		"voice_provider_restarts_total":    {"provider"},
-		"voice_process_failures_total":     {"provider", "reason"},
-		"voice_backpressure_total":         {"stage"},
-		"voice_dropped_chunks_total":       {"stage", "reason"},
-		"voice_stale_chunks_blocked_total": nil,
-		"voice_governance_decisions_total": {"outcome"},
+		"voice_sessions_opened_total":            {"reason"},
+		"voice_sessions_closed_total":            {"reason"},
+		"voice_turns_started_total":              nil,
+		"voice_turns_completed_total":            {"outcome"},
+		"voice_state_transitions_total":          {"from", "to"},
+		"voice_invalid_transitions_total":        {"from", "to"},
+		"voice_stt_first_partial_seconds":        {"provider"},
+		"voice_stt_final_seconds":                {"provider"},
+		"voice_model_first_token_seconds":        {"tier"},
+		"voice_recognition_seconds":              {"reason"},
+		"voice_speech_first_audio_seconds":       {"provider", "outcome"},
+		"voice_response_latency_seconds":         {"kind"},
+		"voice_recognition_latency_seconds":      {"reason"},
+		"voice_tts_first_audio_seconds":          {"provider"},
+		"voice_turn_seconds":                     nil,
+		"voice_barge_in_cancel_seconds":          nil,
+		"voice_provider_calls_total":             {"provider", "kind", "outcome"},
+		"voice_provider_failures_total":          {"provider", "kind", "reason"},
+		"voice_provider_switches_total":          {"kind"},
+		"voice_provider_restarts_total":          {"provider"},
+		"voice_process_failures_total":           {"provider", "reason"},
+		"voice_backpressure_total":               {"stage"},
+		"voice_dropped_chunks_total":             {"stage", "reason"},
+		"voice_recognition_deadlines_total":      {"reason"},
+		"voice_recognition_grace_expiries_total": nil,
+		"voice_transcripts_cut_total":            nil,
+		"voice_stale_chunks_blocked_total":       nil,
+		"voice_governance_decisions_total":       {"outcome"},
 	}
 
 	labels, known := byName[name]
@@ -151,6 +161,7 @@ func TestMetrics_LabelVocabularyIsBounded(t *testing.T) {
 		vocabulary = append(vocabulary, string(v))
 	}
 	vocabulary = append(vocabulary, allReasonCodes()...)
+	vocabulary = append(vocabulary, allResponseKinds()...)
 
 	if len(vocabulary) > 96 {
 		t.Errorf("the label vocabulary has grown to %d values; at this size it is "+

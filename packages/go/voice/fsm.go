@@ -60,6 +60,11 @@ var sessionTransitions = []transition{
 		"Phase 11D confirmed a speech onset",
 	},
 	{
+		StateListening, StateSynthesizing,
+		"the agent speaks on its own initiative (Speak): first, or when the " +
+			"caller has not asked; no recognition precedes it",
+	},
+	{
 		StateSpeakingDetected, StateTranscribing,
 		"a recognition stream is open and receiving audio",
 	},

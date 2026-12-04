@@ -24,21 +24,19 @@ vars:
   # Repository root, resolved by Task itself. Used to build absolute paths so
   # tasks behave identically no matter which subdirectory they are invoked from.
   ROOT: '{{.ROOT_DIR}}'
-  # Every Go module, in dependency order: shared libraries first so that a
-  # failure in a library is reported before the eight services that would each
-  # report the same failure again.
-  GO_MODULES: >-
-    packages/go/platform
-    packages/go/eventbus
-    packages/go/contracts-go
-    services/go/telephony-gateway
-    services/go/media-relay
-    services/go/session-orchestrator
-    services/go/identity
-    services/go/contacts-sync
-    services/go/notification-fanout
-    services/go/billing
-    services/go/edge-api
+  PYTHON: '{{if eq OS "windows"}}python{{else}}python3{{end}}'
+  # Every Go task runs in every Go module through the repository's one module
+  # list, tools/ci/check_go_modules.py (VA-10.4). It walks the tree, so a new
+  # module is included without editing this file, and it fails, naming the
+  # cause, if a module is neither in go.work nor a listed exception. Modules
+  # run in path order, packages/go before services/go, so a shared library
+  # fails before the services that would repeat its failure; the run stops at
+  # the first failure and names the module. A module kept out of go.work
+  # (speechproviders/google, ADR-0034) runs with GOWORK=off, as the workspace
+  # would refuse it. `task go:modules` prints the list.
+  #
+  # This replaced a hand-kept GO_MODULES list that had fallen to 11 of 53.
+  GO_EACH: '{{.PYTHON}} -I "{{.ROOT}}/tools/ci/check_go_modules.py" "{{.ROOT}}" --each'
   PY_SERVICES: >-
     ai-orchestrator asr-gateway tts-gateway fraud-engine
     transcript-service prompt-registry
@@ -180,11 +178,13 @@ tasks:
     cmds:
       - go work sync
 
+  # To the null device: where ./... is a single main package (most services),
+  # `go build ./...` would write its binary into the module directory.
   go:build:
     desc: 'Compile every Go module'
     cmds:
       - task: go:foreach
-        vars: { GOCMD: 'build ./...' }
+        vars: { GOCMD: 'build -o {{if eq OS "windows"}}NUL{{else}}/dev/null{{end}} ./...' }
 
   go:test:
     desc: 'Run Go unit tests with race detection'
@@ -211,14 +211,28 @@ tasks:
         vars: { GOCMD: 'mod tidy' }
       - go work sync
 
+  # Every module on its own go.mod (GOWORK=off): tidy -diff, build and vet.
+  # It never writes. docs/hardening/GO_MODULE_INDEPENDENCE.md.
+  go:mod:check:
+    desc: 'Prove every Go module resolves, is tidy and builds standalone (GOWORK=off), as pr-go does'
+    cmds:
+      - '{{.PYTHON}} -I "{{.ROOT}}/tools/ci/check_go_modules.py" "{{.ROOT}}" --build'
+
+  go:modules:
+    desc: 'List every Go module, as the Go tasks and CI find them'
+    cmds:
+      - '{{.PYTHON}} -I "{{.ROOT}}/tools/ci/check_go_modules.py" "{{.ROOT}}" --list'
+
   go:vuln:
     desc: 'Scan Go dependencies for known vulnerabilities'
     preconditions:
       - sh: govulncheck -version
         msg: "govulncheck missing. Install: go install golang.org/x/vuln/cmd/govulncheck@latest"
+    # The installed govulncheck (the precondition above), in every module. It
+    # was `go run golang.org/x/vuln/cmd/govulncheck`, which fails in every
+    # module: none requires x/vuln, and GOFLAGS is -mod=readonly.
     cmds:
-      - task: go:foreach
-        vars: { GOCMD: 'run golang.org/x/vuln/cmd/govulncheck ./...' }
+      - '{{.GO_EACH}} govulncheck ./...'
 
   go:foreach:
     desc: 'Internal: run `go {{.GOCMD}}` inside every module directory'
@@ -226,8 +240,7 @@ tasks:
     requires:
       vars: [GOCMD]
     cmds:
-      - for: { var: GO_MODULES, split: ' ' }
-        cmd: '{{if eq OS "windows"}}powershell -NoProfile -Command "Push-Location ''{{.ITEM}}''; go {{.GOCMD}}; $c=$LASTEXITCODE; Pop-Location; exit $c"{{else}}(cd "{{.ITEM}}" && go {{.GOCMD}}){{end}}'
+      - '{{.GO_EACH}} go {{.GOCMD}}'
 
   go:lint:
     desc: 'Run golangci-lint across every Go module'
@@ -235,8 +248,7 @@ tasks:
       - sh: golangci-lint --version
         msg: "golangci-lint missing. Install: go install github.com/golangci/golangci-lint/cmd/golangci-lint@latest"
     cmds:
-      - for: { var: GO_MODULES, split: ' ' }
-        cmd: '{{if eq OS "windows"}}powershell -NoProfile -Command "Push-Location ''{{.ITEM}}''; golangci-lint run ./...; $c=$LASTEXITCODE; Pop-Location; exit $c"{{else}}(cd "{{.ITEM}}" && golangci-lint run ./...){{end}}'
+      - '{{.GO_EACH}} golangci-lint run ./...'
 
   go:format:
     desc: 'Format Go source with gofumpt'

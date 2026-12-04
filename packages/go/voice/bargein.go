@@ -74,6 +74,10 @@ type interruptController struct {
 	// state said the agent did not hold the floor.
 	refusedByFloor atomic.Uint64
 
+	// refusedUnyielding counts detections refused while non-interruptible
+	// speech held the floor.
+	refusedUnyielding atomic.Uint64
+
 	// speechRefusals counts times Phase 11C declined an interruption this layer
 	// went on to perform anyway. A non-zero value is the two layers disagreeing
 	// about who holds the floor, which is worth seeing and is not an error.
@@ -99,9 +103,16 @@ var _ audiointel.SpeechController = (*audiobridge.Adapter)(nil)
 func (c *interruptController) Interrupt(ctx context.Context, reason string) error {
 	p := c.p
 
+	// The barge-in's stop latency (VA-10c): from the detection reaching this
+	// layer to the generation invalidated, the model's and the voice's aborts
+	// requested (abortActiveTurn does not wait for them) and the floor the
+	// caller's. Stale audio is blocked from here by the generation. Measured,
+	// against ADR-0004's 20 ms budget.
+	started := p.clock.Now()
 	if err := c.take(ctx, reason); err != nil {
 		return err
 	}
+	p.m.BargeInCancel.Observe(p.clock.Since(started).Seconds())
 
 	c.delivered.Add(1)
 	p.m.StaleChunksBlocked.Add(0) // registers the series even at zero
@@ -150,6 +161,14 @@ func (c *interruptController) take(ctx context.Context, reason string) error {
 			"no speech to interrupt", ErrInvalidTransition, state)
 	}
 
+	// NON-INTERRUPTIBLE SPEECH (VA-5a). The announcement that is the caller's
+	// lawful basis must be heard in full (INV-CV-2, I1). Refused before the
+	// generation moves, so nothing of the speech is withheld.
+	if p.unyieldingSpeech != 0 {
+		c.refusedUnyielding.Add(1)
+		return ErrNotInterruptible
+	}
+
 	// FIRST, before anything that can block. See the file comment.
 	p.generation.Add(1)
 
@@ -196,6 +215,10 @@ func (c *interruptController) SpeechRefusals() uint64 { return c.speechRefusals.
 
 // RefusedByFloor returns detections refused because the agent was not speaking.
 func (c *interruptController) RefusedByFloor() uint64 { return c.refusedByFloor.Load() }
+
+// RefusedUnyielding returns detections refused because the agent's speech was
+// not interruptible.
+func (c *interruptController) RefusedUnyielding() uint64 { return c.refusedUnyielding.Load() }
 
 // ---------------------------------------------------------------------------
 

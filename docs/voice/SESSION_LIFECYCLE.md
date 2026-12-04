@@ -46,6 +46,7 @@ stateDiagram-v2
     created --> listening
 
     listening --> speaking_detected
+    listening --> synthesizing : the agent speaks first (Speak, VA-5a)
     speaking_detected --> transcribing
     transcribing --> thinking
     thinking --> synthesizing
@@ -77,7 +78,8 @@ fake intermediate state to reach an end would be inventing a transition that did
 not happen.
 
 **MEASURED (Task 10):** 38 permitted edges · 83 refused · 121 ordered pairs
-checked.
+checked. **VA-5a (2026-11-21)** added one edge, `listening → synthesizing`, for
+speech the agent starts itself (`Pipeline.Speak`): 39 permitted, 82 refused.
 
 ## 4. Turns that end with nothing to say
 

@@ -23,6 +23,26 @@ const (
 	// The default frame interval matches Phase 11B's DefaultPipelineConfig.
 	defaultFrameInterval = 20 * time.Millisecond
 
+	// A speech (Speak) offers a clause the voice was too busy to take again
+	// after this long. A quarter of a frame: short enough not to open a gap
+	// the caller hears, long enough not to spin.
+	defaultSpeechBackpressureRetry = 5 * time.Millisecond
+
+	// A generation that failed to start is retried after this long (VA-7).
+	// Long enough for a briefly unavailable model to recover, short against
+	// the turn's budget.
+	defaultGenerateRetryBackoff = 100 * time.Millisecond
+
+	// The recognition deadline (VA-9, owner decisions D1 and D4). At
+	// MaxUtteranceDuration the caller's audio is ended; the recogniser then
+	// has the grace to finalise what it heard before its stream is closed.
+	// The duration itself is the session's to set (voicesession: 30 s); the
+	// pipeline only bounds what may be configured.
+	defaultRecognitionFinalGrace = 2 * time.Second
+	minUtteranceDuration         = 5 * time.Second
+	maxUtteranceDuration         = 120 * time.Second
+	maxRecognitionFinalGrace     = 10 * time.Second
+
 	// The default session limit is deliberately far below Phase 11D's 1024. A voice
 	// session holds a recognition process and a synthesis process; the binding
 	// constraint is local CPU and memory, not bookkeeping.

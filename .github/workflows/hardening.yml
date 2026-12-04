@@ -73,6 +73,10 @@ env:
   # that wires voiceintel into a running process (ADR 0017). It meets the same
   # 60% coverage floor as every other entry; it is last because it depends on
   # the packages above it.
+  #
+  # VA-5 added packages/go/voicesession, the per-call voice session
+  # orchestrator, before services/go/voice (approved 2026-11-21;
+  # docs/voice/CI-HARDENING-VOICESESSION.md).
   AI_MODULES: >-
     packages/go/metrics
     packages/go/runtime
@@ -90,6 +94,7 @@ env:
     packages/go/voice
     packages/go/intent
     packages/go/voiceintel
+    packages/go/voicesession
     services/go/voice
 
   # Modules that get the REPEATED SHUFFLED race pass only (-count=5

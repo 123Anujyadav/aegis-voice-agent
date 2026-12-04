@@ -182,14 +182,48 @@ func TestT12_ServiceModuleIsInHardeningAllowlist(t *testing.T) {
 func TestT12_HardeningAllowlistIsIntact(t *testing.T) {
 	t.Parallel()
 	got := aiModules(t)
-	if len(got) != 17 {
-		t.Errorf("AI_MODULES has %d entries (%v), want 17: the 16 recorded at the "+
-			"end of Phase 13 T14 plus services/go/voice from Phase 14 T13 — the "+
-			"allowlist changed and the analysis needs re-checking", len(got), got)
+	if len(got) != 18 {
+		t.Errorf("AI_MODULES has %d entries (%v), want 18: the 16 recorded at the "+
+			"end of Phase 13 T14, services/go/voice from Phase 14 T13, and "+
+			"packages/go/voicesession from VA-5 (docs/voice/CI-HARDENING-VOICESESSION.md) "+
+			"— the allowlist changed and the analysis needs re-checking", len(got), got)
 	}
 	for _, m := range got {
 		if !strings.HasPrefix(m, "packages/go/") && !strings.HasPrefix(m, "services/go/") {
 			t.Errorf("AI_MODULES entry %q is not a module path; the parse is wrong", m)
 		}
+	}
+}
+
+// TestVA5_VoiceSessionIsInHardeningAllowlist pins the VA-5 decision.
+//
+// The voice session orchestrator, packages/go/voicesession, is in go.work, so
+// pr-go.yml gates it; this entry adds hardening's three extra gates (repeated
+// shuffled race, the 60% coverage floor, benchmark execution). The evidence
+// and the approval are recorded in docs/voice/CI-HARDENING-VOICESESSION.md.
+// Removing it is a CI policy change: update that record and this test
+// together.
+func TestVA5_VoiceSessionIsInHardeningAllowlist(t *testing.T) {
+	t.Parallel()
+	inAllowlist := false
+	for _, m := range aiModules(t) {
+		if m == "packages/go/voicesession" {
+			inAllowlist = true
+		}
+	}
+	if !inAllowlist {
+		t.Fatal("packages/go/voicesession is not in hardening AI_MODULES; it was " +
+			"added with approval (docs/voice/CI-HARDENING-VOICESESSION.md). " +
+			"Removing it is a CI policy change: update that record and this test " +
+			"together — do not simply delete the assertion.")
+	}
+	discovered := false
+	for _, m := range discoverModules(t) {
+		if m == "packages/go/voicesession" {
+			discovered = true
+		}
+	}
+	if !discovered {
+		t.Error("packages/go/voicesession is not in go.work, so pr-go.yml would not gate it")
 	}
 }
