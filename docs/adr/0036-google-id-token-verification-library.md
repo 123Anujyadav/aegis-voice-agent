@@ -1,6 +1,7 @@
 # ADR-0036: Google ID-token verification library (server) and Credential Manager (Android)
 
 - **Status:** **Accepted for release milestone M1 on internal assurance (2026-11-13, repository owner, rule 8a)**, with [ADR-0035](0035-google-sign-in-and-passkeys.md); independent human review outstanding, and required before M2 (rule 8b). Not implemented.
+  - **Dated note, 2026-11-20 (rule 11; the line above is unchanged): implementation status.** Server: implemented and merged with G2 (#321, `c87e6f9`), with go-jose **v4.1.7** in `services/go/identity/go.mod` (the text below says v4.1.9). Android: implemented in A3 (`f0485b1`) on a local branch, **not pushed or merged**; see the implementation note below (googleid 1.2.0, not 1.2.1).
   - **Earlier status (2026-11-13, same pull request):** Proposed.
 - **Date:** 2026-11-13
 - **Deciders:** the repository owner (see `README.md`, "Approval")
@@ -49,6 +50,13 @@
 - **Fail closed:** a key-fetch failure, an unknown `kid`, or any parse error refuses the sign-in with the generic error.
 
 **Android:** `androidx.credentials:credentials` and `androidx.credentials:credentials-play-services-auth` (1.6.0, latest stable on Google's Maven repository on 2026-11-13) and `com.google.android.libraries.identity.googleid:googleid` (1.2.1). The request is a `GetGoogleIdOption` (or the "Sign in with Google" button option) with the server client id and the ADR-0035 nonce. The versions are pinned in the catalog with a reason, re-checked at implementation.
+
+> **Implementation note (2026-11-20, Android A3; recorded under delegated engineering authority, not an owner decision):**
+> - `androidx.credentials` and `credentials-play-services-auth` are **1.6.0** as decided (still the latest stable).
+> - `googleid` is **1.2.0, not 1.2.1.** 1.2.1 is compiled with Kotlin 2.4 metadata, which the app's Kotlin 2.1 compiler refuses ("Module was compiled with an incompatible version of Kotlin"). 1.2.0 (published 2026-01-21) carries Kotlin 2.1 metadata, like credentials 1.6.0, and has the same API used here (`GetSignInWithGoogleOption`, `GoogleIdTokenCredential`). OSV listed no vulnerability for either version on 2026-11-20. Move to 1.2.1 or later together with a Kotlin upgrade.
+> - The request is the **"Sign in with Google" button option** (`GetSignInWithGoogleOption`), because the M1 flow is an explicit button. Its answer may carry either `GoogleIdTokenCredential.TYPE_GOOGLE_ID_TOKEN_CREDENTIAL` or `TYPE_GOOGLE_ID_TOKEN_SIWG_CREDENTIAL`; both are accepted, and nothing else is. Only the ID token is read from it. (Android lint's `CredentialManagerSignInWithGoogle` check still reported the option's use, apparently because it does not count Kotlin's companion-object references to `GoogleIdTokenCredential`. The check is met in intent and covered by a test, so it is suppressed on that one method, with the reason in the code: the project's lint runs with warnings as errors and no baseline.)
+> - `androidx.biometric` arrives with `androidx.credentials` and asks for `USE_BIOMETRIC` and `USE_FINGERPRINT`. The app removes both from its merged manifest (`tools:node="remove"`): it shows no biometric prompt, and the biometric types serve credential-provider apps. The release permission list is unchanged.
+> - No R8 rule was added: `credentials-play-services-auth` ships its own keep rule for the Play-services provider (`-if class androidx.credentials.CredentialManager -keep class androidx.credentials.playservices.CredentialProviderPlayServicesImpl`). **Not yet confirmed** against the minified staging build's mapping.
 
 ### Consequences
 

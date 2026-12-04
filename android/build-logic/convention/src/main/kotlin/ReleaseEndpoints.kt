@@ -2,8 +2,9 @@
  * The public endpoint configuration a RELEASE build must carry: the identity
  * and edge-api origins and their certificate pins (Gradle properties
  * callscreen.identityBaseUrl, callscreen.edgeApiBaseUrl,
- * callscreen.identityCertPins, callscreen.edgeApiCertPins; configuration, NOT
- * secrets).
+ * callscreen.identityCertPins, callscreen.edgeApiCertPins), and Google
+ * sign-in's server client id (callscreen.googleServerClientId: Google is the
+ * release's only sign-in, ADR-0035). Configuration, NOT secrets.
  *
  * Every other build treats an empty value as "not configured": the feature
  * stays off and no host is assumed. A release cannot: with no identity origin
@@ -11,10 +12,10 @@
  * build") and nothing behind it is reachable, and an unpinned release breaks
  * ADR-0010's pinning rule (the current key's pin and a backup). The release
  * script therefore sets callscreen.requireReleaseEndpoints=true, and the build
- * fails, naming each property, unless all four are usable.
+ * fails, naming each property, unless all five are usable.
  *
- * The rules mirror the app's own parsing (EndpointConfig.httpsOrigin and
- * core:network CertificatePins.parse), so a value this accepts is one the app
+ * The rules mirror the app's own parsing (EndpointConfig.httpsOrigin,
+ * EndpointConfig.googleServerClientId and core:network CertificatePins.parse), so a value this accepts is one the app
  * will use rather than silently switch off; one rule is stricter (no IP
  * address as a release host). The edge-api origin must also equal
  * edge-api's CS_EDGE_API_PUBLIC_ORIGIN, which only the deployment can check.
@@ -25,14 +26,18 @@ internal object ReleaseEndpoints {
     const val EDGE_API_BASE_URL: String = "callscreen.edgeApiBaseUrl"
     const val IDENTITY_CERT_PINS: String = "callscreen.identityCertPins"
     const val EDGE_API_CERT_PINS: String = "callscreen.edgeApiCertPins"
+    const val GOOGLE_SERVER_CLIENT_ID: String = "callscreen.googleServerClientId"
 
-    /** Set to "true" by the release script: the build then requires all four. */
+    /** Set to "true" by the release script: the build then requires all five. */
     const val REQUIRED: String = "callscreen.requireReleaseEndpoints"
 
     // CertificatePins: a lower-case host name (pinning needs one), and
     // sha256/ followed by the base64 of a 32-byte SHA-256.
     private val HOST = Regex("^[a-z0-9]([a-z0-9-]*[a-z0-9])?(\\.[a-z0-9]([a-z0-9-]*[a-z0-9])?)*$")
     private val PIN = Regex("^sha256/[A-Za-z0-9+/]{43}=$")
+
+    // EndpointConfig.googleServerClientId, which is identity's googleauth.ValidClientID.
+    private val GOOGLE_CLIENT_ID = Regex("^[a-z0-9-]{1,128}\\.apps\\.googleusercontent\\.com$")
 
     /**
      * What is wrong with the release configuration [read] supplies (a property
@@ -43,6 +48,11 @@ internal object ReleaseEndpoints {
         for ((url, pins) in listOf(IDENTITY_BASE_URL to IDENTITY_CERT_PINS, EDGE_API_BASE_URL to EDGE_API_CERT_PINS)) {
             originProblem(read(url).orEmpty())?.let { add("$url $it") }
             pinsProblem(read(pins).orEmpty())?.let { add("$pins $it") }
+        }
+        val clientId = read(GOOGLE_SERVER_CLIENT_ID).orEmpty()
+        when {
+            clientId.isEmpty() -> add("$GOOGLE_SERVER_CLIENT_ID is not set (Google sign-in is the release's only sign-in)")
+            !GOOGLE_CLIENT_ID.matches(clientId) -> add("$GOOGLE_SERVER_CLIENT_ID must be a Google OAuth client id (<id>.apps.googleusercontent.com)")
         }
     }
 

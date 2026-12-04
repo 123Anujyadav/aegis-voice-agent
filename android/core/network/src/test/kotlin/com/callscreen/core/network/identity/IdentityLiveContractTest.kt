@@ -101,6 +101,84 @@ class IdentityLiveContractTest {
         assertEquals(IdentityResult.Failure(IdentityError.SessionEnded), client.refresh(sessionId, current.refreshToken))
     }
 
+    /**
+     * Logout (OD-14 option B), against the server: the session ends, a retry
+     * with a fresh proof is answered 204 again, and another key is refused.
+     * One sign-in on its own number: one of the number's 3 code requests per
+     * window, on the run's throwaway database.
+     */
+    @Test
+    @DisplayName("logout ends the session, a retry with a fresh proof is 204 again, and another key is refused")
+    fun logout() {
+        val device = DpopProofFactory(SoftwareProofKey())
+        val client = IdentityClient(baseUrl, DeviceProofs { method, htu -> device.proof(method, htu) }, httpClient = http)
+        val (sessionId, refreshToken) = signIn(client, LOGOUT_MSISDN)
+
+        assertEquals(IdentityResult.Success(Unit), client.logout(sessionId, refreshToken))
+        assertEquals(IdentityResult.Failure(IdentityError.SessionEnded), client.refresh(sessionId, refreshToken))
+        // A client that lost the answer retries, with a fresh proof, and is told it is done.
+        assertEquals(IdentityResult.Success(Unit), client.logout(sessionId, refreshToken))
+        // Another key cannot use the session: the proof is checked before anything else.
+        val other = DpopProofFactory(SoftwareProofKey())
+        val thief = IdentityClient(baseUrl, DeviceProofs { method, htu -> other.proof(method, htu) }, httpClient = http)
+        assertEquals(IdentityResult.Failure(IdentityError.InvalidDeviceProof), thief.logout(sessionId, refreshToken))
+    }
+
+    /**
+     * Revoke-all, against the server: every session of the account ends, a
+     * retry is answered 204 and never reaches a session signed in after it.
+     * Three sign-ins of one number, exactly its 3 code requests per window;
+     * the CI script starts every run on a new throwaway database, so repeated
+     * runs never share that window.
+     */
+    @Test
+    @DisplayName("revoke-all ends every session of the account; its retry is 204 and leaves a later session alone")
+    fun revokeAll() {
+        val clientA = clientWithNewKey()
+        val clientB = clientWithNewKey()
+        val clientC = clientWithNewKey()
+        val (sessionA, refreshA) = signIn(clientA, REVOKE_ALL_MSISDN)
+        val (sessionB, refreshB) = signIn(clientB, REVOKE_ALL_MSISDN)
+
+        assertEquals(IdentityResult.Success(Unit), clientA.revokeAll(sessionA, refreshA))
+        assertEquals(IdentityResult.Failure(IdentityError.SessionEnded), clientB.refresh(sessionB, refreshB))
+        assertEquals(IdentityResult.Failure(IdentityError.SessionEnded), clientA.refresh(sessionA, refreshA))
+
+        // A session signed in after the operation, then a retry of it.
+        val (sessionC, refreshC) = signIn(clientC, REVOKE_ALL_MSISDN)
+        assertEquals(IdentityResult.Success(Unit), clientA.revokeAll(sessionA, refreshA))
+        val stillLive = success(clientC.refresh(sessionC, refreshC))
+        assertNotEquals(refreshC, stillLive.refreshToken)
+    }
+
+    /**
+     * Google sign-in reaches the server's route, signed for its URL, and the
+     * server's "not configured" answer maps to SignInUnavailable. This run has
+     * no Google configuration (no OAuth credentials anywhere); the token below
+     * is only shaped like one.
+     */
+    @Test
+    @DisplayName("Google sign-in on a server without Google configured is SignInUnavailable")
+    fun googleSignInUnconfigured() {
+        val client = clientWithNewKey()
+        val shapedLikeAToken = listOf("eyJhbGciOiJSUzI1NiJ9", "eyJzdWIiOiJ0ZXN0In0", "c2lnbmF0dXJl").joinToString(".")
+        val seed = "AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+        assertEquals(IdentityResult.Failure(IdentityError.SignInUnavailable), client.signInWithGoogle(shapedLikeAToken, seed))
+    }
+
+    private fun clientWithNewKey(): IdentityClient {
+        val device = DpopProofFactory(SoftwareProofKey())
+        return IdentityClient(baseUrl, DeviceProofs { method, htu -> device.proof(method, htu) }, httpClient = http)
+    }
+
+    /** Signs in [msisdn] through the server's test-only OTP sign-in: (session id, refresh token). */
+    private fun signIn(client: IdentityClient, msisdn: String): Pair<String, String> {
+        val before = otpCodes().size
+        val challenge = success(client.requestOtp(msisdn))
+        val enrolled = success(client.enrol(challenge.requestId, otpFromServer(after = before)))
+        return requireNotNull(enrolled.sessionId) { "enrolment returned no session" } to enrolled.refreshToken
+    }
+
     /** Every code the server's test OTP sender has written so far, in order. */
     private fun otpCodes(): List<String> =
         otpFile.takeIf { it.isFile }?.readLines()?.filter { it.startsWith(OTP_PREFIX) }?.map { it.removePrefix(OTP_PREFIX).trim() }
@@ -130,6 +208,12 @@ class IdentityLiveContractTest {
 
         /** Its own number, so its OTP rate limit is not shared with the lifecycle test. */
         const val DELETION_MSISDN = "+919000000002"
+
+        /** Logout's own number: one sign-in. */
+        const val LOGOUT_MSISDN = "+919000000003"
+
+        /** Revoke-all's own number: three sign-ins, the number's whole allowance per window. */
+        const val REVOKE_ALL_MSISDN = "+919000000004"
         const val OTP_PREFIX = "E2E-OTP "
 
         fun wrong(code: String): String = code.map { if (it == '9') '0' else it + 1 }.joinToString("")

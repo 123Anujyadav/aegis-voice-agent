@@ -120,6 +120,20 @@ class SettingsLargeTextTest {
     }
 
     @Test
+    fun signingOutStaysReachableAboveDeletion() {
+        large {
+            TaskCenterScreen(
+                tasks = SetupTasks.of(ScreeningRoleStatus.NOT_HELD, contactsAccess = false),
+                signOut = SignOutState(step = SignOutStep.READY, message = SignOutMessage.EVERYWHERE_OFFLINE),
+            )
+        }
+        reachable(s(SignOutCopy.SIGN_OUT))
+        reachable(s(SignOutCopy.SIGN_OUT_EVERYWHERE))
+        reachable(s(SignOutCopy.message(SignOutMessage.EVERYWHERE_OFFLINE)))
+        reachable(s(AccountDeletionCopy.TITLE))
+    }
+
+    @Test
     fun theLanguageEntryStaysReachable() {
         large { TaskCenterScreen(tasks = SetupTasks.of(ScreeningRoleStatus.NOT_HELD, contactsAccess = false), language = AppLanguage.MALAYALAM) }
         reachable(AppLanguage.MALAYALAM.nativeName())

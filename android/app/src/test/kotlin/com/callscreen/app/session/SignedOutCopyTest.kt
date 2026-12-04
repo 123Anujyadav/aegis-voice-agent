@@ -35,7 +35,7 @@ class SignedOutCopyTest {
         assertTrue(spec.isFile, "the UX spec is missing: ${spec.absolutePath}")
         // The spec wraps its lines, so compare with whitespace collapsed.
         val text = spec.readText().replace(Regex("\\s+"), " ")
-        for (name in listOf("title", "you_signed_out", "not_verified", "blocking_still_on")) {
+        for (name in listOf("title", "you_signed_out", "you_signed_out_everywhere", "not_verified", "blocking_still_on")) {
             val line = strings.getValue("app_signed_out_$name")
             assertTrue("\"$line\"" in text, "$name: \"$line\"")
         }
@@ -48,6 +48,7 @@ class SignedOutCopyTest {
         assertEquals(R.string.app_signed_out_title, SignedOutCopy.TITLE)
         assertEquals(R.string.app_signed_out_sign_in, SignedOutCopy.SIGN_IN)
         assertEquals(listOf(R.string.app_signed_out_you_signed_out), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_ON_THIS_DEVICE, false))
+        assertEquals(listOf(R.string.app_signed_out_you_signed_out_everywhere), SignedOutCopy.lines(SessionEndCause.SIGNED_OUT_EVERYWHERE, false))
         assertEquals(listOf(R.string.app_signed_out_not_verified), SignedOutCopy.lines(SessionEndCause.STORED_SESSION_UNRECOVERABLE, false))
         assertEquals(listOf(R.string.app_signed_out_blocking_still_on), SignedOutCopy.lines(SessionEndCause.SESSION_ENDED, true))
     }

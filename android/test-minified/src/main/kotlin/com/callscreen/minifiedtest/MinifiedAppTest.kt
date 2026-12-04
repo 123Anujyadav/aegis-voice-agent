@@ -73,17 +73,17 @@ class MinifiedAppTest {
     fun onboardingReachesTheSignInEntryAndBackReturns() {
         awaitText("Get Protected").click()
         awaitText("Your SIM")
-        awaitText("Verify Phone Number").click()
+        awaitText("Continue").click()
 
-        // The sign-in entry (its visible heading; "Phone Verification" is only the icon's
-        // description). A Hilt ViewModel (PhoneVerificationViewModel) over the identity graph, which a
-        // build without endpoints leaves unconfigured: the screen says so and sends nothing.
-        awaitText("Enter Phone Number")
+        // The sign-in entry, Sign in with Google (A02g, ADR-0035). A Hilt ViewModel
+        // (GoogleSignInViewModel) over the identity graph and the Google client id, which a build
+        // without either leaves unconfigured: the screen says so and asks nothing of Google.
+        awaitText("Sign in to Lily AI")
         awaitText("Sign-in is not available in this build.")
-        // Without a sign-in service nothing can be sent: a tap leaves the screen as it was.
-        reach("Send Verification Code").click()
+        // Without sign-in the button is off: a tap leaves the screen as it was, and no Google sheet opens.
+        reach("Continue with Google").click()
         awaitText("Sign-in is not available in this build.")
-        assertTrue("a code was requested without a sign-in service", device.findObject(By.text("Enter Verification Code")) == null)
+        awaitText("Sign in to Lily AI")
 
         device.pressBack()
         awaitText("Your SIM")
@@ -94,24 +94,24 @@ class MinifiedAppTest {
     @Test
     fun theScreenSurvivesBackgroundingAndRotation() {
         awaitText("Get Protected").click()
-        awaitText("Verify Phone Number").click()
-        awaitText("Enter Phone Number")
+        awaitText("Continue").click()
+        awaitText("Sign in to Lily AI")
 
         // Home, then back through the launcher: the same task and screen, not a restart.
         device.pressHome()
         assertTrue("the app is still on screen after Home", device.wait(Until.gone(By.pkg(PKG).depth(0)), TIMEOUT))
         launch(clearTask = false)
-        awaitText("Enter Phone Number")
+        awaitText("Sign in to Lily AI")
         awaitText("Sign-in is not available in this build.")
 
         // A configuration change recreates the activity: the screen and its state are restored,
         // and in landscape (640 x 320 dp here) the rest of the screen can still be scrolled to.
         device.setOrientationLeft()
-        awaitText("Enter Phone Number")
+        awaitText("Sign in to Lily AI")
         reach("Sign-in is not available in this build.")
-        reach("Send Verification Code")
+        reach("Continue with Google")
         device.setOrientationNatural()
-        awaitText("Enter Phone Number")
+        awaitText("Sign in to Lily AI")
 
         // Back still leads where it did before.
         device.pressBack()

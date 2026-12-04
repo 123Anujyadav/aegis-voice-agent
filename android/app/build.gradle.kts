@@ -51,6 +51,16 @@ android {
         require(Regex("^[0-9]*$").matches(playIntegrityProject)) { "callscreen.playIntegrityCloudProjectNumber must be digits" }
         buildConfigField("String", "PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER", "\"$playIntegrityProject\"")
 
+        // Google sign-in's server (web) OAuth client id (ADR-0035, ADR-0036):
+        // an identifier, NOT a secret, and the same value as identity's
+        // CS_IDENTITY_GOOGLE_SERVER_CLIENT_ID (the ID token's audience). No
+        // client secret exists anywhere. Unset (the default) means this build
+        // has no Google sign-in: Credential Manager is never asked.
+        // -Pcallscreen.googleServerClientId=<digits>-<id>.apps.googleusercontent.com
+        val googleServerClientId = providers.gradleProperty("callscreen.googleServerClientId").getOrElse("")
+        require(Regex("^[A-Za-z0-9._-]*$").matches(googleServerClientId)) { "callscreen.googleServerClientId must be a plain client id" }
+        buildConfigField("String", "GOOGLE_SERVER_CLIENT_ID", "\"$googleServerClientId\"")
+
         // Certificate pins for each origin (ADR-0010: "our own leaf and a
         // backup pin"). These are configuration, NOT secrets: hashes of public
         // keys, as sha256/<base64>, at least two each, comma-separated. Unset
@@ -101,6 +111,11 @@ dependencies {
     implementation(libs.androidx.lifecycle.runtime.ktx)
     implementation(libs.hilt.navigation.compose)
     implementation(libs.timber)
+    // Google sign-in (ADR-0035, ADR-0036): Credential Manager, its Play
+    // services provider (Android 13 and earlier) and Google's ID option.
+    implementation(libs.androidx.credentials)
+    implementation(libs.androidx.credentials.play.services.auth)
+    implementation(libs.googleid)
 
     // Instrumented tests: the system role and permission dialogs live in another app.
     androidTestImplementation(libs.androidx.test.uiautomator)

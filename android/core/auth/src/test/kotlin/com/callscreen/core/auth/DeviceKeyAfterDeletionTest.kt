@@ -88,7 +88,7 @@ class DeviceKeyAfterDeletionTest {
         val http = IdentityClient.defaultHttpClient().newBuilder().readTimeout(500, TimeUnit.MILLISECONDS).build()
         // The proof carries its key's thumbprint, so each request shows which key signed it.
         val proofs = DeviceProofs { _, _ -> "proof-by-" + device.proofs().jwk.thumbprint }
-        val client = IdentityClient(server.url("/").toString(), proofs, httpClient = http)
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
         val store = EncryptedSessionStore(MemoryKey(), MemoryBlobs())
         return IdentityAuthenticator(client, store, io = Dispatchers.IO, onAccountDeleted = device::discard)
     }
@@ -99,7 +99,7 @@ class DeviceKeyAfterDeletionTest {
     private fun problem(status: Int, code: String) = MockResponse().setResponseCode(status)
         .setHeader("Content-Type", "application/problem+json").setBody("""{"code":"$code"}""")
 
-    private fun signerOfNextRequest(): String = server.takeRequest().getHeader("DPoP")!!.removePrefix("proof-by-")
+    private fun signerOfNextRequest(): String = server.takeWithin().getHeader("DPoP")!!.removePrefix("proof-by-")
 
     private suspend fun signIn(auth: IdentityAuthenticator): String {
         server.enqueue(enrolled())

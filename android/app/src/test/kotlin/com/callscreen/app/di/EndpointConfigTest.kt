@@ -10,6 +10,26 @@ import org.junit.jupiter.api.Test
 class EndpointConfigTest {
 
     @Test
+    @DisplayName("Google sign-in is on only with a well-formed OAuth client id, by identity's own rule")
+    fun googleServerClientId() {
+        val id = "123456789012-abcdefghijklmnopqrstuvwxyz012345.apps.googleusercontent.com"
+        assertEquals(id, EndpointConfig.googleServerClientId(id))
+        for (bad in listOf(
+            "", // unset: off
+            "abc",
+            "$id.evil.test", // another domain
+            "123-ABC.apps.googleusercontent.com", // upper case
+            ".apps.googleusercontent.com", // no id
+            "123-abc_def.apps.googleusercontent.com",
+            " $id", // padded
+            "$id\n",
+            "a".repeat(129) + ".apps.googleusercontent.com", // longer than identity accepts
+        )) {
+            assertNull(EndpointConfig.googleServerClientId(bad), bad)
+        }
+    }
+
+    @Test
     @DisplayName("only an https origin is accepted; anything else leaves the feature off")
     fun httpsOrigin() {
         assertEquals("https://identity.example.test", EndpointConfig.httpsOrigin("https://identity.example.test"))

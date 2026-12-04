@@ -34,8 +34,19 @@ public enum class SessionEndCause {
     /** New tokens could not be stored, so the session was cleared. */
     STORAGE_FAILED,
 
-    /** [IdentityAuthenticator.signOut] removed the session from this phone. */
+    /** [IdentityAuthenticator.signOut] removed the session from this phone, and the server confirmed it ended. */
     SIGNED_OUT_ON_THIS_DEVICE,
+
+    /**
+     * [IdentityAuthenticator.signOut] removed the session from this phone, but
+     * the server could not be reached or did not confirm: the server session
+     * ends by itself at its expiry (at most 24 hours after sign-in). Shown
+     * with the owner's O-A line (2026-11-20).
+     */
+    SIGNED_OUT_ON_THIS_DEVICE_UNCONFIRMED,
+
+    /** [IdentityAuthenticator.signOutEverywhere]: the server confirmed every session of the account ended. */
+    SIGNED_OUT_EVERYWHERE,
 
     /** The server confirmed the account's deletion. */
     ACCOUNT_DELETED,

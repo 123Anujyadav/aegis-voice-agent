@@ -82,8 +82,9 @@ Each area lists the evidence, then the remaining blocker and what it depends on,
 - **Blocker:**
   - **F1:** a refused refresh proof signs the user out. Proposed in [`F1-REFRESH-PROOF-REJECTION.md`](F1-REFRESH-PROOF-REJECTION.md); high-risk, so it needs the owner and OD-12.
   - F8: there is no sign-out action (owner).
+    - **Update 2026-11-20:** decided as OD-14 option B (owner, 2026-11-13; `AUTH-DECISIONS-2026-11-13.md`). Backend merged (G3, #322); Android sign-out and sign-out of all devices built in A2–A4 on local branches, **not pushed or merged**, not yet reviewed under OD-12, and not tested on a phone (S5, S6, S9). F8 stays open until they are merged and S5, S6 and S9 pass.
   - (F3, a corrupt session file never recovered: **fixed** in #258 under the owner's OD-13 decision of 2026-11-07.)
-- **Next action:** the owner decides F1 (H7) and F8 (OD-14). T3 waits on X5 and E2.
+- **Next action:** the owner decides F1 (H7) and F8 (OD-14). (**2026-11-20:** OD-14 is decided, option B; F8's next action is now pushing, reviewing (OD-12) and merging A2–A4, then S5, S6 and S9 on phones.) T3 waits on X5 and E2.
 
 ### 3.3 DPoP and device-key security
 

@@ -1,10 +1,16 @@
 package com.callscreen.core.network.identity
 
 import java.io.IOException
+import java.io.InterruptedIOException
+import java.util.concurrent.CompletableFuture
+import java.util.concurrent.ExecutionException
 import java.util.concurrent.TimeUnit
+import java.util.concurrent.TimeoutException
 import kotlinx.serialization.Serializable
 import kotlinx.serialization.SerializationException
 import kotlinx.serialization.json.Json
+import okhttp3.Call
+import okhttp3.Callback
 import okhttp3.CertificatePinner
 import okhttp3.HttpUrl
 import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
@@ -30,6 +36,15 @@ import okhttp3.Response
  *   caller retries, if it should, with a fresh proof.
  * - **[baseUrl] must be https**; plain http is accepted only for a loopback
  *   host, which only tests use.
+ * - **A refused proof is tried once more after a clock correction** (F1):
+ *   when identity answers ERR_INVALID_DPOP_PROOF and its `Date` header shows
+ *   [proofClock] is more than [ProofClock.TOLERANCE_SECONDS] off, the clock
+ *   is corrected and the request is sent again with a fresh proof, once.
+ *   Identity verifies the proof before anything else on every route (no code
+ *   spent, no Google token recorded, no rotation), so the retry is safe. A
+ *   call bounded by a timeout (sign-out) retries only within what is left of
+ *   that timeout, so the bound holds. [proofClock] must be the clock [proofs]
+ *   dates proofs by.
  * - **The proof's htu** is [baseUrl] plus the route. In production that is
  *   identity's configured canonical URL (`CS_IDENTITY_ENROLLMENT_CANONICAL_URL`,
  *   `CS_IDENTITY_REFRESH_CANONICAL_URL`), which the app must be configured to
@@ -43,6 +58,7 @@ public class IdentityClient(
     private val httpClient: OkHttpClient = defaultHttpClient(),
     private val refreshIntegrityIntervalSeconds: Long = REFRESH_INTEGRITY_INTERVAL_SECONDS,
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
+    private val proofClock: ProofClock? = null,
 ) {
     /**
      * When this client last asked for an integrity token (epoch seconds), or
@@ -74,21 +90,32 @@ public class IdentityClient(
     /** Validates [code] for [requestId], enrolling this device's key. */
     public fun enrol(requestId: String, code: String): IdentityResult<IssuedTokens> {
         if (!IdentityInput.requestId(requestId) || !IdentityInput.code(code)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.ENROLMENT) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.ENROLMENT, json.encodeToString(EnrolBody.serializer(), EnrolBody(requestId, code)), proof) { status, body ->
-            if (status != 200) return@call null
+        return proofCall(IdentityRoutes.ENROLMENT, json.encodeToString(EnrolBody.serializer(), EnrolBody(requestId, code))) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(EnrolResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)?.takeIf { IdentityInput.sessionId(r.sessionId) }
                 ?.let { IssuedTokens(it.accessToken, it.refreshToken, it.expiresInSeconds, r.sessionId) }
         }
     }
 
-    /** Rotates [refreshToken] for [sessionId], returning a new access and refresh token. */
-    public fun refresh(sessionId: String, refreshToken: String): IdentityResult<IssuedTokens> {
+    /**
+     * Rotates [refreshToken] for [sessionId], returning a new access and
+     * refresh token. [operationId] (ADR-0039) is the refresh operation's id,
+     * the same for every retry of one refresh: if identity rotated but the
+     * answer was lost, a retry with the same id and the same [refreshToken]
+     * gets new tokens instead of being treated as reuse.
+     */
+    public fun refresh(
+        sessionId: String,
+        refreshToken: String,
+        operationId: String? = null,
+        timeoutMillis: Long? = null,
+    ): IdentityResult<IssuedTokens> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.REFRESH) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.REFRESH, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, body ->
-            if (status != 200) return@call null
+        if (operationId != null && !IdentityInput.refreshOperationId(operationId)) return IdentityResult.Failure(IdentityError.InvalidInput)
+        val request = json.encodeToString(RefreshRequestBody.serializer(), RefreshRequestBody(sessionId, refreshToken, operationId))
+        return proofCall(IdentityRoutes.REFRESH, request, timeoutMillis) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(RefreshResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)
         }
@@ -103,8 +130,7 @@ public class IdentityClient(
      */
     public fun deleteAccount(sessionId: String, refreshToken: String): IdentityResult<Unit> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.ACCOUNT_DELETION) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.ACCOUNT_DELETION, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, _ ->
+        return proofCall(IdentityRoutes.ACCOUNT_DELETION, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken))) { status, _ ->
             if (status == 204) Unit else null
         }
     }
@@ -134,9 +160,8 @@ public class IdentityClient(
      */
     public fun signInWithGoogle(idToken: String, nonceSeed: String): IdentityResult<IssuedTokens> {
         if (!IdentityInput.idToken(idToken) || !IdentityInput.nonceSeed(nonceSeed)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(IdentityRoutes.GOOGLE_SIGN_IN) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(IdentityRoutes.GOOGLE_SIGN_IN, json.encodeToString(GoogleSignInBody.serializer(), GoogleSignInBody(idToken, nonceSeed)), proof) { status, body ->
-            if (status != 200) return@call null
+        return proofCall(IdentityRoutes.GOOGLE_SIGN_IN, json.encodeToString(GoogleSignInBody.serializer(), GoogleSignInBody(idToken, nonceSeed))) { status, body ->
+            if (status != 200) return@proofCall null
             val r = json.decodeFromString(EnrolResponse.serializer(), body)
             tokens(r.accessToken, r.tokenType, r.expiresIn, r.refreshToken)?.takeIf { IdentityInput.sessionId(r.sessionId) }
                 ?.let { IssuedTokens(it.accessToken, it.refreshToken, it.expiresInSeconds, r.sessionId) }
@@ -149,24 +174,30 @@ public class IdentityClient(
      * the enrolled key, for the logout URL. Success only on the server's 204,
      * which a retry of a session already signed out also gets (with a fresh
      * proof: never repeat one). No integrity token is sent.
+     *
+     * [timeoutMillis], when given, bounds this whole call (the DNS lookup,
+     * connecting, sending and reading); it can only shorten the client's own
+     * call timeout, never extend it. A call that runs out of it is
+     * [IdentityError.Network], and is cancelled: if it was still looking up
+     * the host, it sends nothing afterwards.
      */
-    public fun logout(sessionId: String, refreshToken: String): IdentityResult<Unit> =
-        sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken)
+    public fun logout(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
+        sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken, timeoutMillis)
 
     /**
      * Signs out every session of [sessionId]'s account on the server, this one
      * included. Authenticated as [logout] is, with a proof for the revoke-all
      * URL. Success only on 204; a retry of a completed revoke-all is 204 again
-     * and revokes nothing more. No integrity token is sent.
+     * and revokes nothing more. No integrity token is sent. [timeoutMillis] as
+     * for [logout].
      */
-    public fun revokeAll(sessionId: String, refreshToken: String): IdentityResult<Unit> =
-        sessionCall(IdentityRoutes.REVOKE_ALL, sessionId, refreshToken)
+    public fun revokeAll(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
+        sessionCall(IdentityRoutes.REVOKE_ALL, sessionId, refreshToken, timeoutMillis)
 
     /** A sign-out request: the refresh body and a proof for [route]; success only on 204. */
-    private fun sessionCall(route: String, sessionId: String, refreshToken: String): IdentityResult<Unit> {
+    private fun sessionCall(route: String, sessionId: String, refreshToken: String, timeoutMillis: Long?): IdentityResult<Unit> {
         if (!IdentityInput.sessionId(sessionId) || !IdentityInput.refreshToken(refreshToken)) return IdentityResult.Failure(IdentityError.InvalidInput)
-        val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        return call(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), proof) { status, _ ->
+        return proofCall(route, json.encodeToString(RefreshBody.serializer(), RefreshBody(sessionId, refreshToken)), timeoutMillis) { status, _ ->
             if (status == 204) Unit else null
         }
     }
@@ -211,7 +242,47 @@ public class IdentityClient(
         return now < last || now - last >= refreshIntegrityIntervalSeconds
     }
 
-    private fun <T> call(route: String, body: String, proof: String?, success: (Int, String) -> T?): IdentityResult<T> {
+    /**
+     * A POST carrying this device's proof for [route], tried once more with a
+     * fresh proof if identity refused the first one and its clock disagreed
+     * with [proofClock] (see the class notes). A proof that cannot be signed
+     * sends nothing.
+     */
+    private fun <T> proofCall(
+        route: String,
+        body: String,
+        timeoutMillis: Long? = null,
+        success: (Int, String) -> T?,
+    ): IdentityResult<T> {
+        val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
+        val begun = System.nanoTime()
+        val (first, serverSeconds) = exchange(route, body, proof, timeoutMillis, success)
+        val clock = proofClock
+        if (clock == null || serverSeconds == null || first != IdentityResult.Failure(IdentityError.InvalidDeviceProof)) return first
+        if (!clock.correct(serverSeconds)) return first
+        // A bounded call retries only within what is left of its timeout.
+        val left = timeoutMillis?.let { it - (System.nanoTime() - begun) / NANOS_PER_MILLI }
+        if (left != null && left <= 0) return first
+        val retry = proofFor(route) ?: return first
+        return exchange(route, body, retry, left, success).first
+    }
+
+    private fun <T> call(
+        route: String,
+        body: String,
+        proof: String?,
+        timeoutMillis: Long? = null,
+        success: (Int, String) -> T?,
+    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis, success).first
+
+    /** One POST: its result, and the server's time from its `Date` header (epoch seconds), if any. */
+    private fun <T> exchange(
+        route: String,
+        body: String,
+        proof: String?,
+        timeoutMillis: Long?,
+        success: (Int, String) -> T?,
+    ): Pair<IdentityResult<T>, Long?> {
         val request = Request.Builder()
             .url(origin + route)
             .post(body.toRequestBody(JSON))
@@ -227,10 +298,70 @@ public class IdentityClient(
             }
             .build()
         return try {
-            httpClient.newCall(request).execute().use { response -> handle(response, success) }
+            val httpCall = httpClient.newCall(request)
+            val response = if (timeoutMillis == null) {
+                httpCall.execute()
+            } else {
+                capCallTimeout(httpCall, timeoutMillis)
+                awaitWithin(httpCall, timeoutMillis)
+            }
+            response.use { handle(it, success) to it.headers.getDate("Date")?.time?.div(1000) }
         } catch (e: IOException) {
-            IdentityResult.Failure(IdentityError.Network)
+            // Includes a call that ran out of its timeout (InterruptedIOException).
+            IdentityResult.Failure(IdentityError.Network) to null
         }
+    }
+
+    /**
+     * Runs [httpCall] and waits at most [timeoutMillis] for its response.
+     * The call's own timeout cancels it at the same moment, but cannot cut
+     * short a blocking DNS lookup; waiting here rather than in execute()
+     * returns to the caller on time anyway, and the cancelled call sends
+     * nothing once the lookup ends. Reading the body stays bounded by the
+     * call's timeout.
+     */
+    private fun awaitWithin(httpCall: Call, timeoutMillis: Long): Response {
+        val answer = CompletableFuture<Response>()
+        httpCall.enqueue(
+            object : Callback {
+                override fun onFailure(call: Call, e: IOException) {
+                    answer.completeExceptionally(e)
+                }
+
+                override fun onResponse(call: Call, response: Response) {
+                    // Too late: nobody is waiting, so close it here.
+                    if (!answer.complete(response)) response.close()
+                }
+            },
+        )
+        try {
+            return answer.get(timeoutMillis.coerceAtLeast(1), TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            giveUp(httpCall, answer)
+            throw InterruptedIOException("timeout")
+        } catch (e: InterruptedException) {
+            giveUp(httpCall, answer)
+            Thread.currentThread().interrupt()
+            throw InterruptedIOException("interrupted")
+        } catch (e: ExecutionException) {
+            throw e.cause as? IOException ?: IOException(e.cause)
+        }
+    }
+
+    /** Cancels [httpCall]; a response that arrived meanwhile is closed. */
+    private fun giveUp(httpCall: Call, answer: CompletableFuture<Response>) {
+        if (!answer.cancel(false)) runCatching { answer.getNow(null)?.close() }
+        httpCall.cancel()
+    }
+
+    /**
+     * Bounds [httpCall] as a whole to [timeoutMillis] (at least 1 ms), or to
+     * the client's own call timeout if that is shorter: never longer.
+     */
+    private fun capCallTimeout(httpCall: Call, timeoutMillis: Long) {
+        val requested = TimeUnit.MILLISECONDS.toNanos(timeoutMillis.coerceAtLeast(1))
+        val current = httpCall.timeout().timeoutNanos()
+        httpCall.timeout().timeout(if (current == 0L) requested else minOf(current, requested), TimeUnit.NANOSECONDS)
     }
 
     private fun <T> handle(response: Response, success: (Int, String) -> T?): IdentityResult<T> {
@@ -271,6 +402,7 @@ public class IdentityClient(
 
     public companion object {
         private const val METHOD = "POST"
+        private const val NANOS_PER_MILLI = 1_000_000L
         private const val INTEGRITY_HEADER = "Integrity-Token"
 
         /** Routes the server reads no integrity token on: none is requested for them. */
@@ -320,6 +452,10 @@ private data class EnrolBody(val requestId: String, val code: String)
 
 @Serializable
 private data class RefreshBody(val sessionId: String, val refreshToken: String)
+
+/** The refresh body (ADR-0039): [operationId] is omitted when null. */
+@Serializable
+private data class RefreshRequestBody(val sessionId: String, val refreshToken: String, val operationId: String? = null)
 
 @Serializable
 private data class GoogleSignInBody(val idToken: String, val nonceSeed: String)

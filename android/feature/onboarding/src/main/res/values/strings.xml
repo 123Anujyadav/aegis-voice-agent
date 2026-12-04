@@ -43,7 +43,8 @@
     <string name="onboarding_sim_carrier_unavailable">Carrier: not available</string>
     <string name="onboarding_sim_absent">No SIM card found in this phone.</string>
     <string name="onboarding_sim_forwarding_unknown">Whether your carrier supports call forwarding is checked when you set it up.</string>
-    <string name="onboarding_sim_verify">Verify Phone Number</string>
+    <!-- The SIM screen's button: it leads to sign-in (Continue with Google since A4) -->
+    <string name="onboarding_sim_verify">Continue</string>
 
     <!-- Phone verification (A06, A07) -->
     <string name="onboarding_phone_icon_description">Phone Verification</string>
@@ -67,6 +68,29 @@
     <string name="onboarding_phone_message_service_unavailable">The service is busy. Try again in a moment.</string>
     <string name="onboarding_phone_message_could_not_save">Your sign-in could not be saved on this device. Request a new code.</string>
     <string name="onboarding_phone_message_unexpected">Something went wrong. Try again.</string>
+
+    <!-- Sign in with Google (A02g; ADR-0035). "Google" stays as written in every language. -->
+    <string name="onboarding_google_title">Sign in to Lily AI</string>
+    <string name="onboarding_google_subtitle">Use your Google account to sign in.</string>
+    <string name="onboarding_google_continue">Continue with Google</string>
+    <!-- Spoken and shown while the button shows only progress (A4 review L8) -->
+    <string name="onboarding_google_progress">Signing in…</string>
+    <string name="onboarding_google_message_not_configured">Sign-in is not available in this build.</string>
+    <string name="onboarding_google_message_no_account">There is no Google account on this phone. Add one in your phone\'s settings, then try again.</string>
+    <string name="onboarding_google_message_google_unavailable">Google sign-in is not available on this phone right now. Check that Google Play services is up to date.</string>
+    <!-- R-A (owner, 2026-11-20): the one message for every refusal (owner decision 5) -->
+    <string name="onboarding_google_message_refused">This Google account cannot sign in to Lily AI. If you were invited to test Lily AI, try again later or contact the person who invited you.</string>
+    <!-- Sign-in messages, shown on the sign-in step -->
+    <string name="onboarding_google_message_offline">No connection. Check your network and try again.</string>
+    <string name="onboarding_google_message_service_unavailable">Sign-in is not available right now. Try again in a moment.</string>
+    <string name="onboarding_google_message_could_not_save">Your sign-in could not be saved on this device. Try again.</string>
+    <string name="onboarding_google_message_unexpected">Something went wrong. Try again.</string>
+    <!-- A session already on this phone (owner, 2026-11-20: never replaced; its state said; an explicit sign-out offered) -->
+    <string name="onboarding_google_already_signed_in">This phone is already signed in to Lily AI.</string>
+    <string name="onboarding_google_already_signed_in_detail">Continue with that account, or sign out first to use a different Google account.</string>
+    <string name="onboarding_google_already_continue">Continue</string>
+    <string name="onboarding_google_already_sign_out">Sign out</string>
+    <string name="onboarding_google_signing_out">Signing out…</string>
 
     <!-- Screening role rationale (A09b): the spec's words; ScreeningRoleCopyTest holds them to it -->
     <string name="onboarding_role_title">Screen calls on your phone</string>

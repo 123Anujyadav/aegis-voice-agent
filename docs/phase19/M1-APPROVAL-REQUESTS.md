@@ -1,6 +1,7 @@
 # Release milestone M1: external approval requests
 
 - **As of:** 2026-11-09, `main` `4078c07`.
+- **Dated note, 2026-11-20 (the text below is unchanged):** since ADR-0035 (accepted for M1, 2026-11-13), M1's sign-in is **Google Sign-In**, not SMS; where this document presents SMS (R1) as M1's sign-in path, read the Google setup instead ([`ANDROID-IDENTITY-DECISIONS-2026-11-14.md`](ANDROID-IDENTITY-DECISIONS-2026-11-14.md) Q7; [`GOOGLE-SIGNIN-DEVICE-TEST-CHECKLIST.md`](GOOGLE-SIGNIN-DEVICE-TEST-CHECKLIST.md) §1).
 - **What this is:** the three external approvals that stand between `main` and M1's exit evidence (OD-10: a release run, the `.aab` on Play's internal track, and at least one tester signing in on a physical phone against staging). Each is set out in the same six points:
   1. why now;
   2. the provider and the alternatives;

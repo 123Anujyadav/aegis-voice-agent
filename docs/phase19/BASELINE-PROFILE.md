@@ -34,7 +34,7 @@
 **The recorded journey:**
 1. a cold start through the splash to Welcome;
 2. Welcome's Language control to the app-language screen (A58l), and back;
-3. Get Protected to SIM detection, then Verify Phone Number to the sign-in entry;
+3. Get Protected to SIM detection, then Continue to the sign-in entry (Sign in with Google since Android A4; it was Verify Phone Number to the phone-number screen before);
 4. back to Welcome.
 
 **Limit of a build without identity endpoints:** that is as far as the app goes. Screens after sign-in benefit from the shared code in the profile (Compose, navigation, the design system), but **their own code is not in it.** Regenerate once a signed-in journey can be recorded (after E2 and X5).

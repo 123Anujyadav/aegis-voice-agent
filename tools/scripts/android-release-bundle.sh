@@ -18,10 +18,12 @@
 #
 # The public endpoint configuration (NOT secrets; the release workflow reads
 # them from the play-release Environment's variables). A release must carry
-# all four, or the build fails naming each one (build-logic ReleaseEndpoints):
-# without them the app stops at sign-in and connects unpinned.
+# all five, or the build fails naming each one (build-logic ReleaseEndpoints):
+# without them the app has no sign-in, or connects unpinned.
 #   CS_IDENTITY_BASE_URL, CS_EDGE_API_BASE_URL   https origins
 #   CS_IDENTITY_CERT_PINS, CS_EDGE_API_CERT_PINS  two or more sha256/ pins each
+#   CS_GOOGLE_SERVER_CLIENT_ID                    Google sign-in's server (web)
+#                                                 OAuth client id (ADR-0035)
 #   CS_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER        optional (unset: no integrity
 #                                                 tokens; sessions are unverified)
 #
@@ -76,6 +78,7 @@ endpoint_args=(
   "-Pcallscreen.edgeApiBaseUrl=${CS_EDGE_API_BASE_URL:-}"
   "-Pcallscreen.identityCertPins=${CS_IDENTITY_CERT_PINS:-}"
   "-Pcallscreen.edgeApiCertPins=${CS_EDGE_API_CERT_PINS:-}"
+  "-Pcallscreen.googleServerClientId=${CS_GOOGLE_SERVER_CLIENT_ID:-}"
   "-Pcallscreen.playIntegrityCloudProjectNumber=${CS_PLAY_INTEGRITY_CLOUD_PROJECT_NUMBER:-}"
 )
 echo "== building the release bundle (versionCode $CS_VERSION_CODE, versionName $CS_VERSION_NAME)"

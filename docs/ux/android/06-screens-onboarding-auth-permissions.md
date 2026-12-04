@@ -94,6 +94,47 @@ not after.
 
 ---
 
+## A02g · Sign in with Google (as built, Android A4)
+
+**Status (2026-11-20):** while ADR-0035 is in force, sign-in is Google
+Sign-In, and the phone-number and OTP steps (`A02`, `A03`) are **not offered**:
+their screens stay in the code, but no route leads to them (owner decision Q1,
+2026-11-14). Onboarding is `A01` Welcome, `A05` SIM, then this step, then the
+screening-role rationale or the assistant setup, as after `A03` before.
+
+- **Content** — Title "Sign in to Lily AI", the line "Use your Google account
+  to sign in." and one action, **Continue with Google**, which opens Android
+  Credential Manager's Google sheet. Only the ID token is taken from Google's
+  answer; no name, email or photo is shown or kept (ADR-0035).
+- **The button (2026-11-21)** — Google's official Sign in with Google button,
+  light theme, with the standard "G" logo, drawn to Google's branding
+  guidelines (owner decision of 2026-11-20; sources and choices in
+  [`GOOGLE-SIGN-IN-BRANDING.md`](GOOGLE-SIGN-IN-BRANDING.md)).
+- **States** — Signing in (the button is disabled and "Signing in…" is
+  shown and spoken; a second tap does nothing). Closing the Google sheet returns to the button with no message.
+  Each failure shows one line and the button again: no Google account on the
+  phone; Google sign-in unavailable on this phone (Play services); the
+  account is refused, with R-A (owner, 2026-11-20): "This Google account
+  cannot sign in to Lily AI. If you were invited to test Lily AI, try again
+  later or contact the person who invited you." (one answer for every server
+  refusal, owner decision 5); no connection; sign-in unavailable right now;
+  the sign-in could not be saved; something went wrong. A build without
+  Google sign-in says "Sign-in is not available in this build." and the
+  button is disabled.
+- **A session already on this phone (2026-11-21)** — owner decision of
+  2026-11-20: "never replace the existing session; clearly communicate its
+  state and offer an explicit sign-out action". The tap is answered before
+  Google is asked: the screen says "This phone is already signed in to Lily
+  AI." and "Continue with that account, or sign out first to use a
+  different Google account.", with **Continue** (onboarding goes on with the
+  existing session) and **Sign out** (Settings' sign-out). The signed-out
+  notice A73 is then shown, as for any sign-out (with the O-A line if the
+  server did not confirm), and its **Sign in** starts onboarding again.
+  These words are Claude Code's proposal, **not yet reviewed by the owner**.
+- **Retries** — Every attempt asks Google again, with a new nonce: an ID token
+  is never sent twice (A1, L1).
+- **Not built** — Any account chooser or "signed in as" line.
+
 ## A02 · Phone number
 
 **Purpose** — Collect the identity primitive (ADR-0010).
@@ -654,8 +695,13 @@ cleared, re-authentication the only exit
   session can no longer be opened, or rotated tokens could not be saved. A
   confirmed account deletion does not show it: the deletion screen reports its
   own outcome.
-- **Reason line** — Only when the app knows it: "You signed out." or "We
-  couldn't verify this device." A session identity ended shows no reason,
+- **Reason line** — Only when the app knows it: "You signed out.", "You signed
+  out of all devices." (A4: only once the server confirmed signing out every
+  device; OD-14 option B) or "We couldn't verify this device." A sign-out the
+  server did not confirm (offline, or no answer) adds, under "You signed
+  out.", the owner's O-A line (2026-11-20): "We couldn't reach Lily AI, so
+  your sign-in on our servers ends by itself within 24 hours." A session
+  identity ended shows no reason,
   because the app cannot tell expiry, revocation and a sign-in elsewhere apart;
   "signed in elsewhere" waits until it can.
 - **Still-working line** — "Screening is still active on your account" needs the

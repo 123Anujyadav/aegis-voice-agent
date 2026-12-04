@@ -15,4 +15,32 @@
 # PNGs were 1254 px and ~430 KB each); the rest is Compose's bitmap painting
 # (Image, painterResource), which the app did not use before. The logo is a
 # raster illustration, so a vector drawable is not an option.
-1464419
+# 2026-11-20: A2 sign-in and sign-out orchestration: +81,920 bytes over main's
+# staging APK measured on the same machine (1,464,735 -> 1,546,655). This is
+# not new app code: it is OkHttp's request machinery (RealCall, the connection
+# and HTTP/2 classes, the Android platform classes). This gate's build has no
+# identity origin, so on main R8 proves every network call dead and strips
+# that machinery; with A2 it can no longer prove it and keeps it. Runtime
+# behaviour is unchanged (no origin still means no client is built). With
+# placeholder origins set, as a release has them, main and A2 measure the same
+# 1,661,343 bytes (A2's own code adds 409 bytes of entries). So this gate
+# understates a configured release by about 197 KB.
+# 2026-11-20: A3 Google sign-in through Credential Manager (ADR-0036, which
+# expects this increase): +514,192 bytes (1,546,655 -> 2,060,847; +33%).
+# Compressed entries +466,527: code +220 KB (androidx.credentials, its
+# Play-services provider with Google's auth, FIDO, Blockstore and
+# identity-credentials clients, and googleid), resources +244 KB; the other
+# ~48 KB is the zip's per-file headers and alignment for ~330 new files. Most resources are AppCompat's, which arrives
+# through androidx.credentials -> androidx.biometric 1.1.0 -> appcompat 1.2.0
+# (the app itself is Compose-only). Excluding biometric would drop them, but
+# credentials declares it at compile scope; not done without device testing.
+# Release-like (placeholder origins and client id set): 1,661,343 ->
+# 2,159,151 bytes (+497,808).
+# 2026-11-20: A4 sign-in and sign-out screens: -34,432 bytes (2,060,847 ->
+# 2,026,415). A4 adds its own classes (the Google sign-in step, Settings'
+# sign-out, the session-loss watcher), but R8 can again prove this gate
+# build's network calls dead (no origin is set) and strips the OkHttp request
+# machinery A2 had made it keep (about 100 classes). Lowered to the new
+# measurement so the 2% budget is not silently spent; the configured release
+# still carries that machinery.
+2026415

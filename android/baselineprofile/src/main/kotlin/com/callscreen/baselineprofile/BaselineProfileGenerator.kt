@@ -36,8 +36,8 @@ class BaselineProfileGenerator {
 
         device.text("Get Protected").click()
         device.text("Your SIM")
-        device.text("Verify Phone Number").click()
-        device.text("Enter Phone Number")
+        device.text("Continue").click()
+        device.text("Sign in to Lily AI")
         device.pressBack()
         device.text("Your SIM")
         device.pressBack()

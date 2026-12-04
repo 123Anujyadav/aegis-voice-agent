@@ -21,7 +21,8 @@
 | **carrier** | The mobile operator (network provider) | Translate the meaning "mobile operator", the way people in India say it, not "a carrier of goods" |
 | **SIM**, SIM card | The phone's SIM | Usually kept as the familiar loanword in the language's script |
 | **verification code**, 6-digit code, code | The one-time code sent by SMS to sign in | **Use `OTP`** in all five translations (Q4, owner, 2026-11-04). Never for the country, area or forwarding code. Keep "6" in Western digits |
-| **sign in**, sign out, signed out | Proving the phone number with a code, then staying signed in on this phone | Use the words phone apps use for signing in |
+| **sign in**, sign out, signed out, sign out of all devices | Proving who you are with a **Google account** (since A4, ADR-0035; the phone-number and code sign-in is kept but not offered), then staying signed in on this phone. "Sign out of all devices" ends the account's sign-in on every phone, this one included | Use the words phone apps use for signing in and out |
+| **Google**, Google account, Google Play services, "Continue with Google" | Google's own names: the account the person signs in with, and the part of Android that runs Google sign-in | **Keep `Google` in Latin letters**, as Google writes it. "Continue with Google" is Google's sign-in button wording: use the form Google's own sign-in button shows in that language |
 | **account**, delete account, permanently | The person's account on Aegis's servers. Deleting it cannot be undone | **Privacy text: the meaning must be exact** (`review` column) |
 | **contacts access** | **Android's Contacts permission.** The app uses it only so Android can check calls from saved contacts. **It never reads or uploads contacts** | Use Android's own name for the Contacts permission. **Never translate as "reading" or "importing" contacts** |
 | **spam** | Unwanted calls: marketing, robocalls | The word people in India use for unwanted calls, consistently |

@@ -18,6 +18,7 @@ import com.callscreen.core.telephony.screening.PreferencesFlag
 import com.callscreen.core.telephony.screening.ScreeningRole
 import com.callscreen.core.telephony.screening.ScreeningRoleWatch
 import com.callscreen.core.ui.language.AppLanguageSetting
+import com.callscreen.feature.settings.SignOutService
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
 
@@ -46,6 +47,10 @@ public class MainActivity : ComponentActivity() {
         }
     }
 
+    /** Settings' sign-out (IdentityModule): an app-wide singleton, so it never holds this Activity. */
+    @Inject
+    public lateinit var signOut: SignOutService
+
     /** Android 8–12: the app language chosen in A58l (Android 13 and later apply it themselves). */
     override fun attachBaseContext(newBase: Context) {
         super.attachBaseContext(AppLanguageSetting.wrap(newBase))
@@ -59,7 +64,7 @@ public class MainActivity : ComponentActivity() {
         val startDestination = startDestinationFor(intent.getStringExtra(START_DESTINATION_EXTRA), BuildConfig.DEBUG)
         setContent {
             CallScreenTheme {
-                AegisNavGraph(startDestination = startDestination, session = session)
+                AegisNavGraph(startDestination = startDestination, session = session, signOut = signOut)
             }
         }
     }
@@ -81,7 +86,7 @@ public class MainActivity : ComponentActivity() {
         val startDestination = startDestinationFor(intent.getStringExtra(START_DESTINATION_EXTRA), BuildConfig.DEBUG)
         setContent {
             CallScreenTheme {
-                AegisNavGraph(startDestination = startDestination, session = session)
+                AegisNavGraph(startDestination = startDestination, session = session, signOut = signOut)
             }
         }
     }

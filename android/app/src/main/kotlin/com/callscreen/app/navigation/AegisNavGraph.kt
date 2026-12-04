@@ -1,5 +1,6 @@
 package com.callscreen.app.navigation
 
+import android.content.Context
 import androidx.activity.compose.LocalOnBackPressedDispatcherOwner
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
@@ -47,6 +48,7 @@ import com.callscreen.feature.calls.IncomingCallScreen
 import com.callscreen.feature.family.FamilyShieldScreen
 import com.callscreen.feature.onboarding.AiScreeningSetupScreen
 import com.callscreen.feature.onboarding.CallForwardingSetupScreen
+import com.callscreen.feature.onboarding.GoogleSignInRoute
 import com.callscreen.feature.onboarding.PhoneVerificationRoute
 import com.callscreen.feature.onboarding.ScreeningRoleRoute
 import com.callscreen.feature.onboarding.SetupCompleteScreen
@@ -63,6 +65,7 @@ import com.callscreen.feature.screening.LiveAiScreeningScreen
 import com.callscreen.feature.settings.AccountDeletionRoute
 import com.callscreen.feature.settings.AppLanguageRoute
 import com.callscreen.feature.settings.ConsentVaultScreen
+import com.callscreen.feature.settings.SignOutService
 import com.callscreen.feature.settings.TaskCenterRoute
 import com.callscreen.feature.summary.ConversationMemoryScreen
 import com.callscreen.feature.summary.PostCallSummaryScreen
@@ -74,7 +77,12 @@ public object AegisDestinations {
     public const val SPLASH: String = "splash"
     public const val WELCOME: String = "welcome"
     public const val SIM_DETECTION: String = "sim_detection"
+    /**
+     * SMS sign-in. Kept, but not offered: no route leads here while ADR-0035
+     * is in force (owner decision Q1); sign-in is [GOOGLE_SIGN_IN].
+     */
     public const val PHONE_VERIFICATION: String = "phone_verification"
+    public const val GOOGLE_SIGN_IN: String = "google_sign_in"
     public const val SCREENING_ROLE: String = "screening_role"
     public const val AI_SETUP: String = "ai_setup"
     public const val CALL_FORWARDING: String = "call_forwarding"
@@ -147,6 +155,8 @@ public fun AegisNavGraph(
     includeDesignPreviews: Boolean = BuildConfig.DEBUG,
     /** The stored session, for the cold-start route and the signed-out notice. None: no session handling. */
     session: SessionSignals = SessionSignals.None,
+    /** Settings' sign-out (A51). None: nothing to sign out of, so Settings offers no sign-out. */
+    signOut: SignOutService = SignOutService.None,
 ) {
     // A session that goes away while the app is in use shows A73, once. The
     // first value collected is the current one, so starting (or recreating
@@ -215,24 +225,23 @@ public fun AegisNavGraph(
                 )
             }
             composable(AegisDestinations.SIM_DETECTION) {
-                SimDetectionRoute(onContinueClick = { navController.navigate(AegisDestinations.PHONE_VERIFICATION) })
+                SimDetectionRoute(onContinueClick = { navController.navigate(AegisDestinations.GOOGLE_SIGN_IN) })
+            }
+            composable(AegisDestinations.GOOGLE_SIGN_IN) {
+                val context = LocalContext.current
+                GoogleSignInRoute(
+                    onSignedIn = {
+                        // Signed in: Back must not return to a sign-in that has nothing
+                        // left to do (A4 review L3), so the step leaves the stack.
+                        navController.navigate(afterSignIn(context)) {
+                            popUpTo(AegisDestinations.GOOGLE_SIGN_IN) { inclusive = true }
+                        }
+                    },
+                )
             }
             composable(AegisDestinations.PHONE_VERIFICATION) {
                 val context = LocalContext.current
-                PhoneVerificationRoute(
-                    onVerified = {
-                        // A09b only when the role can be asked for and is not held (A09 edge cases),
-                        // and not after a second decline ("permanently denied": ScreeningRoleDeclines).
-                        val next = if (ScreeningRole.status(context) == ScreeningRoleStatus.NOT_HELD &&
-                            ScreeningRoleDeclines.on(context).shouldOffer()
-                        ) {
-                            AegisDestinations.SCREENING_ROLE
-                        } else {
-                            AegisDestinations.AI_SETUP
-                        }
-                        navController.navigate(next)
-                    },
-                )
+                PhoneVerificationRoute(onVerified = { navController.navigate(afterSignIn(context)) })
             }
             composable(AegisDestinations.SCREENING_ROLE) {
                 ScreeningRoleRoute(onDone = { navController.navigate(AegisDestinations.AI_SETUP) })
@@ -286,6 +295,7 @@ public fun AegisNavGraph(
                     onLanguageClick = { navController.navigate(AegisDestinations.APP_LANGUAGE) },
                     onDeleteAccountClick = { navController.navigate(AegisDestinations.ACCOUNT_DELETION) },
                     onTabSelected = { tab -> navController.selectTab(tab) },
+                    signOutService = signOut,
                 )
             }
             composable(AegisDestinations.APP_LANGUAGE) {
@@ -454,6 +464,18 @@ internal fun NavHostController.selectTab(tab: AegisTab) {
         restoreState = true
     }
 }
+
+/**
+ * Where onboarding goes once signed in: A09b only when the role can be asked
+ * for and is not held (A09 edge cases), and not after a second decline
+ * ("permanently denied": ScreeningRoleDeclines); otherwise the assistant setup.
+ */
+private fun afterSignIn(context: Context): String =
+    if (ScreeningRole.status(context) == ScreeningRoleStatus.NOT_HELD && ScreeningRoleDeclines.on(context).shouldOffer()) {
+        AegisDestinations.SCREENING_ROLE
+    } else {
+        AegisDestinations.AI_SETUP
+    }
 
 /**
  * Clears the back stack and every tab's saved stack, then shows [route]: after
