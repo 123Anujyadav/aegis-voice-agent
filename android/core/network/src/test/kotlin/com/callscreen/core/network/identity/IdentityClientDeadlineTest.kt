@@ -167,6 +167,16 @@ class IdentityClientDeadlineTest {
     }
 
     @Test
+    @DisplayName("a huge timeout saturates instead of overflowing into the past: the call is sent, under the client's own cap")
+    fun hugeTimeoutSaturates() {
+        clock.set(1_000L)
+        server.enqueue(MockResponse().setResponseCode(204))
+        assertEquals(IdentityResult.Success(Unit), client().logout(sessionId, refreshToken, timeoutMillis = Long.MAX_VALUE))
+        assertEquals(1, server.requestCount)
+        assertEquals(listOf(30_000L), timeouts.toList(), "the client's own 30 s call timeout still applies")
+    }
+
+    @Test
     @DisplayName("a proof that finishes after its time is never sent")
     fun lateProofIsNeverSent() {
         val done = CountDownLatch(1)

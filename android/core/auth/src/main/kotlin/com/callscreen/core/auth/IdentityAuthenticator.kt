@@ -131,13 +131,20 @@ public sealed interface RevokeAllOutcome {
  * Only a failure that may pass is retried: no answer (a timed-out attempt
  * included), ERR_TEMPORARILY_UNAVAILABLE, or an unexpected server error (5xx).
  *
- * The budget is end to end (OD-12 Android finding 5): it runs from the start
- * of the sign-out, so reading the stored session, settling a pending refresh
- * (at most half of it; its proof, any Play Integrity token and the legacy
- * fallback included) and every attempt (its proof included) all come out of
- * it. Nothing is sent once it is spent. Only the local steps that follow it
- * run after it: clearing this phone's session, which must always happen
- * (owner decision Q2), and the sign-out hook.
+ * The budget covers all of the sign-out's own work (OD-12 Android finding
+ * 5): it runs from when the sign-out holds the identity lock, so reading the
+ * stored session, settling a pending refresh (at most half of it; its proof,
+ * any Play Integrity token and the legacy fallback included) and every
+ * attempt (its proof included) all come out of it, and nothing is sent once
+ * it is spent. Not in it:
+ * - waiting for the lock, which a token refresh already in progress holds
+ *   (a refresh without a deadline: up to its own call timeout, plus any
+ *   integrity token); whether the budget should start before the lock is an
+ *   owner decision, as it would change the outcome;
+ * - the store's own reads and writes are counted but not cut off: a Keystore
+ *   that never answers them holds the sign-out;
+ * - the local steps after it: clearing this phone's session, which must
+ *   always happen (owner decision Q2), and the sign-out hook.
  */
 public class SignOutRetry(
     public val delaysMillis: List<Long> = listOf(1_000L, 2_000L),
@@ -403,7 +410,7 @@ public class IdentityAuthenticator(
     public suspend fun signOut(): SignOutOutcome {
         val outcome = lock.withLock {
             val signedOut = withContext(io) {
-                // The budget runs from here: reading the store counts (finding 5).
+                // The budget runs from here, under the lock: reading the store counts (finding 5).
                 val start = elapsedMillis()
                 val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext SignOutOutcome.NotSignedIn

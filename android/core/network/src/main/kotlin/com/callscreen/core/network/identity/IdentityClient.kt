@@ -318,7 +318,7 @@ public class IdentityClient(
         success: (Int, String) -> T?,
     ): IdentityResult<T> {
         // A bounded call has one deadline for everything it does (finding 5).
-        val deadline = timeoutMillis?.let { elapsedMillis() + it }
+        val deadline = timeoutMillis?.let { deadlineAfter(it) }
         val proof = when (val signed = sign(route, deadline)) {
             is Signed.Proof -> signed.value
             Signed.Unavailable -> return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
@@ -339,7 +339,13 @@ public class IdentityClient(
         proof: String?,
         timeoutMillis: Long? = null,
         success: (Int, String) -> T?,
-    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis?.let { elapsedMillis() + it }, success).first
+    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis?.let { deadlineAfter(it) }, success).first
+
+    /** [timeoutMillis] from now on [elapsedMillis]; a huge timeout saturates rather than overflowing into the past. */
+    private fun deadlineAfter(timeoutMillis: Long): Long {
+        val now = elapsedMillis()
+        return if (timeoutMillis > Long.MAX_VALUE - now) Long.MAX_VALUE else now + timeoutMillis
+    }
 
     /**
      * One POST: its result, and the server's time from its `Date` header

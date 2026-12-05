@@ -255,11 +255,12 @@ class SignOutBudgetTest {
     @DisplayName("3. the legacy fallback (no ADR-0039 on the server) gets only what is left of settle's share, not a new one")
     fun legacyFallbackSharesTheSettleBudget() = runBlocking {
         stored(pending = true)
-        // An old server refuses the operation id as invalid input, after 9.9 s
-        // of the 10 s share. The fallback, without the id, may have only the
-        // 0.1 s left; the old server refuses that too (nothing rotated).
+        // An old server refuses the operation id as invalid input, after 9 s of
+        // the 10 s share. The fallback, without the id, may have only the 1 s
+        // left (real time for its exchange, so a slow runner still sends it);
+        // the old server refuses that too (nothing rotated).
         var refreshes = 0
-        httpCost = { route -> if (route == IdentityRoutes.REFRESH && ++refreshes == 1) 9_900L else 0L }
+        httpCost = { route -> if (route == IdentityRoutes.REFRESH && ++refreshes == 1) 9_000L else 0L }
         server.dispatcher = object : Dispatcher() {
             override fun dispatch(request: RecordedRequest): MockResponse =
                 if (request.path == IdentityRoutes.REFRESH) problem(400, "ERR_INVALID_INPUT") else noContent()
@@ -268,7 +269,7 @@ class SignOutBudgetTest {
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), auth.signOut())
         val refreshCalls = synchronized(sent) { sent.filter { it.route == IdentityRoutes.REFRESH } }
         assertEquals(2, refreshCalls.size, "$refreshCalls")
-        assertEquals(SETTLE - 9_900L, refreshCalls[1].timeout, "the fallback must get only what is left of settle's share")
+        assertEquals(SETTLE - 9_000L, refreshCalls[1].timeout, "the fallback must get only what is left of settle's share")
         assertNoCallCanPassTheDeadline()
         assertSettleKeptToItsShare()
         assertEquals(StoredSessionResult.Absent, store.read())
@@ -430,7 +431,7 @@ class SignOutBudgetTest {
         }
 
         @Test
-        @DisplayName("7b. cancelling the caller mid-attempt: the attempt still ends within the budget and the local session is cleared")
+        @DisplayName("7b. cancelling the caller during its only attempt: the attempt still ends within the budget and the local session is cleared")
         fun cancelledMidAttempt() {
             runBlocking { stored() }
             val reached = CompletableDeferred<Unit>()
