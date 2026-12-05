@@ -2,8 +2,11 @@ package com.callscreen.core.network.identity
 
 import java.io.IOException
 import java.io.InterruptedIOException
+import java.util.concurrent.Callable
 import java.util.concurrent.CompletableFuture
 import java.util.concurrent.ExecutionException
+import java.util.concurrent.ExecutorService
+import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.TimeoutException
 import kotlinx.serialization.Serializable
@@ -48,6 +51,14 @@ import okio.BufferedSink
  *   call bounded by a timeout (sign-out) retries only within what is left of
  *   that timeout, so the bound holds. [proofClock] must be the clock [proofs]
  *   dates proofs by.
+ * - **A call given a timeout is bounded end to end** (OD-12 Android finding
+ *   5): the timeout covers signing its proof, the Play Integrity token when
+ *   one is due, the exchange, and the clock-correction retry, all on
+ *   [elapsedMillis]. Signing and the integrity token can block (Keystore,
+ *   Play services), so they run on a worker and are abandoned, and
+ *   interrupted, when the time is up: nothing is then sent, and the call is
+ *   [IdentityError.Network], as a call that ran out of time on the network
+ *   is. A call without a timeout is unchanged.
  * - **The proof's htu** is [baseUrl] plus the route. In production that is
  *   identity's configured canonical URL (`CS_IDENTITY_ENROLLMENT_CANONICAL_URL`,
  *   `CS_IDENTITY_REFRESH_CANONICAL_URL`), which the app must be configured to
@@ -62,6 +73,8 @@ public class IdentityClient(
     private val refreshIntegrityIntervalSeconds: Long = REFRESH_INTEGRITY_INTERVAL_SECONDS,
     private val nowSeconds: () -> Long = { System.currentTimeMillis() / 1000 },
     private val proofClock: ProofClock? = null,
+    /** A monotonic clock in milliseconds, for the time a bounded call has left. */
+    private val elapsedMillis: () -> Long = { System.nanoTime() / NANOS_PER_MILLI },
 ) {
     /**
      * When this client last asked for an integrity token (epoch seconds), or
@@ -178,11 +191,12 @@ public class IdentityClient(
      * which a retry of a session already signed out also gets (with a fresh
      * proof: never repeat one). No integrity token is sent.
      *
-     * [timeoutMillis], when given, bounds this whole call (the DNS lookup,
-     * connecting, sending and reading); it can only shorten the client's own
-     * call timeout, never extend it. A call that runs out of it is
-     * [IdentityError.Network], and is cancelled: if it was still looking up
-     * the host, it sends nothing afterwards.
+     * [timeoutMillis], when given, bounds this whole call: signing its proof,
+     * the DNS lookup, connecting, sending and reading (see the class notes);
+     * it can only shorten the client's own call timeout, never extend it. A
+     * call that runs out of it is [IdentityError.Network], and is cancelled:
+     * if it had not been sent yet (still signing, or still looking up the
+     * host), nothing is sent afterwards.
      */
     public fun logout(sessionId: String, refreshToken: String, timeoutMillis: Long? = null): IdentityResult<Unit> =
         sessionCall(IdentityRoutes.LOGOUT, sessionId, refreshToken, timeoutMillis)
@@ -205,15 +219,61 @@ public class IdentityClient(
         }
     }
 
+    /** Signing a proof: the proof, a device key that could not sign, or no time left to sign. */
+    private sealed interface Signed {
+        data class Proof(val value: String) : Signed
+        data object Unavailable : Signed
+        data object OutOfTime : Signed
+    }
+
     /**
-     * This device's proof for [route], or null if the device key could not
-     * sign one (a Keystore or provider failure). The request is then not
-     * sent, instead of the failure escaping to the caller.
+     * This device's proof for [route], signed before [deadline] if there is
+     * one. A device key that cannot sign (a Keystore or provider failure) is
+     * [Signed.Unavailable]: the request is then not sent, instead of the
+     * failure escaping to the caller.
      */
-    private fun proofFor(route: String): String? = try {
-        proofs.proof(METHOD, origin + route)
+    private fun sign(route: String, deadline: Long?): Signed = try {
+        when (val step = withinDeadline(deadline) { proofs.proof(METHOD, origin + route) }) {
+            is Step.Done -> Signed.Proof(step.value)
+            Step.OutOfTime -> Signed.OutOfTime
+        }
     } catch (e: Exception) {
-        null
+        Signed.Unavailable
+    }
+
+    /** A step of a bounded call: done, or cut off at the call's deadline. */
+    private sealed interface Step<out T> {
+        data class Done<T>(val value: T) : Step<T>
+        data object OutOfTime : Step<Nothing>
+    }
+
+    /**
+     * [block], within what is left before [deadline] (on [elapsedMillis]).
+     * It runs on [BOUNDED_STEPS] and is abandoned, and interrupted, when that
+     * time is up, so a proof stuck in Keystore or an integrity request stuck
+     * in Play services cannot hold a bounded call past its deadline; a result
+     * that arrives later is never used. Time the clock says [block] took
+     * counts too. With no deadline, [block] runs here as before. An exception
+     * from [block] is rethrown.
+     */
+    private fun <T> withinDeadline(deadline: Long?, block: () -> T): Step<T> {
+        if (deadline == null) return Step.Done(block())
+        val left = deadline - elapsedMillis()
+        if (left <= 0) return Step.OutOfTime
+        val task = BOUNDED_STEPS.submit(Callable { block() })
+        val value = try {
+            task.get(left, TimeUnit.MILLISECONDS)
+        } catch (e: TimeoutException) {
+            task.cancel(true)
+            return Step.OutOfTime
+        } catch (e: InterruptedException) {
+            task.cancel(true)
+            Thread.currentThread().interrupt()
+            return Step.OutOfTime
+        } catch (e: ExecutionException) {
+            throw e.cause ?: e
+        }
+        return if (elapsedMillis() >= deadline) Step.OutOfTime else Step.Done(value)
     }
 
     private fun tokens(access: String, type: String, expiresIn: Long, refresh: String): IssuedTokens? =
@@ -257,17 +317,20 @@ public class IdentityClient(
         timeoutMillis: Long? = null,
         success: (Int, String) -> T?,
     ): IdentityResult<T> {
-        val proof = proofFor(route) ?: return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
-        val begun = System.nanoTime()
-        val (first, serverSeconds) = exchange(route, body, proof, timeoutMillis, success)
+        // A bounded call has one deadline for everything it does (finding 5).
+        val deadline = timeoutMillis?.let { deadlineAfter(it) }
+        val proof = when (val signed = sign(route, deadline)) {
+            is Signed.Proof -> signed.value
+            Signed.Unavailable -> return IdentityResult.Failure(IdentityError.DeviceProofUnavailable)
+            Signed.OutOfTime -> return IdentityResult.Failure(IdentityError.Network)
+        }
+        val (first, serverSeconds) = exchange(route, body, proof, deadline, success)
         val clock = proofClock
         if (clock == null || serverSeconds == null || first != IdentityResult.Failure(IdentityError.InvalidDeviceProof)) return first
         if (!clock.correct(serverSeconds)) return first
-        // A bounded call retries only within what is left of its timeout.
-        val left = timeoutMillis?.let { it - (System.nanoTime() - begun) / NANOS_PER_MILLI }
-        if (left != null && left <= 0) return first
-        val retry = proofFor(route) ?: return first
-        return exchange(route, body, retry, left, success).first
+        // A bounded call retries only within what is left before its deadline.
+        val retry = (sign(route, deadline) as? Signed.Proof)?.value ?: return first
+        return exchange(route, body, retry, deadline, success).first
     }
 
     private fun <T> call(
@@ -276,16 +339,38 @@ public class IdentityClient(
         proof: String?,
         timeoutMillis: Long? = null,
         success: (Int, String) -> T?,
-    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis, success).first
+    ): IdentityResult<T> = exchange(route, body, proof, timeoutMillis?.let { deadlineAfter(it) }, success).first
 
-    /** One POST: its result, and the server's time from its `Date` header (epoch seconds), if any. */
+    /** [timeoutMillis] from now on [elapsedMillis]; a huge timeout saturates rather than overflowing into the past. */
+    private fun deadlineAfter(timeoutMillis: Long): Long {
+        val now = elapsedMillis()
+        return if (timeoutMillis > Long.MAX_VALUE - now) Long.MAX_VALUE else now + timeoutMillis
+    }
+
+    /**
+     * One POST: its result, and the server's time from its `Date` header
+     * (epoch seconds), if any. With a [deadline], the integrity token and the
+     * exchange get only the time left before it; with none left, nothing is
+     * sent and the result is [IdentityError.Network].
+     */
     private fun <T> exchange(
         route: String,
         body: String,
         proof: String?,
-        timeoutMillis: Long?,
+        deadline: Long?,
         success: (Int, String) -> T?,
     ): Pair<IdentityResult<T>, Long?> {
+        val integrityToken = if (proof != null && integrityDue(route)) {
+            lastIntegrityAttempt = nowSeconds()
+            when (val step = withinDeadline(deadline) { integrity.tokenFor(proof) }) {
+                is Step.Done -> step.value?.takeIf { it.isNotEmpty() }
+                Step.OutOfTime -> return IdentityResult.Failure(IdentityError.Network) to null
+            }
+        } else {
+            null
+        }
+        val timeoutMillis = deadline?.let { it - elapsedMillis() }
+        if (timeoutMillis != null && timeoutMillis <= 0) return IdentityResult.Failure(IdentityError.Network) to null
         val request = Request.Builder()
             .url(origin + route)
             .post(OneShotBody(body.toRequestBody(JSON)))
@@ -293,10 +378,7 @@ public class IdentityClient(
             .apply {
                 if (proof != null) {
                     header("DPoP", proof)
-                    if (integrityDue(route)) {
-                        lastIntegrityAttempt = nowSeconds()
-                        integrity.tokenFor(proof)?.takeIf { it.isNotEmpty() }?.let { header(INTEGRITY_HEADER, it) }
-                    }
+                    integrityToken?.let { header(INTEGRITY_HEADER, it) }
                 }
             }
             .build()
@@ -407,6 +489,15 @@ public class IdentityClient(
         private const val METHOD = "POST"
         private const val NANOS_PER_MILLI = 1_000_000L
         private const val INTEGRITY_HEADER = "Integrity-Token"
+
+        /**
+         * Where a bounded call's blocking steps run (signing a proof, an
+         * integrity token), so they can be abandoned at its deadline. Daemon
+         * threads, created as needed and reclaimed when idle.
+         */
+        private val BOUNDED_STEPS: ExecutorService = Executors.newCachedThreadPool { task ->
+            Thread(task, "identity-bounded-step").apply { isDaemon = true }
+        }
 
         /** Routes the server reads no integrity token on: none is requested for them. */
         private val NO_INTEGRITY_ROUTES = setOf(IdentityRoutes.ACCOUNT_DELETION, IdentityRoutes.LOGOUT, IdentityRoutes.REVOKE_ALL)

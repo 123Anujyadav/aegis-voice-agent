@@ -12,6 +12,7 @@ import java.net.Proxy
 import java.util.Collections
 import java.util.concurrent.TimeUnit
 import java.util.concurrent.atomic.AtomicInteger
+import java.util.concurrent.atomic.AtomicLong
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
@@ -66,8 +67,11 @@ class SignOutAuthenticatorTest {
     private fun signOutTimeouts(): List<Long> =
         synchronized(callTimeouts) { callTimeouts.filter { it.first.startsWith("/v1/session/") }.map { it.second } }
 
-    /** The retry clock and the waits, in place of real time. */
-    private var clock = 0L
+    /**
+     * The retry clock and the waits, in place of real time. Atomic: proofs are
+     * signed on the client's bounded-step worker, and the clock is read on IO threads.
+     */
+    private val clock = AtomicLong(0)
     private val waits = Collections.synchronizedList(mutableListOf<Long>())
     private val hookRuns = AtomicInteger()
 
@@ -96,7 +100,8 @@ class SignOutAuthenticatorTest {
             onProof()
             "proof-${proofCount.incrementAndGet()}"
         }
-        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
+        // The client measures a bounded call's time on the same clock (finding 5).
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http, elapsedMillis = { clock.get() })
         return IdentityAuthenticator(
             client,
             store,
@@ -104,8 +109,8 @@ class SignOutAuthenticatorTest {
             io = Dispatchers.IO,
             onSignedOut = hook,
             signOutRetry = retry,
-            sleep = { waits += it; clock += it },
-            elapsedMillis = { clock },
+            sleep = { waits += it; clock.addAndGet(it) },
+            elapsedMillis = { clock.get() },
         )
     }
 
@@ -231,7 +236,7 @@ class SignOutAuthenticatorTest {
     @DisplayName("no attempt starts after the deadline: a slow first attempt is not retried")
     fun logoutDeadline() = runBlocking {
         val auth = signedIn()
-        onProof = { clock += 19_500 } // the first attempt "takes" 19.5 s: 19.5 + 1 s of backoff passes 20 s
+        onProof = { clock.addAndGet(19_500) } // the first attempt "takes" 19.5 s: 19.5 + 1 s of backoff passes 20 s
         server.enqueue(dropped())
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), auth.signOut())
         assertEquals(1, taken(1).size)
@@ -248,13 +253,14 @@ class SignOutAuthenticatorTest {
 
     /**
      * The first sign-out attempt "takes" 18.5 s of the 20 s budget (the fake
-     * clock), fails, and after the 1 s backoff the second starts with 0.5 s
-     * left, against a server that would answer only after 3 s (real time).
-     * These tests use [SLOW_READ], so only the deadline cap can end that attempt early.
+     * clock) signing its proof, so its own exchange gets the 1.5 s left; it
+     * fails, and after the 1 s backoff the second starts with 0.5 s left,
+     * against a server that would answer only after 3 s (real time). These
+     * tests use [SLOW_READ], so only the deadline cap can end that attempt early.
      */
     private fun lateSecondAttempt() {
         var signed = 0
-        onProof = { if (++signed == 1) clock += 18_500 }
+        onProof = { if (++signed == 1) clock.addAndGet(18_500) }
         server.enqueue(dropped())
         server.enqueue(noContent().setHeadersDelay(3, TimeUnit.SECONDS))
     }
@@ -268,7 +274,8 @@ class SignOutAuthenticatorTest {
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits, "no attempt may start after the deadline")
-        assertEquals(listOf(20_000L, 500L), signOutTimeouts(), "each attempt gets exactly the time left")
+        // Each exchange gets exactly the time left, its proof's signing counted (finding 5).
+        assertEquals(listOf(1_500L, 500L), signOutTimeouts(), "each attempt gets exactly the time left")
         assertEquals(List(2) { "/v1/session/logout" to presented }, taken(2))
         assertEquals(StoredSessionResult.Absent, store.read(), "unconfirmed, the phone is still signed out (Q2)")
     }
@@ -282,7 +289,7 @@ class SignOutAuthenticatorTest {
         assertEquals(RevokeAllOutcome.Failed(IdentityError.Network), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits)
-        assertEquals(listOf(20_000L, 500L), signOutTimeouts())
+        assertEquals(listOf(1_500L, 500L), signOutTimeouts())
         assertEquals(List(2) { "/v1/session/revoke-all" to presented }, taken(2))
         assertTrue(store.read() is StoredSessionResult.Present, "the session was removed without a confirmation")
         assertEquals(0, hookRuns.get())
@@ -306,11 +313,12 @@ class SignOutAuthenticatorTest {
     fun lateAttemptAnsweredInTime() = runBlocking {
         val auth = signedIn(readTimeoutMillis = SLOW_READ)
         var signed = 0
-        onProof = { if (++signed == 1) clock += 18_000 }
+        onProof = { if (++signed == 1) clock.addAndGet(18_000) }
         server.enqueue(dropped())
         server.enqueue(noContent().setHeadersDelay(200, TimeUnit.MILLISECONDS))
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), auth.signOut())
-        assertEquals(listOf(20_000L, 1_000L), signOutTimeouts())
+        // 18 s signing the first proof leaves its exchange 2 s; the retry gets the 1 s left.
+        assertEquals(listOf(2_000L, 1_000L), signOutTimeouts())
         assertEquals(2, taken(2).size)
     }
 

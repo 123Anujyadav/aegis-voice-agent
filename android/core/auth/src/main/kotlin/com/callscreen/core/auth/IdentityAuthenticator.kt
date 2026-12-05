@@ -6,6 +6,7 @@ import com.callscreen.core.datastore.session.StoredSessionResult
 import com.callscreen.core.network.identity.IdentityClient
 import com.callscreen.core.network.identity.IdentityError
 import com.callscreen.core.network.identity.IdentityResult
+import com.callscreen.core.network.identity.IssuedTokens
 import com.callscreen.core.network.identity.OtpChallenge
 import java.security.SecureRandom
 import kotlin.coroutines.cancellation.CancellationException
@@ -125,12 +126,25 @@ public sealed interface RevokeAllOutcome {
  * `delaysMillis.size + 1` attempts, waiting each delay in turn before the next,
  * within [deadlineMillis] in all. Every attempt, the first included, gets the
  * time left in that budget as its own HTTP timeout, so none runs past the
- * deadline; a retry whose backoff would reach it is not started. The whole
- * operation therefore takes at most about [deadlineMillis] (plus the time to
- * sign a proof and read the store). A retry may start with little of the
- * budget left; it is cut off when the budget ends. Only a failure that may
- * pass is retried: no answer (a timed-out attempt included),
- * ERR_TEMPORARILY_UNAVAILABLE, or an unexpected server error (5xx).
+ * deadline; a retry whose backoff would reach it is not started. A retry may
+ * start with little of the budget left; it is cut off when the budget ends.
+ * Only a failure that may pass is retried: no answer (a timed-out attempt
+ * included), ERR_TEMPORARILY_UNAVAILABLE, or an unexpected server error (5xx).
+ *
+ * The budget covers all of the sign-out's own work (OD-12 Android finding
+ * 5): it runs from when the sign-out holds the identity lock, so reading the
+ * stored session, settling a pending refresh (at most half of it; its proof,
+ * any Play Integrity token and the legacy fallback included) and every
+ * attempt (its proof included) all come out of it, and nothing is sent once
+ * it is spent. Not in it:
+ * - waiting for the lock, which a token refresh already in progress holds
+ *   (a refresh without a deadline: up to its own call timeout, plus any
+ *   integrity token); whether the budget should start before the lock is an
+ *   owner decision, as it would change the outcome;
+ * - the store's own reads and writes are counted but not cut off: a Keystore
+ *   that never answers them holds the sign-out;
+ * - the local steps after it: clearing this phone's session, which must
+ *   always happen (owner decision Q2), and the sign-out hook.
  */
 public class SignOutRetry(
     public val delaysMillis: List<Long> = listOf(1_000L, 2_000L),
@@ -396,10 +410,11 @@ public class IdentityAuthenticator(
     public suspend fun signOut(): SignOutOutcome {
         val outcome = lock.withLock {
             val signedOut = withContext(io) {
+                // The budget runs from here, under the lock: reading the store counts (finding 5).
+                val start = elapsedMillis()
                 val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext SignOutOutcome.NotSignedIn
-                val start = elapsedMillis()
-                val stored = when (val settled = settle(read, settleBudgetMillis())) {
+                val stored = when (val settled = settle(read, settleBudgetMillis(start))) {
                     is Settled.Ready -> settled.session
                     // Unresolved: the stored token may be superseded, and sending it
                     // would be reuse. This phone is signed out anyway (Q2), unconfirmed.
@@ -441,10 +456,10 @@ public class IdentityAuthenticator(
     public suspend fun signOutEverywhere(): RevokeAllOutcome {
         val outcome = lock.withLock {
             val revoked = withContext(io) {
+                val start = elapsedMillis()
                 val read = (readStore() as? StoredSessionResult.Present)?.session
                     ?: return@withContext RevokeAllOutcome.NotSignedIn
-                val start = elapsedMillis()
-                val stored = when (val settled = settle(read, settleBudgetMillis())) {
+                val stored = when (val settled = settle(read, settleBudgetMillis(start))) {
                     is Settled.Ready -> settled.session
                     is Settled.Unresolved -> return@withContext RevokeAllOutcome.Failed(settled.error)
                     is Settled.Gone -> return@withContext RevokeAllOutcome.SessionEnded
@@ -491,10 +506,11 @@ public class IdentityAuthenticator(
      * given the time left in the budget as its own timeout, so no attempt runs
      * past [SignOutRetry.deadlineMillis]: a retry is not started if its backoff
      * would reach the deadline, or once none of the budget is left. The budget
-     * runs from [start], so time spent settling a pending refresh counts.
+     * runs from [start], so time spent reading the store and settling a
+     * pending refresh counts. With none left, nothing is sent: no answer.
      */
     private suspend fun <T> withSignOutRetry(start: Long, call: (timeoutMillis: Long) -> IdentityResult<T>): IdentityResult<T> {
-        fun remaining(): Long = signOutRetry.deadlineMillis - (elapsedMillis() - start)
+        fun remaining(): Long = remainingMillis(start)
         if (remaining() <= 0) return IdentityResult.Failure(IdentityError.Network)
         var result = call(remaining())
         for (wait in signOutRetry.delaysMillis) {
@@ -534,10 +550,12 @@ public class IdentityAuthenticator(
      * (ADR-0039; independent review L5). If the server rotated, the stored
      * refresh token is superseded, and presenting it to deletion, logout or
      * revoke-all would be reuse (the session revoked and a false theft alarm).
-     * So the pending operation is retried first, within [timeoutMillis].
+     * So the pending operation is retried first, within [timeoutMillis]; with
+     * no time for it, it stays unresolved and nothing is sent.
      */
     private suspend fun settle(stored: StoredSession, timeoutMillis: Long?): Settled {
         if (stored.refreshOperationId == null) return Settled.Ready(stored)
+        if (timeoutMillis != null && timeoutMillis <= 0) return Settled.Unresolved(IdentityError.Network)
         return when (val state = refresh(stored, timeoutMillis)) {
             is AuthState.Authenticated ->
                 (store.read() as? StoredSessionResult.Present)?.session?.let { Settled.Ready(it) } ?: Settled.Gone(serverEnded = false)
@@ -546,8 +564,15 @@ public class IdentityAuthenticator(
         }
     }
 
-    /** At most half the sign-out budget goes to settling, so the sign-out itself still gets time. */
-    private fun settleBudgetMillis(): Long = signOutRetry.deadlineMillis / 2
+    /**
+     * At most half the sign-out budget goes to settling, so the sign-out
+     * itself still gets time; never more than is left of the budget begun at
+     * [start].
+     */
+    private fun settleBudgetMillis(start: Long): Long = minOf(signOutRetry.deadlineMillis / 2, remainingMillis(start))
+
+    /** What is left of the sign-out budget begun at [start]. */
+    private fun remainingMillis(start: Long): Long = signOutRetry.deadlineMillis - (elapsedMillis() - start)
 
     /**
      * Rotates [session]'s refresh token, as one refresh operation (ADR-0039):
@@ -557,12 +582,13 @@ public class IdentityAuthenticator(
      */
     private suspend fun refresh(session: StoredSession, timeoutMillis: Long? = null): AuthState {
         val operation = session.refreshOperationId ?: startOperation(session)
+        val deadline = timeoutMillis?.let { elapsedMillis() + it }
         var result = client.refresh(session.sessionId, session.refreshToken, operation, timeoutMillis)
         if (operation != null && result == IdentityResult.Failure(IdentityError.InvalidInput)) {
             // A server without ADR-0039 refuses the unknown field before anything
             // else (nothing rotated): try once more without it, rather than
             // treating the session as unrecoverable (independent review H1).
-            result = client.refresh(session.sessionId, session.refreshToken, null, timeoutMillis)
+            result = refreshWithoutOperation(session, deadline)
         }
         return when (result) {
             is IdentityResult.Success -> {
@@ -589,6 +615,18 @@ public class IdentityAuthenticator(
                 else -> AuthState.Unavailable(result.error)
             }
         }
+    }
+
+    /**
+     * [session]'s refresh without an operation id, for a server without
+     * ADR-0039. A bounded refresh (settling before a sign-out) tries it within
+     * what is left before [deadline], not with a new allowance (OD-12 Android
+     * finding 5); with none left there is no answer in time.
+     */
+    private fun refreshWithoutOperation(session: StoredSession, deadline: Long?): IdentityResult<IssuedTokens> {
+        val left = deadline?.let { it - elapsedMillis() }
+        if (left != null && left <= 0) return IdentityResult.Failure(IdentityError.Network)
+        return client.refresh(session.sessionId, session.refreshToken, null, left)
     }
 
     /**
