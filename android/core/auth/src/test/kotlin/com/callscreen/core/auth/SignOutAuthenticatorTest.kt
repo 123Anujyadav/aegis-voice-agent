@@ -96,7 +96,8 @@ class SignOutAuthenticatorTest {
             onProof()
             "proof-${proofCount.incrementAndGet()}"
         }
-        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http)
+        // The client measures a bounded call's time on the same clock (finding 5).
+        val client = IdentityClient(server.ipv4Origin(), proofs, httpClient = http, elapsedMillis = { clock })
         return IdentityAuthenticator(
             client,
             store,
@@ -248,9 +249,10 @@ class SignOutAuthenticatorTest {
 
     /**
      * The first sign-out attempt "takes" 18.5 s of the 20 s budget (the fake
-     * clock), fails, and after the 1 s backoff the second starts with 0.5 s
-     * left, against a server that would answer only after 3 s (real time).
-     * These tests use [SLOW_READ], so only the deadline cap can end that attempt early.
+     * clock) signing its proof, so its own exchange gets the 1.5 s left; it
+     * fails, and after the 1 s backoff the second starts with 0.5 s left,
+     * against a server that would answer only after 3 s (real time). These
+     * tests use [SLOW_READ], so only the deadline cap can end that attempt early.
      */
     private fun lateSecondAttempt() {
         var signed = 0
@@ -268,7 +270,8 @@ class SignOutAuthenticatorTest {
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = false), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits, "no attempt may start after the deadline")
-        assertEquals(listOf(20_000L, 500L), signOutTimeouts(), "each attempt gets exactly the time left")
+        // Each exchange gets exactly the time left, its proof's signing counted (finding 5).
+        assertEquals(listOf(1_500L, 500L), signOutTimeouts(), "each attempt gets exactly the time left")
         assertEquals(List(2) { "/v1/session/logout" to presented }, taken(2))
         assertEquals(StoredSessionResult.Absent, store.read(), "unconfirmed, the phone is still signed out (Q2)")
     }
@@ -282,7 +285,7 @@ class SignOutAuthenticatorTest {
         assertEquals(RevokeAllOutcome.Failed(IdentityError.Network), outcome)
         assertTrue(took < 2_500, "the second attempt ran ${took} ms: it was not capped to the 0.5 s left")
         assertEquals(listOf(1_000L), waits)
-        assertEquals(listOf(20_000L, 500L), signOutTimeouts())
+        assertEquals(listOf(1_500L, 500L), signOutTimeouts())
         assertEquals(List(2) { "/v1/session/revoke-all" to presented }, taken(2))
         assertTrue(store.read() is StoredSessionResult.Present, "the session was removed without a confirmation")
         assertEquals(0, hookRuns.get())
@@ -310,7 +313,8 @@ class SignOutAuthenticatorTest {
         server.enqueue(dropped())
         server.enqueue(noContent().setHeadersDelay(200, TimeUnit.MILLISECONDS))
         assertEquals(SignOutOutcome.SignedOut(serverConfirmed = true), auth.signOut())
-        assertEquals(listOf(20_000L, 1_000L), signOutTimeouts())
+        // 18 s signing the first proof leaves its exchange 2 s; the retry gets the 1 s left.
+        assertEquals(listOf(2_000L, 1_000L), signOutTimeouts())
         assertEquals(2, taken(2).size)
     }
 
