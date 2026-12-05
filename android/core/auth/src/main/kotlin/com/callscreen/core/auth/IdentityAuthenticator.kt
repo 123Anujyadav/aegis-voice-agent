@@ -6,6 +6,7 @@ import com.callscreen.core.datastore.session.StoredSessionResult
 import com.callscreen.core.network.identity.IdentityClient
 import com.callscreen.core.network.identity.IdentityError
 import com.callscreen.core.network.identity.IdentityResult
+import com.callscreen.core.network.identity.IssuedTokens
 import com.callscreen.core.network.identity.OtpChallenge
 import java.security.SecureRandom
 import kotlin.coroutines.cancellation.CancellationException
@@ -580,15 +581,7 @@ public class IdentityAuthenticator(
             // A server without ADR-0039 refuses the unknown field before anything
             // else (nothing rotated): try once more without it, rather than
             // treating the session as unrecoverable (independent review H1).
-            // A bounded refresh (settling before a sign-out) tries it within
-            // what is left of the same time, not a new allowance (finding 5);
-            // with none left there is no answer in time.
-            val left = deadline?.let { it - elapsedMillis() }
-            result = if (left != null && left <= 0) {
-                IdentityResult.Failure(IdentityError.Network)
-            } else {
-                client.refresh(session.sessionId, session.refreshToken, null, left)
-            }
+            result = refreshWithoutOperation(session, deadline)
         }
         return when (result) {
             is IdentityResult.Success -> {
@@ -615,6 +608,18 @@ public class IdentityAuthenticator(
                 else -> AuthState.Unavailable(result.error)
             }
         }
+    }
+
+    /**
+     * [session]'s refresh without an operation id, for a server without
+     * ADR-0039. A bounded refresh (settling before a sign-out) tries it within
+     * what is left before [deadline], not with a new allowance (OD-12 Android
+     * finding 5); with none left there is no answer in time.
+     */
+    private fun refreshWithoutOperation(session: StoredSession, deadline: Long?): IdentityResult<IssuedTokens> {
+        val left = deadline?.let { it - elapsedMillis() }
+        if (left != null && left <= 0) return IdentityResult.Failure(IdentityError.Network)
+        return client.refresh(session.sessionId, session.refreshToken, null, left)
     }
 
     /**
